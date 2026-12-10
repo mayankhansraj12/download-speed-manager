@@ -57,6 +57,9 @@ Guidelines:
 
 ## Releases
 
-Maintainers release by tagging a commit on `main` (`git tag v1.2.0` then `git push origin v1.2.0`).
-The [release workflow](.github/workflows/release.yml) builds, signs and publishes it, and installed
-copies pick the update up from the GitHub Release.
+Releases are automatic. Every change reaches `main` through a pull request, which merges by itself
+once CI passes. To release, include a new `## [x.y.z] - date` section at the top of
+[CHANGELOG.md](CHANGELOG.md) in your pull request. After it merges,
+[auto-release](.github/workflows/auto-release.yml) tags the commit `vx.y.z`, and the
+[release workflow](.github/workflows/release.yml) builds, signs and publishes it. Installed copies then
+update themselves. Pull requests without a new version section (docs, CI, dependencies) release nothing.

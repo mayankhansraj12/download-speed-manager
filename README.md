@@ -247,6 +247,8 @@ node src/cli.js <url> [-c 16] [-o ~/Downloads] [-n name.zip] [-l 2m]
 
 The server listens on `127.0.0.1` only. It rejects requests with an unexpected `Host` header (DNS rebinding) and any request from a web page, so websites can't add downloads or read your list. Cookies from the browser are kept only until a download finishes, are never returned by the API, and are dropped when a download redirects to another site. While a download is unfinished they are stored in the data folder without encryption, in a file only your account can read on Linux and macOS. The Windows app encrypts them.
 
+The Node.js engine does not mark files as downloaded from the internet. On Windows, use the app. Any program on the computer can reach the local API. Don't run the Node.js server on a computer you share with people you don't trust.
+
 </details>
 
 ## Build from source
@@ -292,6 +294,9 @@ src/, public/, test/    cross-platform Node.js engine, web UI and tests
 
 - **No telemetry, no accounts.** The app talks only to the servers you download from and, for update checks, to GitHub.
 - **Signed updates.** An update is installed only if its release information carries the project's signature and the installer matches the published SHA-256.
+- **Marked like browser downloads.** Finished files carry the mark Windows uses for files from the internet, so SmartScreen and Office's Protected View apply.
+- **Sign-ins stay private.** Cookies saved for unfinished downloads are encrypted with your Windows account and removed when the download finishes.
+- **Honest file names.** Hidden characters are removed from names sent by servers, and the app tells you when a file is a program, or a program named to look like a document.
 - **Local-only integration.** The browser extension reaches the app through native messaging, not a network port; the cross-platform version listens on `127.0.0.1` only and rejects requests from web pages.
 - **Verified builds.** Releases are built by GitHub Actions from tagged commits, with build-provenance attestations and checksums, and the code is scanned with CodeQL.
 

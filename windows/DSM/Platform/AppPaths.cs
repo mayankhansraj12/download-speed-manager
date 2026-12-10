@@ -13,8 +13,25 @@ public static class AppPaths
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppId);
 
     /// <summary>Machine-local data: browser integration manifests.</summary>
-    public static string LocalDir { get; } =
+    public static string LocalDir { get; set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppId);
+
+    /// <summary>True when DSM_DATA_DIR gives this copy a private data folder (development and tests).
+    /// Such a copy never writes the browser registration or the start-with-Windows entry.</summary>
+    public static bool Isolated { get; set; }
+
+    /// <summary>The folders a DSM_DATA_DIR value asks for, or null when it is unset.</summary>
+    public static (string DataDir, string LocalDir)? IsolatedFolders(string? dataDir) =>
+        string.IsNullOrEmpty(dataDir) ? null : (dataDir, Path.Combine(dataDir, "local"));
+
+    /// <summary>Apply DSM_DATA_DIR: keep every file of this copy, and nothing else, in that folder.</summary>
+    public static void UseDataDir(string? dataDir)
+    {
+        if (IsolatedFolders(dataDir) is not { } folders) return;
+        DataDir = folders.DataDir;
+        LocalDir = folders.LocalDir;
+        Isolated = true;
+    }
 
     public static string ExecutablePath => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, AppId + ".exe");
 }

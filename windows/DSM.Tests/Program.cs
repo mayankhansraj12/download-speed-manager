@@ -11,6 +11,9 @@ using Dsm.Updates;
 const int MB = 1024 * 1024;
 const int KB = 1024;
 
+// The tests never write the registry; this makes sure a mistake can't either.
+AppPaths.Isolated = true;
+
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("multi-connection download is byte-identical and cleans up", MultiConnection),
@@ -30,6 +33,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("updates: unsigned, altered or older releases are refused", UpdateRefused),
     ("updates: an installer that doesn't match the checksum is deleted", UpdateBadInstaller),
     ("command line: --update asks the app to update", UpdateCommand),
+    ("a test data folder keeps the app away from the registry", IsolatedCopy),
 };
 
 var only = args.Length > 0 ? args[0] : null;
@@ -386,6 +390,33 @@ static Task UpdateCommand()
     Check(CommandLine.Parse(["/update"]).Type == "update", "/update");
     Check(CommandLine.Parse(["--update", "https://example.com/a.zip"]).Type == "update", "a link doesn't turn an update into a download");
     Check(CommandLine.Parse(["https://example.com/a.zip"]).Type == "add", "a bare link still adds a download");
+    return Task.CompletedTask;
+}
+
+static Task IsolatedCopy()
+{
+    // Pure checks only: never call BrowserIntegration.Register() or Startup.Apply() here. If the guard
+    // were missing, the test itself would rewrite the real registry.
+    Check(AppPaths.IsolatedFolders(null) is null && AppPaths.IsolatedFolders("") is null, "no DSM_DATA_DIR, no isolation");
+    var folders = AppPaths.IsolatedFolders(@"X:\dev data");
+    Check(folders == (@"X:\dev data", @"X:\dev data\local"), $"folders were {folders}");
+
+    var (dataDir, localDir) = (AppPaths.DataDir, AppPaths.LocalDir);
+    try
+    {
+        AppPaths.Isolated = false;
+        AppPaths.UseDataDir(null);
+        Check(!AppPaths.Isolated && AppPaths.DataDir == dataDir && AppPaths.LocalDir == localDir, "an unset DSM_DATA_DIR changes nothing");
+        AppPaths.UseDataDir(@"X:\dev data");
+        Check(AppPaths.Isolated, "DSM_DATA_DIR marks the copy as isolated");
+        Check(AppPaths.DataDir == @"X:\dev data" && AppPaths.LocalDir == @"X:\dev data\local", "both folders move into the test folder");
+    }
+    finally
+    {
+        AppPaths.DataDir = dataDir;
+        AppPaths.LocalDir = localDir;
+        AppPaths.Isolated = true; // as set at the top: no test may touch the real registry
+    }
     return Task.CompletedTask;
 }
 

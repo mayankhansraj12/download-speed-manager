@@ -10,7 +10,8 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        if (Environment.GetEnvironmentVariable("DSM_DATA_DIR") is { Length: > 0 } dataDir) AppPaths.DataDir = dataDir;
+        // A private data folder for development and tests. Such a copy also leaves the registry alone.
+        AppPaths.UseDataDir(Environment.GetEnvironmentVariable("DSM_DATA_DIR"));
 
         // Started by a browser for the extension: speak native messaging on stdin/stdout, no UI.
         if (NativeHost.IsInvocation(args)) return NativeHost.Run();

@@ -28,6 +28,7 @@ internal static class BrowserIntegration
 
     public static void Register()
     {
+        if (AppPaths.Isolated) return; // a test copy must not take over the real browser registration
         Directory.CreateDirectory(ManifestFolder);
         var common = new Dictionary<string, object>
         {
@@ -53,6 +54,7 @@ internal static class BrowserIntegration
 
     public static void Unregister()
     {
+        if (AppPaths.Isolated) return;
         foreach (var (_, key) in Browsers) Registry.CurrentUser.DeleteSubKeyTree(key + NativeHost.Name, throwOnMissingSubKey: false);
     }
 

@@ -1,4 +1,5 @@
 using Dsm.Integration;
+using Dsm.Platform;
 using Dsm.Updates;
 
 namespace Dsm.Ui;
@@ -55,8 +56,8 @@ internal sealed class OptionsForm : Form
         var folderRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 4) };
         folderRow.Controls.AddRange([_folder, UiKit.Button("Browse…", (_, _) => Browse())]);
 
-        AddSection(nav, "General", Glyphs.Settings, Page(_startup, _clipboard, _progress, _completed, _tray,
-            Row("Theme", _theme), Note("A new theme is used the next time the app starts.")));
+        AddSection(nav, "General", Glyphs.Settings, Page([_startup, _clipboard, _progress, _completed, _tray,
+            Row("Theme", _theme), Note("A new theme is used the next time the app starts."), .. IsolatedNote()]));
         AddSection(nav, "Connection", Glyphs.Speed, Page(
             Row("Connections per download", _connections),
             Row("Downloads at the same time", _concurrent),
@@ -64,11 +65,11 @@ internal sealed class OptionsForm : Form
             _ipv4,
             Note("More connections help on slow or distant servers. Some servers refuse extra connections; the app then uses fewer automatically.")));
         AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download folder"), folderRow, _byCategory));
-        AddSection(nav, "Browser", Glyphs.Link, Page(_browser, _browserStatus,
+        AddSection(nav, "Browser", Glyphs.Link, Page([_browser, _browserStatus, .. IsolatedNote(),
             Note("1. Open chrome://extensions (or edge://extensions) and turn on Developer mode.\n" +
                  "2. Choose \"Load unpacked\" and select the extension folder.\n" +
                  "3. Downloads you start in the browser now open here."),
-            UiKit.Button("Open extension folder", (_, _) => OpenExtensionFolder())));
+            UiKit.Button("Open extension folder", (_, _) => OpenExtensionFolder())]));
         _interval.Items.AddRange([.. Intervals.Select(i => i.Text)]);
         var checkNow = UiKit.Button("Check now", async (_, _) =>
         {
@@ -189,6 +190,11 @@ internal sealed class OptionsForm : Form
         ForeColor = Theme.Muted,
         Margin = new Padding(0, 10, 0, 6),
     };
+
+    /// <summary>A copy started with DSM_DATA_DIR leaves the registry alone; say so where it matters.</summary>
+    private static Control[] IsolatedNote() => AppPaths.Isolated
+        ? [Note("This copy uses a test data folder, so it doesn't change the browser registration or start with Windows.")]
+        : [];
 
     private static FlowLayoutPanel Row(string caption, Control field)
     {

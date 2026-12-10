@@ -38,6 +38,8 @@ internal sealed class RangeServer : IDisposable
     public Func<long, bool> StallFor { get; init; } = _ => false; // go silent after the first chunk
     public int MaxConnections { get; init; } = int.MaxValue;     // answer 429 beyond this many transfers
     public Func<Request, Fault> FaultFor { get; init; } = _ => Fault.None; // misbehave on chosen requests
+    public string Disposition { get; init; } = "attachment; filename=\"test file.bin\"";   // the header value sent with every file reply
+    public Func<string, bool> Accepts { get; init; } = _ => true;   // gets the request head; false answers 403, probes included
 
     public string BaseUrl => $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
     public int MaxServing => _maxServing;
@@ -98,6 +100,12 @@ internal sealed class RangeServer : IDisposable
         var request = new Request(number, path, askedStart ?? 0, askedEnd, askedStart == 0 && askedEnd == 0, ifRange);
         _log.Enqueue(request);
 
+        if (!Accepts(head))
+        {
+            await WriteAsync(stream, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+            return true;
+        }
+
         if (path == "/redirect")
         {
             await WriteAsync(stream, "HTTP/1.1 302 Found\r\nLocation: /file\r\nContent-Length: 0\r\n\r\n");
@@ -144,7 +152,7 @@ internal sealed class RangeServer : IDisposable
             }
             await WriteAsync(stream,
                 $"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n" +
-                $"Content-Disposition: attachment; filename=\"test file.bin\"\r\nETag: {etag}\r\n{extra}" +
+                $"Content-Disposition: {Disposition}\r\nETag: {etag}\r\n{extra}" +
                 $"Content-Length: {end - start + 1}\r\n\r\n");
             if (fault == Fault.HeadersOnly)
             {

@@ -23,8 +23,13 @@ const TUNED = { tuning: { retryBaseMs: 5, retryCapMs: 40, recoverMs: 100 } };
  * "no-content-range", "ignore-range", "forbidden" (403), "server-error" (500) or "headers-only"; and
  * `replaceAfter(requests, body, etag)` changes the file on the server: requests numbered above
  * `requests` see the new one, while transfers already running keep sending the old body.
+ * `disposition` is the Content-Disposition sent with every file reply, and `accepts(req)` returning
+ * false answers 403 to that request, probes included.
  */
-async function serve(body, { delayFor = () => 0, stallFor = () => false, faultFor = () => "none" } = {}) {
+async function serve(
+  body,
+  { delayFor = () => 0, stallFor = () => false, faultFor = () => "none", disposition = 'attachment; filename="test file.bin"', accepts = () => true } = {},
+) {
   const stats = { open: 0, maxOpen: 0, bytes: 0, requests: 0, faults: 0, log: [] };
   let replacement = null;
   const server = http.createServer(async (req, res) => {
@@ -40,6 +45,10 @@ async function serve(body, { delayFor = () => 0, stallFor = () => false, faultFo
       ifRange,
     };
     stats.log.push(request);
+    if (!accepts(req)) {
+      res.writeHead(403, { "content-length": 0 });
+      return res.end();
+    }
     if (req.url === "/redirect") {
       res.writeHead(302, { location: "/file" });
       return res.end();
@@ -56,7 +65,7 @@ async function serve(body, { delayFor = () => 0, stallFor = () => false, faultFo
     const honour = ranges && range && fault !== "ignore-range" && (!ifRange || ifRange === etag);
     const headers = {
       "content-type": "application/octet-stream",
-      "content-disposition": 'attachment; filename="test file.bin"',
+      "content-disposition": disposition,
       etag,
     };
     let start = 0;

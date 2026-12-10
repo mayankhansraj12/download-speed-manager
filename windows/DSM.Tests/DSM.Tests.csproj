@@ -14,4 +14,9 @@
     <ProjectReference Include="..\DSM\DSM.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- File-name cases shared with the Node.js tests, so the two cleaners can't drift apart. -->
+    <None Include="..\..\test\file-names.json" Link="file-names.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

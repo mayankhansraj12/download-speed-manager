@@ -44,11 +44,14 @@ function readJson(req) {
       } else chunks.push(chunk);
     });
     req.on("end", () => {
+      let value;
       try {
-        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {});
+        value = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
       } catch {
-        reject(httpError(400, "Invalid JSON"));
+        return reject(httpError(400, "Invalid JSON"));
       }
+      if (value === null || typeof value !== "object" || Array.isArray(value)) return reject(httpError(400, "Send a JSON object"));
+      resolve(value);
     });
     req.on("error", reject);
   });

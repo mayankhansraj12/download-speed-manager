@@ -85,3 +85,40 @@ test("API accepts the UI/extension, refuses websites, and completes a download",
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("API answers 400, never 500, for input it can't use", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsm-api-"));
+  const app = await startServer({ port: 0, dataDir: join(dir, "data"), downloadDir: join(dir, "downloads") });
+  try {
+    const kept = await call(app.port, "POST", "/api/downloads", { body: { url: "http://127.0.0.1:9/a.zip", start: false } });
+    assert.equal(kept.status, 201);
+
+    const bodies = [
+      { url: "ftp://example.com/a.zip" },
+      { url: "javascript:alert(1)" },
+      { url: "file:///etc/passwd" },
+      { url: "not a url" },
+      { url: 123 },
+      {},
+      [],
+      null,
+    ];
+    for (const body of bodies) {
+      const reply = await call(app.port, "POST", "/api/downloads", { body });
+      assert.equal(reply.status, 400, `POST ${JSON.stringify(body)}`);
+      assert.ok(reply.json?.error, `POST ${JSON.stringify(body)} explains the problem`);
+    }
+    for (const [method, path] of [["PUT", "/api/settings"], ["PATCH", `/api/downloads/${kept.json.id}`]]) {
+      const reply = await call(app.port, method, path, { body: null });
+      assert.equal(reply.status, 400, `${method} ${path} with null`);
+      assert.ok(reply.json?.error);
+    }
+
+    const list = (await call(app.port, "GET", "/api/downloads")).json;
+    assert.deepEqual(list.map((d) => d.id), [kept.json.id], "nothing else was added");
+    assert.equal((await call(app.port, "PATCH", "/api/downloads/does-not-exist", { body: {} })).status, 404);
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

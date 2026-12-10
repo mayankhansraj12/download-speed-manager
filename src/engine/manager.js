@@ -8,6 +8,7 @@ import { Throttle } from "./throttle.js";
 const ACTIVE = new Set(["connecting", "downloading"]);
 const FORWARDED_HEADERS = new Set(["cookie", "referer", "user-agent", "authorization"]);
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
+const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
 
 /** Keep only headers that help a server recognise the browser session, rejecting header injection. */
 export function pickHeaders(headers = {}) {
@@ -64,8 +65,13 @@ export class DownloadManager extends EventEmitter {
   }
 
   add({ url, fileName, dir, connections, speedLimit, headers, start = true } = {}) {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("Only http and https URLs are supported");
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw badRequest("That isn't a valid link");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw badRequest("Only http and https links are supported");
     const download = new Download(
       {
         url: parsed.href,

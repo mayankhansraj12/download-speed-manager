@@ -9,6 +9,35 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-11
+
+### Added
+
+- Finished downloads are marked as coming from the internet, the way browsers mark them. Windows
+  SmartScreen then checks downloaded programs, and Office opens downloaded documents in Protected View.
+  Windows may ask before it runs a program you downloaded. Turn this off in **Options → Save to**.
+  Drives formatted as FAT32 or exFAT can't keep the mark. Files from intranet and trusted sites are
+  left unmarked, as browsers leave them.
+- **New download** and **Download complete** tell you when a file is a program, and warn when a name is
+  made to look like another type, such as "report.pdf.exe". The download list and the Node.js web page
+  say so too.
+
+### Changed
+
+- File names sent by servers are cleaned more strictly, in the same way by the app and the Node.js
+  engine. Hidden characters are removed, runs of spaces are closed up, long names are shortened to fit
+  the folder without losing the extension, and names Windows reserves are avoided.
+
+### Security
+
+- Sign-in cookies saved with unfinished downloads are encrypted with your Windows account, and removed
+  as soon as a download finishes. The list from an older version is converted the first time the app
+  starts. A list moved to another PC or Windows account still opens, but its downloads resume without
+  the sign-in.
+- A file that your antivirus or a security policy removes is shown as blocked, not as complete.
+- Node.js engine: cookies are removed from the saved list when a download finishes, and on Linux and
+  macOS only your account can read the list. They are not encrypted there.
+
 ## [1.2.1] - 2026-12-11
 
 ### Fixed

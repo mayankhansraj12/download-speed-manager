@@ -36,6 +36,6 @@
   "license": "MIT",
   "private": true,
   "devDependencies": {
-    "rea-agents": "6.9.0"
+    "rea-agents": "7.1.0"
   }
 }

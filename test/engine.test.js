@@ -14,38 +14,71 @@ const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Local file server. /file honours Range, /norange ignores it, /redirect points at /file.
- * `delayFor(start)` returns a per-64KiB-chunk delay for a request starting at byte `start`.
+ * Local file server. /file (and any other path) honours Range and If-Range, /norange ignores both,
+ * /redirect points at /file. `delayFor(start)` returns a per-64KiB-chunk delay for a request starting
+ * at byte `start`. `faultFor(request)` makes chosen replies misbehave: "wrong-total", "wrong-start",
+ * "no-content-range", "ignore-range", "forbidden" (403), "server-error" (500) or "headers-only"; and
+ * `replaceAfter(requests, body, etag)` changes the file on the server: requests numbered above
+ * `requests` see the new one, while transfers already running keep sending the old body.
  */
-async function serve(body, { delayFor = () => 0, stallFor = () => false } = {}) {
-  const stats = { open: 0, maxOpen: 0, bytes: 0 };
+async function serve(body, { delayFor = () => 0, stallFor = () => false, faultFor = () => "none" } = {}) {
+  const stats = { open: 0, maxOpen: 0, bytes: 0, requests: 0, faults: 0, log: [] };
+  let replacement = null;
   const server = http.createServer(async (req, res) => {
+    const number = ++stats.requests;
+    const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
+    const ifRange = req.headers["if-range"] ?? null;
+    const request = {
+      number,
+      path: req.url,
+      start: range ? Number(range[1]) : 0,
+      end: range && range[2] ? Number(range[2]) : null,
+      probe: !!range && range[1] === "0" && range[2] === "0",
+      ifRange,
+    };
+    stats.log.push(request);
     if (req.url === "/redirect") {
       res.writeHead(302, { location: "/file" });
       return res.end();
     }
+    let [file, etag] = replacement && number > replacement.after ? [replacement.body, replacement.etag] : [body, '"v1"'];
+    const fault = faultFor(request) ?? "none";
+    if (fault !== "none") stats.faults++;
+    if (fault === "forbidden" || fault === "server-error") {
+      res.writeHead(fault === "forbidden" ? 403 : 500, { "content-length": 0 });
+      return res.end();
+    }
+
     const ranges = req.url !== "/norange";
+    const honour = ranges && range && fault !== "ignore-range" && (!ifRange || ifRange === etag);
     const headers = {
       "content-type": "application/octet-stream",
       "content-disposition": 'attachment; filename="test file.bin"',
-      etag: '"v1"',
+      etag,
     };
     let start = 0;
-    let end = body.length - 1;
+    let end = file.length - 1;
     let status = 200;
-    const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
     if (ranges) headers["accept-ranges"] = "bytes";
-    if (ranges && range) {
-      start = Number(range[1]);
-      end = range[2] ? Math.min(Number(range[2]), body.length - 1) : body.length - 1;
+    if (honour) {
+      start = request.start;
+      end = request.end !== null ? Math.min(request.end, file.length - 1) : file.length - 1;
       status = 206;
-      headers["content-range"] = `bytes ${start}-${end}/${body.length}`;
+      const total = fault === "wrong-total" ? file.length + 1000 : file.length;
+      if (fault === "wrong-start") start++;
+      if (fault !== "no-content-range") headers["content-range"] = `bytes ${start}-${end}/${total}`;
     }
     headers["content-length"] = end - start + 1;
     res.writeHead(status, headers);
     stats.open++;
     stats.maxOpen = Math.max(stats.maxOpen, stats.open);
     res.on("close", () => stats.open--);
+    if (fault === "headers-only") {
+      res.flushHeaders();
+      await new Promise((resolve) => (res.socket?.destroyed ? resolve() : res.once("close", resolve)));
+      return;
+    }
+    if (fault === "wrong-total") file = Buffer.alloc(file.length, 0xee);
 
     const delay = delayFor(start);
     const stall = stallFor(start);
@@ -55,7 +88,7 @@ async function serve(body, { delayFor = () => 0, stallFor = () => false } = {}) 
         await new Promise((resolve) => (res.socket?.destroyed ? resolve() : res.once("close", resolve)));
         break;
       }
-      const chunk = body.subarray(i, Math.min(i + 64 * 1024, end + 1));
+      const chunk = file.subarray(i, Math.min(i + 64 * 1024, end + 1));
       stats.bytes += chunk.length;
       if (!res.write(chunk)) {
         await new Promise((resolve) => {
@@ -77,6 +110,9 @@ async function serve(body, { delayFor = () => 0, stallFor = () => false } = {}) 
   return {
     base,
     stats,
+    replaceAfter: (after, newBody, etag) => {
+      replacement = { after, body: newBody, etag };
+    },
     close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }),
   };
 }

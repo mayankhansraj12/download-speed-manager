@@ -44,9 +44,13 @@ public sealed partial class DownloadItem
     private const int MaxRetries = 8;
     private const long SaveIntervalMs = 2000;
     private const long StallMs = 6000;     // reconnect a quiet connection while others are flowing
-    private const long DeadMs = 30_000;    // reconnect any connection that has been silent this long
-    private const long RecoverMs = 10_000; // after a server refused connections, re-test one this often
     private const double MinHelperSpeed = 32 * 1024;
+
+    // Timing. Fields rather than constants so tests can shorten them; the app never changes them.
+    internal TimeSpan RetryBase = TimeSpan.FromMilliseconds(500); // first wait after a failed attempt, doubled each time
+    internal TimeSpan RetryCap = TimeSpan.FromSeconds(30);        // longest wait between attempts
+    internal long RecoverMs = 10_000;   // after a server refused connections, re-test one this often
+    internal long DeadMs = 30_000;      // reconnect any connection that has been silent this long
 
     private readonly object _sync = new();
     private readonly Throttle _limiter = new();

@@ -379,7 +379,8 @@ public sealed partial class DownloadItem
         }
     }
 
-    private static TimeSpan Backoff(int failures) => TimeSpan.FromMilliseconds(Math.Min(30_000, 500 * Math.Pow(2, failures)));
+    private TimeSpan Backoff(int failures) =>
+        TimeSpan.FromMilliseconds(Math.Min(RetryCap.TotalMilliseconds, RetryBase.TotalMilliseconds * Math.Pow(2, failures)));
 
     /// <summary>Create (or truncate) the .part file; pre-size it as a sparse file when the size is known.</summary>
     private static void PreparePartFile(string path, long? size)

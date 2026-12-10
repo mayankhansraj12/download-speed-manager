@@ -12,7 +12,12 @@ import {
 const MAX_RETRIES = 8; // consecutive failures without progress before a segment gives up
 const SAVE_INTERVAL_MS = 2000;
 const STALL_MS = 6000; // reconnect a connection that delivered nothing this long while others flow
-const RECOVER_MS = 10_000; // after a server refused extra connections, try one more this often
+// Timing; tests pass shorter values through the constructor's `tuning` option.
+const TUNING = {
+  retryBaseMs: 500, // first wait after a failed attempt, doubled each time
+  retryCapMs: 30_000, // longest wait between attempts
+  recoverMs: 10_000, // after a server refused extra connections, try one more this often
+};
 const MIN_HELPER_SPEED = 32 * 1024;
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 const exists = (path) => stat(path).then(() => true, () => false);
@@ -32,8 +37,9 @@ export class Download extends EventEmitter {
   #connSpeed = 0; // typical per-connection speed, used to plan takeovers
   #lastCappedAt = 0;
 
-  constructor(options = {}, { globalThrottle = null } = {}) {
+  constructor(options = {}, { globalThrottle = null, tuning = {} } = {}) {
     super();
+    this.tuning = { ...TUNING, ...tuning };
     this.id = options.id ?? randomUUID();
     this.url = String(options.url);
     this.dir = options.dir;
@@ -286,7 +292,7 @@ export class Download extends EventEmitter {
         const wake = new AbortController(); // lets a takeover end the back-off early
         seg.wake = wake;
         try {
-          await sleep(Math.min(30_000, 500 * 2 ** failures), AbortSignal.any([signal, wake.signal]));
+          await sleep(this.#backoff(failures), AbortSignal.any([signal, wake.signal]));
         } catch (sleepErr) {
           if (signal.aborted) throw sleepErr;
         } finally {
@@ -372,7 +378,7 @@ export class Download extends EventEmitter {
         return;
       } catch (err) {
         if (signal.aborted || !isRetryable(err) || ++failures > MAX_RETRIES) throw err;
-        await sleep(Math.min(30_000, 500 * 2 ** failures), signal);
+        await sleep(this.#backoff(failures), signal);
       }
     }
   }
@@ -448,11 +454,15 @@ export class Download extends EventEmitter {
       const median = measured[Math.floor(measured.length / 2)];
       this.#connSpeed = this.#connSpeed ? this.#connSpeed * 0.8 + median * 0.2 : median;
     }
-    if (this.#limit < this.connections && now - this.#lastCappedAt > RECOVER_MS) {
+    if (this.#limit < this.connections && now - this.#lastCappedAt > this.tuning.recoverMs) {
       this.#limit++; // the server refused connections earlier; probe whether it allows one more now
       this.#lastCappedAt = now;
     }
     this.#reschedule();
+  }
+
+  #backoff(failures) {
+    return Math.min(this.tuning.retryCapMs, this.tuning.retryBaseMs * 2 ** failures);
   }
 
   /** Expected speed of a fresh connection: the typical connection, not the slowest. */

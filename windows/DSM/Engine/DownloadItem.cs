@@ -51,6 +51,10 @@ public sealed partial class DownloadItem
     internal TimeSpan RetryCap = TimeSpan.FromSeconds(30);        // longest wait between attempts
     internal long RecoverMs = 10_000;   // after a server refused connections, re-test one this often
     internal long DeadMs = 30_000;      // reconnect any connection that has been silent this long
+    internal long QuietLimitMs = 120_000; // a connection out of options fails the file once nothing was written this long
+
+    internal const string FileChanged =
+        "The file on the server changed while it was downloading. Resume to download it again from the beginning.";
 
     private readonly object _sync = new();
     private readonly Throttle _limiter = new();
@@ -67,6 +71,9 @@ public sealed partial class DownloadItem
     private int _limit = 1;
     private double _connSpeed;
     private long _lastCappedAt;
+    private long _lastProgressAt;
+    private Task<bool>? _changeCheck;
+    private long _changeCheckAt;
     private long _windowBytes;
     private long _lastTick;
     private long _lastSave;
@@ -373,14 +380,52 @@ public sealed partial class DownloadItem
             var part = new FileInfo(PartPath);
             if (saved is null || Size is not long size || !part.Exists) return null;
             var sameFile = saved.Size == size && part.Length == size
-                && (saved.ETag is null || ETag is null || saved.ETag == ETag)
-                && (saved.LastModified is null || LastModified is null || saved.LastModified == LastModified);
+                && Http.SameValidators(saved.ETag, saved.LastModified, ETag, LastModified);
             if (!sameFile || !Segments.AreValid(saved.Segments, size)) return null;
             return [.. saved.Segments.OrderBy(s => s.Start).Select(s => new Segment { Start = s.Start, End = s.End, Received = s.Received })];
         }
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>A reply didn't fit this file. Ask the server again: has the file itself changed?</summary>
+    private Task<bool> RemoteChangedAsync(CancellationToken ct)
+    {
+        lock (_sync)
+        {
+            var now = Environment.TickCount64;
+            if (_changeCheck is null || now - _changeCheckAt > RecoverMs) // one probe answers a burst of bad replies
+            {
+                _changeCheckAt = now;
+                _changeCheck = Task.Run(() => ProbeForChangeAsync(ct), CancellationToken.None);
+            }
+            return _changeCheck;
+        }
+    }
+
+    private async Task<bool> ProbeForChangeAsync(CancellationToken ct)
+    {
+        try
+        {
+            var now = await Http.ProbeAsync(new Uri(Url), Headers, ct);
+            // The same rule Resume uses (LoadSegments), so the answer is always the one Resume would give.
+            return (now.Size is long size && size != Size) || !Http.SameValidators(ETag, LastModified, now.ETag, now.LastModified);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false; // can't tell: treat the reply as that connection's problem
+        }
+    }
+
+    /// <summary>End this worker and put its range back in the pool, running with one connection fewer for now.</summary>
+    private void HandBack()
+    {
+        lock (_sync)
+        {
+            _limit = Math.Max(1, _active.Count - 1);
+            _lastCappedAt = Environment.TickCount64;
         }
     }
 

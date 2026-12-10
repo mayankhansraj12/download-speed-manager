@@ -17,6 +17,13 @@ public sealed class DownloadError(string message, bool retryable = false) : IOEx
     public bool Retryable { get; } = retryable;
 }
 
+/// <summary>A reply that can't be written at the requested offset of this file.</summary>
+public sealed class RangeReplyError(string message, long? total = null) : IOException(message)
+{
+    /// <summary>The size the reply claimed, when it disagreed with the expected one.</summary>
+    public long? Total { get; } = total;
+}
+
 public sealed record ProbeResult(Uri FinalUri, long? Size, bool Resumable, string? ETag, string? LastModified,
     string? ContentType, string FileName);
 
@@ -45,6 +52,7 @@ public static partial class Http
     {
         HttpStatusError status => status.Retryable,
         DownloadError error => error.Retryable,
+        RangeReplyError => false, // the download asks the server whether the file changed instead
         _ => true, // socket resets, DNS hiccups and timeouts are worth retrying
     };
 
@@ -114,6 +122,40 @@ public static partial class Http
             return (response, uri);
         }
     }
+
+    /// <summary>Throws unless the reply can be written at <paramref name="from"/> of a file of <paramref name="size"/> bytes.</summary>
+    public static void CheckRange(HttpResponseMessage response, long from, long size, string? etag, string? lastModified)
+    {
+        var code = (int)response.StatusCode;
+        var content = response.Content.Headers;
+        if (code is 206 or 416)
+        {
+            var range = content.ContentRange;
+            if (range is null || !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase))
+                throw new RangeReplyError("The server's reply didn't say which bytes it contains");
+            if (range.HasLength && range.Length != size)
+                throw new RangeReplyError($"The server sent a different file than expected ({range.Length} bytes instead of {size})", range.Length);
+            if (code == 416) throw new RangeReplyError("The server no longer has these bytes");
+            if (!range.HasRange || range.From != from)
+                throw new RangeReplyError($"Server sent bytes from {range.From}, expected {from}");
+            return;
+        }
+        if (code == 200)
+        {
+            if (content.ContentLength is long length && length != size)
+                throw new RangeReplyError($"The server sent a different file than expected ({length} bytes instead of {size})", length);
+            if (!SameValidators(etag, lastModified, response.Headers.ETag?.ToString(), content.LastModified?.ToString("R")))
+                throw new RangeReplyError("The server sent a different version of the file");
+            if (from > 0) throw new RangeReplyError("The server stopped honouring byte ranges");
+            return;
+        }
+        throw new RangeReplyError($"Unexpected reply (HTTP {code})");
+    }
+
+    /// <summary>False only when both sides have the same kind of validator and they differ.</summary>
+    public static bool SameValidators(string? etag, string? lastModified, string? otherETag, string? otherLastModified) =>
+        (etag is null || otherETag is null || etag == otherETag)
+        && (lastModified is null || otherLastModified is null || lastModified == otherLastModified);
 
     /// <summary>Discover size, range support, validators and a file name without downloading the body.</summary>
     public static async Task<ProbeResult> ProbeAsync(Uri url, IReadOnlyDictionary<string, string> headers, CancellationToken ct)

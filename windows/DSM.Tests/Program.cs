@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -28,6 +30,16 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a download that finishes while being cancelled stays finished", CancelAfterFinish),
     ("speed limit holds the transfer near the configured rate", SpeedLimit),
     ("adapts when the server caps connections (HTTP 429)", ConnectionCap),
+    ("range replies are checked against the expected file", RangeChecks),
+    ("a reply for a different file is never written", WrongTotalNeverWritten),
+    ("a file that changes on the server stops the download; resume starts over", FileChangesMidDownload),
+    ("one odd reply doesn't fail a download whose file is unchanged", OneOddReply),
+    ("a server without ranges that changes its file is downloaded as it is now", NoRangesSizeChange),
+    ("a connection that keeps failing doesn't fail the file while others work", FailingConnection),
+    ("a refused connection is dropped while the others carry on", RefusedConnection),
+    ("when every connection is refused the download stops with the server's answer", AllRefused),
+    ("a server that fails every request is given up on", AllFailing),
+    ("a server that never sends data is given up on", SilentServer),
     ("queue respects the simultaneous-download limit", QueueConcurrency),
     ("shutdown pauses running downloads and starts nothing new", ShutdownStartsNothing),
     ("segment takeover math", SegmentMath),
@@ -244,6 +256,214 @@ static async Task ConnectionCap()
     });
 }
 
+static Task RangeChecks()
+{
+    static HttpResponseMessage Reply(int code, string? contentRange = null, long? length = null, string? etag = null)
+    {
+        var reply = new HttpResponseMessage((HttpStatusCode)code) { Content = new ByteArrayContent([]) };
+        if (contentRange is not null) reply.Content.Headers.ContentRange = ContentRangeHeaderValue.Parse(contentRange);
+        if (length is not null) reply.Content.Headers.ContentLength = length;
+        if (etag is not null) reply.Headers.ETag = EntityTagHeaderValue.Parse(etag);
+        return reply;
+    }
+    static void Accepts(HttpResponseMessage reply, long from, string why)
+    {
+        using (reply)
+        {
+            try { Http.CheckRange(reply, from, 1000, "\"v1\"", null); }
+            catch (RangeReplyError ex) { throw new Exception($"{why}: rejected ({ex.Message})"); }
+        }
+    }
+    static void Rejects(HttpResponseMessage reply, long from, long? total, string why)
+    {
+        using (reply)
+        {
+            try { Http.CheckRange(reply, from, 1000, "\"v1\"", null); }
+            catch (RangeReplyError ex)
+            {
+                Check(ex.Total == total, $"{why}: total {ex.Total}, expected {total}");
+                return;
+            }
+            throw new Exception(why + ": accepted");
+        }
+    }
+
+    Accepts(Reply(206, "bytes 100-199/1000"), 100, "the bytes asked for");
+    Accepts(Reply(206, "bytes 100-199/*"), 100, "an unknown total");
+    Accepts(Reply(200, length: 1000), 0, "the whole file from the start");
+    Accepts(Reply(200, length: 1000, etag: "\"v1\""), 0, "the whole file, same version");
+
+    Rejects(Reply(206, "bytes 100-199/1001"), 100, 1001, "another total");
+    Rejects(Reply(200, length: 1001), 0, 1001, "a whole file of another size");
+    Rejects(Reply(416, "bytes */1001"), 100, 1001, "416 for another size");
+    Rejects(Reply(206, "bytes 101-199/1000"), 100, null, "another start");
+    Rejects(Reply(206), 100, null, "no Content-Range");
+    Rejects(Reply(200, length: 1000), 100, null, "a whole file for a range");
+    Rejects(Reply(200, length: 1000, etag: "\"v2\""), 0, null, "another version");
+    Rejects(Reply(204), 0, null, "an unexpected status");
+    Rejects(Reply(416, "bytes */1000"), 100, null, "416 for the same size");
+
+    Check(Http.SameValidators("\"a\"", "x", "\"a\"", "x"), "equal validators");
+    Check(Http.SameValidators("\"a\"", null, null, "y"), "one side missing");
+    Check(!Http.SameValidators("\"a\"", null, "\"b\"", null), "different ETags");
+    Check(!Http.SameValidators(null, "x", null, "y"), "different dates");
+    return Task.CompletedTask;
+}
+
+static async Task WrongTotalNeverWritten()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { FaultFor = r => !r.Probe && r.Start >= 4 * MB ? RangeServer.Fault.WrongTotal : RangeServer.Fault.None };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error, $"status was {d.Status}");
+        Check(d.Error?.Contains($"{body.Length + 1000}") == true && d.Error.Contains($"{body.Length}"), "the error names both sizes: " + d.Error);
+        Check(!File.Exists(Path.Combine(dir, "test file.bin")), "no finished file");
+        var part = File.ReadAllBytes(Path.Combine(dir, "test file.bin.part"));
+        Check(part.Skip(4 * MB).All(b => b == 0), "bytes from another file were written");
+        Check(server.Faults >= 2, $"{server.Faults} faults");
+    });
+}
+
+static async Task FileChangesMidDownload()
+{
+    foreach (var newLength in new[] { 6 * MB, 8 * MB }) // a 200 with another length, and one with another ETag only
+    {
+        var bodyA = RandomNumberGenerator.GetBytes(8 * MB);
+        var bodyB = RandomNumberGenerator.GetBytes(newLength);
+        using var server = new RangeServer(bodyA) { DelayFor = start => start == 0 ? 40 : 2 };
+        server.ReplaceAfter(5, bodyB, "\"v2\""); // the probe and the four first requests see the old file
+        await WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Error, $"{newLength}: status was {d.Status}");
+            Check(d.Error == DownloadItem.FileChanged, $"{newLength}: error was {d.Error}");
+            Check(!File.Exists(Path.Combine(dir, "test file.bin")), $"{newLength}: no finished file");
+
+            var again = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName));
+            await again.StartAsync();
+            Check(again.Status == DownloadStatus.Completed, $"{newLength}: resume: {again.Error}");
+            Check(Same(bodyB, again.TargetPath!), $"{newLength}: resume must give the new file");
+        });
+    }
+}
+
+static async Task OneOddReply()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    var odd = 0;
+    using var server = new RangeServer(body)
+    {
+        DelayFor = _ => 10,
+        FaultFor = r => !r.Probe && r.Start >= 4 * MB && Interlocked.Increment(ref odd) <= 2 ? RangeServer.Fault.WrongTotal : RangeServer.Fault.None,
+    };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = new List<DownloadStatus>();
+        d.StatusChanged += item => { lock (statuses) statuses.Add(item.Status); };
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.Faults == 2, $"{server.Faults} faults");
+        lock (statuses) Check(!statuses.Contains(DownloadStatus.Error), "the download went through Error");
+    });
+}
+
+static async Task NoRangesSizeChange()
+{
+    var bodyA = RandomNumberGenerator.GetBytes(3 * MB);
+    var bodyB = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(bodyA);
+    server.ReplaceAfter(1, bodyB, "\"v2\""); // only the probe sees the old file
+    await WithTemp(async dir =>
+    {
+        var d = new DownloadItem(new DownloadRecord { Url = server.BaseUrl + "/norange", Folder = dir, Connections = 8, SuggestedName = "plain.bin" });
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(bodyB, Path.Combine(dir, "plain.bin")), "content differs from the file on the server now");
+        Check(d.Size == bodyB.Length, $"size {d.Size}");
+    });
+}
+
+static async Task FailingConnection() => await FailingSecondQuarter(RangeServer.Fault.ServerError, 10);
+
+static async Task RefusedConnection() => await FailingSecondQuarter(RangeServer.Fault.Forbidden, 3);
+
+/// <summary>16 MiB over 4 connections; the first <paramref name="count"/> requests inside the second quarter fail.</summary>
+static async Task FailingSecondQuarter(RangeServer.Fault fault, int count)
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    var failed = 0;
+    using var server = new RangeServer(body)
+    {
+        DelayFor = _ => 40, // a healthy quarter takes about 2.5 s
+        FaultFor = r => !r.Probe && r.Start >= 4 * MB && r.Start < 8 * MB && Interlocked.Increment(ref failed) <= count
+            ? fault : RangeServer.Fault.None,
+    };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = new List<DownloadStatus>();
+        d.StatusChanged += item => { lock (statuses) statuses.Add(item.Status); };
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.Faults == count, $"{server.Faults} faults, expected {count}");
+        lock (statuses) Check(!statuses.Contains(DownloadStatus.Error), "the download went through Error");
+    });
+}
+
+static async Task AllRefused()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { FaultFor = r => r.Probe ? RangeServer.Fault.None : RangeServer.Fault.Forbidden };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error?.Contains("403") == true, $"{d.Status}: {d.Error}");
+        Check(watch.Elapsed.TotalSeconds < 5, $"took {watch.Elapsed.TotalSeconds:F1} s");
+        Check(server.Faults <= 16, $"{server.Faults} refused requests");
+    });
+}
+
+static async Task AllFailing()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { FaultFor = r => r.Probe ? RangeServer.Fault.None : RangeServer.Fault.ServerError };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        d.QuietLimitMs = 300;
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error?.Contains("500") == true, $"{d.Status}: {d.Error}");
+        Check(watch.Elapsed.TotalSeconds < 10, $"took {watch.Elapsed.TotalSeconds:F1} s");
+        Check(server.Requests < 200, $"{server.Requests} requests");
+    });
+}
+
+static async Task SilentServer()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { FaultFor = r => r.Probe ? RangeServer.Fault.None : RangeServer.Fault.HeadersOnly };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 1));
+        d.DeadMs = 300;
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error == "The server stopped sending data", $"{d.Status}: {d.Error}");
+        Check(watch.Elapsed.TotalSeconds < 15, $"took {watch.Elapsed.TotalSeconds:F1} s");
+        Check(server.Requests is >= 9 and <= 12, $"{server.Requests} requests");
+    });
+}
+
 static async Task QueueConcurrency()
 {
     var body = RandomNumberGenerator.GetBytes(2 * MB);
@@ -263,7 +483,7 @@ static async Task QueueConcurrency()
         await WaitUntil(() => queue.Items.All(i => i.Status == DownloadStatus.Completed), "all queued downloads", seconds: 30);
         Check(maxActive <= 2, $"{maxActive} downloads ran at once");
         foreach (var i in Enumerable.Range(0, 4)) Check(Same(body, Path.Combine(dir, $"f{i}.bin")), $"f{i}.bin differs");
-        queue.Flush();
+        await queue.ShutdownAsync(); // saves the list and stops its save timer, which would write into the next test's folder
         Check(File.Exists(Path.Combine(dir, "data", "downloads.json")), "download list was not saved");
     });
 }
@@ -294,7 +514,8 @@ static async Task ShutdownStartsNothing()
         CheckStopped("500 ms later");
 
         var saved = Json.Read<List<DownloadRecord>>(Path.Combine(dir, "data", "downloads.json"));
-        Check(saved is not null && string.Join(", ", saved.Select(r => r.Status)) == "Paused, Queued, Queued", "the saved list has the same statuses");
+        var savedStatuses = saved is null ? "nothing" : string.Join(", ", saved.Select(r => r.Status));
+        Check(savedStatuses == "Paused, Queued, Queued", "the saved list has " + savedStatuses);
 
         queue.Resume(items[1]);
         await Task.Delay(200);
@@ -600,6 +821,15 @@ static async Task Throws<T>(Func<Task> run, string message) where T : Exception
     try { await run(); }
     catch (T) { return; }
     throw new Exception(message + " (no exception)");
+}
+
+/// <summary>Short retry waits and connection recovery, so failure tests take seconds instead of minutes.</summary>
+static DownloadItem Tuned(DownloadItem d)
+{
+    d.RetryBase = TimeSpan.FromMilliseconds(5);
+    d.RetryCap = TimeSpan.FromMilliseconds(40);
+    d.RecoverMs = 100;
+    return d;
 }
 
 static DownloadItem New(string url, string dir, int connections, long speedLimit = 0, string? fileName = null) =>

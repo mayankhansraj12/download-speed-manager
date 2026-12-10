@@ -28,18 +28,26 @@ internal sealed class CompletedForm : Form
         var details = UiKit.Caption($"{Format.Bytes(item.Size ?? item.Received)} saved to {item.Folder}", muted: true);
         details.MaximumSize = new Size(LogicalToDeviceUnits(420), 0);
         var dontShow = new CheckBox { Text = "Don't show this again", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
+        var risk = Http.RiskOf(item.DisplayName);
         grid.Controls.Add(icon, 0, 0);
-        grid.SetRowSpan(icon, 3);
+        grid.SetRowSpan(icon, 4);
         grid.Controls.Add(heading, 1, 0);
         grid.Controls.Add(details, 1, 1);
-        grid.Controls.Add(dontShow, 1, 2);
+        if (Http.DescribeRisk(item.DisplayName) is { } warning)
+        {
+            // Say what the file really is where the choice to open it is made.
+            var note = UiKit.Caption(warning);
+            note.MaximumSize = new Size(LogicalToDeviceUnits(420), 0);
+            note.ForeColor = risk == NameRisk.Disguised ? Theme.DangerText : Theme.WarningText;
+            grid.Controls.Add(note, 1, 2);
+        }
+        grid.Controls.Add(dontShow, 1, 3);
 
         var open = UiKit.Button("Open", (_, _) =>
         {
             if (item.TargetPath is { } path) Shell.Open(path);
             Close();
         });
-        Theme.Tint(open, ButtonRole.Go);
         var folder = UiKit.Button("Open folder", (_, _) =>
         {
             Shell.Reveal(item);
@@ -51,9 +59,12 @@ internal sealed class CompletedForm : Form
         Controls.Add(buttons);
         // The dialog sizes itself to its text; with a short name and folder it must still fit the buttons.
         MinimumSize = SizeFromClientSize(new Size(buttons.GetPreferredSize(Size.Empty).Width, 0));
-        AcceptButton = open;
+        // A name posing as another type: Enter opens the folder, so the program isn't started by reflex.
+        var main = risk == NameRisk.Disguised ? folder : open;
+        Theme.Tint(main, ButtonRole.Go);
+        AcceptButton = main;
         CancelButton = close;
-        ActiveControl = open; // focus the main action, not the check box
+        ActiveControl = main; // focus the main action, not the check box
 
         Shown += (_, _) =>
         {

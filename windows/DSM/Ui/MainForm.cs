@@ -472,6 +472,7 @@ internal sealed partial class MainForm : Form
         Set(row, 5, d.Status == DownloadStatus.Error ? $"Error: {d.Error}" : Format.Status(d));
         Set(row, 6, Format.Date(d.CreatedAt));
         var tip = d.Status == DownloadStatus.Error ? $"{d.Error}\n{d.Url}" : d.Url;
+        if (Http.DescribeRisk(d.DisplayName) is { } warning) tip = $"{warning}\n{tip}";
         if (row.ToolTipText != tip) row.ToolTipText = tip;
     }
 

@@ -12,6 +12,7 @@ internal static class Program
     {
         // A private data folder for development and tests. Such a copy also leaves the registry alone.
         AppPaths.UseDataDir(Environment.GetEnvironmentVariable("DSM_DATA_DIR"));
+        ErrorLog.HookBackground(); // before the native-host branch, so its crashes are logged too
 
         // Started by a browser for the extension: speak native messaging on stdin/stdout, no UI.
         if (NativeHost.IsInvocation(args)) return NativeHost.Run();
@@ -71,15 +72,7 @@ internal static class Program
 
     private static void ReportCrash(Exception ex)
     {
-        try
-        {
-            Directory.CreateDirectory(AppPaths.DataDir);
-            File.AppendAllText(Path.Combine(AppPaths.DataDir, "errors.log"), $"{DateTime.Now:u} {ex}\n\n");
-        }
-        catch
-        {
-            // Nothing else to do.
-        }
+        ErrorLog.Write(ex, "UI thread");
         MessageBox.Show($"Something went wrong:\n\n{ex.Message}\n\nDetails were written to errors.log in the app's data folder.",
             AppPaths.AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
     }

@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Dsm;
 using Dsm.Engine;
 using Dsm.Integration;
@@ -34,6 +36,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("updates: an installer that doesn't match the checksum is deleted", UpdateBadInstaller),
     ("command line: --update asks the app to update", UpdateCommand),
     ("a test data folder keeps the app away from the registry", IsolatedCopy),
+    ("errors on background threads are written to errors.log", BackgroundErrorsLogged),
+    ("a failing listener doesn't change a download's result", ListenerErrorsContained),
 };
 
 var only = args.Length > 0 ? args[0] : null;
@@ -418,6 +422,88 @@ static Task IsolatedCopy()
         AppPaths.Isolated = true; // as set at the top: no test may touch the real registry
     }
     return Task.CompletedTask;
+}
+
+static async Task BackgroundErrorsLogged()
+{
+    var previous = AppPaths.DataDir;
+    await WithTemp(async dir =>
+    {
+        AppPaths.DataDir = Path.Combine(dir, "data");
+        try
+        {
+            ErrorLog.HookBackground();
+            ErrorLog.HookBackground(); // safe twice
+            var marker = Guid.NewGuid().ToString("N");
+            ErrorLog.Write(new InvalidOperationException("boom-1 " + marker), "test");
+            var text = File.ReadAllText(ErrorLog.FilePath);
+            Check(text.Contains("boom-1") && text.Contains("test") && text.Contains($"[{AppPaths.VersionText}]"), "entry content: " + text);
+            Check(Regex.IsMatch(text, @"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2} "), "the time states its offset: " + text.Split('\n')[0]);
+
+            ErrorLog.Write(new InvalidOperationException("twice " + marker), "test");
+            ErrorLog.Write(new InvalidOperationException("twice " + marker), "test");
+            Check(Regex.Matches(File.ReadAllText(ErrorLog.FilePath), "twice " + marker).Count == 1, "a repeat within a minute is written once");
+
+            var taskMarker = "boom-task " + marker;
+            ForgetFaultedTask(taskMarker);
+            var deadline = Stopwatch.StartNew();
+            while (!File.ReadAllText(ErrorLog.FilePath).Contains(taskMarker))
+            {
+                if (deadline.Elapsed.TotalSeconds > 5) throw new Exception("an unobserved task exception was not logged");
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                await Task.Delay(20);
+            }
+
+            File.AppendAllText(ErrorLog.FilePath, new string('x', 1024 * 1024 + 10));
+            ErrorLog.Write(new InvalidOperationException("after rotation " + marker), "test");
+            var dataDir = Path.Combine(dir, "data");
+            Check(File.Exists(Path.Combine(dataDir, "errors.old.log")), "a full log moves to errors.old.log");
+            Check(new FileInfo(ErrorLog.FilePath).Length < 64 * 1024, "the new log starts small");
+
+            var blocker = Path.Combine(dir, "a file");
+            File.WriteAllText(blocker, "");
+            AppPaths.DataDir = Path.Combine(blocker, "data");
+            ErrorLog.Write(new InvalidOperationException("nowhere to write " + marker), "test"); // must not throw
+        }
+        finally
+        {
+            AppPaths.DataDir = previous;
+        }
+    });
+}
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static void ForgetFaultedTask(string message)
+{
+    var task = Task.Run(() => throw new InvalidOperationException(message));
+    SpinWait.SpinUntil(() => task.IsCompleted);
+}
+
+static async Task ListenerErrorsContained()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    var previous = AppPaths.DataDir;
+    await WithTemp(async dir =>
+    {
+        AppPaths.DataDir = Path.Combine(dir, "data");
+        try
+        {
+            var folder = Path.Combine(dir, "files");
+            var d = New(server.BaseUrl + "/file", folder, 4);
+            var marker = "listener " + Guid.NewGuid().ToString("N");
+            d.StatusChanged += _ => throw new InvalidOperationException(marker);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, $"status {d.Status}: {d.Error}");
+            Check(Same(body, d.TargetPath!), "content differs");
+            Check(File.Exists(ErrorLog.FilePath) && File.ReadAllText(ErrorLog.FilePath).Contains(marker), "the listener's error is logged");
+        }
+        finally
+        {
+            AppPaths.DataDir = previous;
+        }
+    });
 }
 
 static async Task Throws<T>(Func<Task> run, string message) where T : Exception

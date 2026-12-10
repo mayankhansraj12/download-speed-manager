@@ -98,11 +98,18 @@ internal sealed partial class MainForm : Form
     private void MarkDirty()
     {
         if (!IsHandleCreated) return;
-        BeginInvoke(() =>
+        try
         {
-            _listDirty = true;
-            RefreshView();
-        });
+            BeginInvoke(() =>
+            {
+                _listDirty = true;
+                RefreshView();
+            });
+        }
+        catch (InvalidOperationException)
+        {
+            // The window was destroyed in between (during exit).
+        }
     }
 
     private void BuildTree()

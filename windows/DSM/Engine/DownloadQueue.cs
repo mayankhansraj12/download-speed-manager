@@ -126,9 +126,9 @@ public sealed class DownloadQueue
         {
             lock (_flushGate) Json.WriteAtomic(ListPath, Items.Select(i => i.ToRecord()).ToList());
         }
-        catch
+        catch (Exception ex)
         {
-            // Retried on the next change.
+            ErrorLog.Write(ex, "Saving the download list"); // retried on the next change
         }
     }
 

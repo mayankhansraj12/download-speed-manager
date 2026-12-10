@@ -226,7 +226,18 @@ public sealed partial class DownloadItem
     {
         if (Status == status) return;
         Status = status;
-        StatusChanged?.Invoke(this);
+        Raise(StatusChanged, "StatusChanged handler");
+    }
+
+    /// <summary>Call every listener on its own: a listener's problem must not change the download's result.</summary>
+    private void Raise(Action<DownloadItem>? handlers, string source)
+    {
+        if (handlers is null) return;
+        foreach (var handler in handlers.GetInvocationList().Cast<Action<DownloadItem>>())
+        {
+            try { handler(this); }
+            catch (Exception ex) { ErrorLog.Write(ex, source); }
+        }
     }
 
     /// <summary>Once a second: speeds, stall recycling, connection-limit recovery, progress events.</summary>
@@ -280,11 +291,11 @@ public sealed partial class DownloadItem
             foreach (var attempt in stalled) TryCancel(attempt);
             reschedule?.Invoke();
             if (Status == DownloadStatus.Downloading) _ = SaveStateAsync();
-            Progress?.Invoke(this);
+            Raise(Progress, "Progress handler");
         }
-        catch
+        catch (Exception ex)
         {
-            // A timer callback must never take the application down.
+            ErrorLog.Write(ex, "Download timer"); // a timer callback must never take the application down
         }
     }
 

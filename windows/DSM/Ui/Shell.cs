@@ -225,7 +225,9 @@ internal sealed class Shell : ApplicationContext
     /// <summary>Run on the UI thread.</summary>
     public void Post(Action action)
     {
-        if (!_main.IsDisposed && _main.IsHandleCreated) _main.BeginInvoke(action);
+        if (_main.IsDisposed || !_main.IsHandleCreated) return;
+        try { _main.BeginInvoke(action); }
+        catch (InvalidOperationException) { /* the window closed in between (during exit) */ }
     }
 
     public void ShowMain()

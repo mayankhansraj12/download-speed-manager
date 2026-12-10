@@ -33,6 +33,14 @@ public static class AppPaths
         Isolated = true;
     }
 
+    /// <summary>The version this exe was built as. Everything that shows or sends a version reads it here.</summary>
+    public static Version Version { get; } = Normalize(typeof(AppPaths).Assembly.GetName().Version);
+
+    /// <summary>"1.2.1": <see cref="Version"/> as people and servers see it.</summary>
+    public static string VersionText => Version.ToString(3);
+
+    private static Version Normalize(Version? v) => v is null ? new Version(0, 0, 0) : new Version(v.Major, v.Minor, Math.Max(0, v.Build));
+
     public static string ExecutablePath => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, AppId + ".exe");
 }
 

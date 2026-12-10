@@ -82,7 +82,7 @@ public sealed partial class DownloadItem
         Category = record.Category;
         Status = record.Status;
         Size = record.Size;
-        Received = record.Received;
+        Received = record.Status == DownloadStatus.Cancelled ? 0 : record.Received; // lists saved by 1.2.0 kept it
         Connections = Math.Clamp(record.Connections, 1, 32);
         _limiter.Rate = record.SpeedLimit;
         Resumable = record.Resumable;
@@ -169,7 +169,7 @@ public sealed partial class DownloadItem
         }
     }
 
-    /// <summary>Stop and delete the partial file. Completed files are left alone.</summary>
+    /// <summary>Stop, delete the partial file and forget the progress. Completed files are left alone.</summary>
     public async Task CancelAsync()
     {
         if (Status == DownloadStatus.Completed) return;
@@ -181,12 +181,35 @@ public sealed partial class DownloadItem
             _cts?.Cancel();
             await running;
         }
-        if (TargetPath is not null)
-        {
-            TryDelete(PartPath);
-            TryDelete(MetaPath);
-        }
+        if (Status == DownloadStatus.Completed) return; // it finished before the cancel landed: keep the file
+        await DiscardAsync();
         SetStatus(DownloadStatus.Cancelled);
+    }
+
+    /// <summary>Delete the partial files and forget the progress. Safe to call twice.</summary>
+    private async Task DiscardAsync()
+    {
+        await _saveLock.WaitAsync(); // a resume save in flight must not re-create the .part.dsm
+        try
+        {
+            lock (_sync)
+            {
+                _segments.Clear(); // also stops later saves: there is nothing left to save
+                Received = 0;
+                Speed = 0;
+                Error = null;
+            }
+            if (TargetPath is not null)
+            {
+                TryDelete(PartPath);
+                TryDelete(MetaPath);
+                TryDelete(MetaPath + ".tmp");
+            }
+        }
+        finally
+        {
+            _saveLock.Release();
+        }
     }
 
     public void SetConnections(int count)
@@ -324,6 +347,10 @@ public sealed partial class DownloadItem
         await _saveLock.WaitAsync();
         try
         {
+            lock (_sync)
+            {
+                if (_segments.Count == 0) return; // discarded while this save waited
+            }
             var tmp = MetaPath + ".tmp";
             await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(state, Json.Options));
             File.Move(tmp, MetaPath, overwrite: true);

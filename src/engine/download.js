@@ -93,6 +93,7 @@ export class Download extends EventEmitter {
     }
   }
 
+  /** Stop, delete the partial file and forget the progress. A completed file is left alone. */
   async cancel() {
     if (this.status === "completed") return;
     this.#cancelRequested = true;
@@ -100,11 +101,21 @@ export class Download extends EventEmitter {
       this.#abort.abort();
       await this.#running;
     }
-    if (this.fileName) {
-      await rm(this.partPath, { force: true });
-      await rm(this.metaPath, { force: true });
-    }
+    if (this.status === "completed") return; // it finished before the cancel landed: keep the file
+    await this.#discard();
     this.#setStatus("cancelled");
+  }
+
+  /** Delete the partial files and forget the progress. Safe to call twice. */
+  async #discard() {
+    this.segments = []; // also stops later saves: there is nothing left to save
+    this.received = 0;
+    this.speed = 0;
+    this.error = null;
+    await this.#saving; // a save in flight must not re-create the sidecar
+    if (this.fileName) {
+      for (const path of [this.partPath, this.metaPath, `${this.metaPath}.tmp`]) await rm(path, { force: true });
+    }
   }
 
   setSpeedLimit(bytesPerSecond) {
@@ -196,7 +207,9 @@ export class Download extends EventEmitter {
       this.#setStatus("completed");
     } catch (err) {
       if (!signal.aborted) this.error = err?.message ?? String(err);
-      await this.#saveState(true);
+      // Discard before the status event, so listeners and the saved list see the reset values.
+      if (signal.aborted && this.#cancelRequested) await this.#discard();
+      else await this.#saveState(true);
       this.#setStatus(signal.aborted ? (this.#cancelRequested ? "cancelled" : "paused") : "error");
     } finally {
       clearInterval(ticker);

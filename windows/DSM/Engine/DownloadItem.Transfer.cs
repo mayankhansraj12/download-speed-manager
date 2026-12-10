@@ -70,12 +70,13 @@ public sealed partial class DownloadItem
         }
         catch (Exception ex)
         {
-            if (!ct.IsCancellationRequested) Error = Http.Describe(ex);
-            await SaveStateAsync(force: true);
+            var stopped = ct.IsCancellationRequested;
+            if (!stopped) Error = Http.Describe(ex);
+            // Discard before the status event, so every listener and the saved list see the reset values.
+            if (stopped && _cancelRequested) await DiscardAsync();
+            else await SaveStateAsync(force: true);
             Speed = 0;
-            SetStatus(ct.IsCancellationRequested
-                ? (_cancelRequested ? DownloadStatus.Cancelled : DownloadStatus.Paused)
-                : DownloadStatus.Error);
+            SetStatus(stopped ? (_cancelRequested ? DownloadStatus.Cancelled : DownloadStatus.Paused) : DownloadStatus.Error);
         }
     }
 

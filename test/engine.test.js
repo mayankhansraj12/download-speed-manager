@@ -327,3 +327,33 @@ test("shutdown pauses running downloads and starts nothing new", async () => {
     await srv.close();
   }
 });
+
+test("cancel forgets the progress and removes the partial files", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body, { delayFor: () => 25 });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 });
+      const events = [];
+      d.on("status", (status) => events.push([status, d.received]));
+      const run = d.start();
+      while (d.received < 2 * MB) await wait(20);
+      await d.cancel();
+      await run;
+      assert.equal(d.status, "cancelled");
+      assert.equal(d.received, 0);
+      assert.equal(d.segments.length, 0);
+      assert.equal(d.toJSON().received, 0);
+      assert.deepEqual(d.toJSON().segments, []);
+      assert.equal(d.size, body.length, "the size of the file on the server is kept");
+      assert.deepEqual(await readdir(dir), []);
+      assert.ok(events.some(([status, received]) => status === "cancelled" && received === 0), "the cancelled event carries the reset values");
+
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+    });
+  } finally {
+    await srv.close();
+  }
+});

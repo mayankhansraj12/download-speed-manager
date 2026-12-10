@@ -221,8 +221,11 @@ function renderRow(d) {
   setText(status, d.status);
   status.dataset.status = d.status;
 
-  const pct = d.size ? Math.floor((d.received / d.size) * 100) : null;
-  const sizes = d.size ? `${formatBytes(d.received)} of ${formatBytes(d.size)} (${pct}%)` : formatBytes(d.received);
+  const cancelled = d.status === "cancelled"; // no progress to show: the size alone, or nothing
+  const pct = d.size && !cancelled ? Math.floor((d.received / d.size) * 100) : null;
+  const sizes = cancelled
+    ? (d.size ? formatBytes(d.size) : "")
+    : d.size ? `${formatBytes(d.received)} of ${formatBytes(d.size)} (${pct}%)` : formatBytes(d.received);
   setText(row.querySelector(".sizes"), sizes);
   const map = row.querySelector(".map");
   const value = d.status === "completed" ? 100 : pct;

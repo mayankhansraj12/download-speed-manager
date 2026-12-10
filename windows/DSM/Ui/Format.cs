@@ -30,7 +30,9 @@ internal static class Format
         return $"{t.Seconds} s";
     }
 
-    public static string Percent(DownloadItem d) => d.Fraction is double f ? $"{f * 100:0.0}%" : "";
+    /// <summary>"42.0%", or "" when unknown. A cancelled download has no progress to show.</summary>
+    public static string Percent(DownloadItem d) =>
+        d.Status != DownloadStatus.Cancelled && d.Fraction is double f ? $"{f * 100:0.0}%" : "";
 
     public static string Status(DownloadItem d) => d.Status switch
     {

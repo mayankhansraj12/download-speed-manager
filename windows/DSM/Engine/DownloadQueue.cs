@@ -93,7 +93,8 @@ public sealed class DownloadQueue
     public async Task RemoveAsync(DownloadItem item, bool deleteFile)
     {
         if (item.Status != DownloadStatus.Completed) await item.CancelAsync();
-        else if (deleteFile && item.TargetPath is { } path) TryDelete(path);
+        // Checked again: a download that finished while being cancelled is a complete file now.
+        if (item.Status == DownloadStatus.Completed && deleteFile && item.TargetPath is { } path) TryDelete(path);
         lock (_gate) _items.Remove(item);
         ItemRemoved?.Invoke(item);
         ScheduleSave();

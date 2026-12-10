@@ -50,7 +50,8 @@ export class DownloadManager extends EventEmitter {
     for (const record of data.downloads ?? []) {
       // Anything interrupted comes back paused; the .part.dsm sidecar knows where to resume.
       const status = ["completed", "error", "cancelled"].includes(record.status) ? record.status : "paused";
-      this.#track(new Download({ ...record, status }, { globalThrottle: this.throttle }));
+      const received = status === "cancelled" ? 0 : record.received; // lists saved by 1.2.0 kept it
+      this.#track(new Download({ ...record, status, received }, { globalThrottle: this.throttle }));
     }
   }
 
@@ -100,11 +101,9 @@ export class DownloadManager extends EventEmitter {
 
   async remove(id, { deleteFile = false } = {}) {
     const download = this.#require(id);
-    if (download.status === "completed") {
-      if (deleteFile) await rm(download.targetPath, { force: true });
-    } else {
-      await download.cancel();
-    }
+    if (download.status !== "completed") await download.cancel();
+    // Checked again: a download that finished while being cancelled is a complete file now.
+    if (download.status === "completed" && deleteFile) await rm(download.targetPath, { force: true });
     download.removeAllListeners();
     this.#downloads.delete(id);
     this.#persist();

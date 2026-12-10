@@ -24,6 +24,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("fast connections take over a slow segment", SlowSegmentTakeover),
     ("a connection that goes silent is recycled", StalledConnection),
     ("pause and resume continue from the saved segments", PauseAndResume),
+    ("cancel forgets the progress and removes the partial files", CancelResetsProgress),
+    ("a download that finishes while being cancelled stays finished", CancelAfterFinish),
     ("speed limit holds the transfer near the configured rate", SpeedLimit),
     ("adapts when the server caps connections (HTTP 429)", ConnectionCap),
     ("queue respects the simultaneous-download limit", QueueConcurrency),
@@ -159,6 +161,58 @@ static async Task PauseAndResume()
         Check(Same(body, resumed.TargetPath!), "content differs");
         Check(Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
     });
+}
+
+static async Task CancelResetsProgress()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var events = new List<(DownloadStatus Status, long Received)>();
+        d.StatusChanged += item => { lock (events) events.Add((item.Status, item.Received)); };
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+        await d.CancelAsync();
+        await run;
+        Check(d.Status == DownloadStatus.Cancelled, $"status was {d.Status}");
+        Check(d.Received == 0 && d.SnapshotSegments().Length == 0 && d.Speed == 0, $"progress kept: {d.Received} bytes, {d.SnapshotSegments().Length} segments");
+        Check(d.Fraction == 0 && Dsm.Ui.Format.Percent(d) == "", $"fraction {d.Fraction}, percent '{Dsm.Ui.Format.Percent(d)}'");
+        Check(d.ToRecord().Received == 0, "the saved record keeps the old byte count");
+        Check(d.Size == body.Length, "the size of the file on the server is kept");
+        Check(Names(dir).Length == 0, "leftover files: " + string.Join(", ", Names(dir)));
+        lock (events) Check(events.Any(e => e == (DownloadStatus.Cancelled, 0)), "the Cancelled event must carry the reset values");
+
+        var cancelledRecord = d.ToRecord();
+        cancelledRecord.Received = 1234; // as a list saved by 1.2.0 holds it
+        Check(new DownloadItem(cancelledRecord).Received == 0, "a cancelled entry from an older list shows no progress");
+
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs after starting again");
+    });
+}
+
+static async Task CancelAfterFinish()
+{
+    var body = RandomNumberGenerator.GetBytes(64 * KB);
+    using var server = new RangeServer(body);
+    for (var i = 0; i < 100; i++)
+    {
+        await WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/file", dir, 1);
+            var run = d.StartAsync();
+            await WaitUntil(() => d.Received == body.Length || d.Status == DownloadStatus.Completed, "the whole body");
+            await d.CancelAsync();
+            await run;
+            var path = Path.Combine(dir, "test file.bin");
+            if (d.Status == DownloadStatus.Completed) Check(File.Exists(path) && Same(body, path), $"run {i}: completed but the file is wrong");
+            else if (d.Status == DownloadStatus.Cancelled) Check(Names(dir).Length == 0 && d.Received == 0, $"run {i}: cancelled but left {string.Join(", ", Names(dir))}, {d.Received} bytes");
+            else throw new Exception($"run {i}: unexpected status {d.Status}");
+        });
+    }
 }
 
 static async Task SpeedLimit()

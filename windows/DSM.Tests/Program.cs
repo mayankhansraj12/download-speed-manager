@@ -24,6 +24,7 @@ AppPaths.DataDir = Path.Combine(testData, "data");
 AppPaths.LocalDir = Path.Combine(testData, "local");
 // Finished test downloads must not call the real Windows attachment API; the mark tests turn it on through WithMark.
 MarkOfTheWeb.Enabled = false;
+MarkOfTheWeb.HeldOff = true;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -68,7 +69,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("cookies in the download list are encrypted and leave it when a download finishes", SecretsAtRest),
     ("a download list from an older version is converted when it is opened", SecretsMigration),
     ("secrets from another account, another site or a damaged list are ignored, not fatal", SecretsUnreadableElsewhere),
+    ("finished downloads carry the Mark of the Web before they get their final name", MarkApplied),
     ("the mark follows the setting, Windows zones and policy", MarkRules),
+    ("a file removed by security software is reported as blocked, not complete", MarkBlocked),
+    ("a slow security check doesn't hold a finished download", MarkSlowCheck),
     ("Windows accepts an ordinary file and never loses one to a long address or path", MarkWithWindows),
     ("the download folder's drive is asked whether it can keep the mark", MarkDrive),
 };
@@ -1225,8 +1229,164 @@ static async Task MarkRules()
         == "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://h.example/f.zip\r\n", "zone 3 without a referrer");
     Check(Encoding.ASCII.GetString(MarkOfTheWeb.Text(4, "about:internet", null))
         == "[ZoneTransfer]\r\nZoneId=4\r\nHostUrl=about:internet\r\n", "zone 4");
-    await Task.CompletedTask;
+
+    await MarkDownloads();
 }
+
+static async Task MarkApplied()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 5 };
+    var calls = new List<(string Path, string? Mark)>();
+    await WithMark(() => WithTemp(async dir =>
+    {
+        var streams = MarkOfTheWeb.SupportedOn(dir);
+        var d = new DownloadItem(new DownloadRecord
+        {
+            Url = server.BaseUrl + "/file?token=SECRET", Folder = dir, Connections = 4,
+            Headers = new() { ["referer"] = "https://user:pw@example.com/page?session=SECRET" },
+        });
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(d.Mark == (streams ? MarkResult.Marked : MarkResult.NotSupported), $"mark: {d.Mark}");
+        lock (calls) Check(calls.Count == 1 && calls[0].Path == Path.GetFullPath(d.TargetPath!), "Windows checks the file once, under its final name: " + string.Join(", ", calls.Select(c => c.Path)));
+        if (streams)
+        {
+            var expected = $"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/page\r\nHostUrl={server.BaseUrl}/file\r\n";
+            Check(MarkOfTheWeb.Read(d.TargetPath!) == expected, "the stream: " + MarkOfTheWeb.Read(d.TargetPath!));
+            lock (calls) Check(calls[0].Mark == expected, "the file was marked before Windows was asked: " + calls[0].Mark);
+            var mark = MarkOfTheWeb.Read(d.TargetPath!)!;
+            Check(!mark.Contains("SECRET") && !mark.Contains("user:pw"), "the mark holds a token or a password");
+        }
+        Check(Names(dir).SequenceEqual([d.FileName!]), "files: " + string.Join(", ", Names(dir)));
+    }), services: (path, _, _) =>
+    {
+        lock (calls) calls.Add((path, MarkOfTheWeb.Read(path)));
+        return 0;
+    });
+}
+
+static async Task MarkDownloads()
+{
+    var body = RandomNumberGenerator.GetBytes(64 * KB);
+    using var server = new RangeServer(body);
+    async Task<(DownloadItem Item, string? Mark, int Calls)> Run(string path = "/file", Action? setup = null, int zone = 3, bool policy = true)
+    {
+        var calls = 0;
+        (DownloadItem, string?, int) outcome = default;
+        await WithMark(() => WithTemp(async dir =>
+        {
+            setup?.Invoke();
+            var d = New(server.BaseUrl + path, dir, 2);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, d.Error);
+            outcome = (d, MarkOfTheWeb.Read(d.TargetPath!), Volatile.Read(ref calls));
+        }), zone, policy, (_, _, _) => { Interlocked.Increment(ref calls); return 0; });
+        return outcome;
+    }
+
+    string? folderCheck = null;
+    await WithTemp(dir => { folderCheck = MarkOfTheWeb.SupportedOn(dir) ? "yes" : "no"; return Task.CompletedTask; });
+    var streams = folderCheck == "yes";
+
+    var off = await Run(setup: () => MarkOfTheWeb.Enabled = false);
+    Check(off.Item.Mark == MarkResult.Off && off.Mark is null && off.Calls == 0, $"setting off: {off.Item.Mark}, {off.Calls} calls");
+
+    var intranet = await Run(zone: 1);
+    Check(intranet.Item.Mark == MarkResult.TrustedSource && intranet.Mark is null && intranet.Calls == 1, $"intranet: {intranet.Item.Mark}, {intranet.Calls} calls");
+
+    var policy = await Run(policy: false);
+    Check(policy.Item.Mark == MarkResult.PolicyOff && policy.Mark is null, $"policy: {policy.Item.Mark}");
+
+    var redirected = await Run("/redirect", () => MarkOfTheWeb.ZoneOf = url => url.Contains("/redirect") ? 3 : 1);
+    Check(redirected.Item.Mark == (streams ? MarkResult.Marked : MarkResult.NotSupported), $"the least trusted address decides: {redirected.Item.Mark}");
+
+    var restricted = await Run(zone: 4);
+    if (streams) Check(restricted.Mark?.Contains("ZoneId=4\r\n") == true, "restricted sites: " + restricted.Mark);
+}
+
+static async Task MarkBlocked()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    async Task<DownloadItem> Run(int result, bool remove, int sleepMs = 0)
+    {
+        DownloadItem? item = null;
+        await WithMark(() => WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/file", dir, 4);
+            var statuses = new List<DownloadStatus>();
+            d.StatusChanged += i => { lock (statuses) statuses.Add(i.Status); };
+            await d.StartAsync();
+            item = d;
+            if (remove)
+            {
+                lock (statuses) Check(!statuses.Contains(DownloadStatus.Completed), "a removed file was reported complete");
+                await Task.Delay(2500); // a resume save would have happened by now
+                Check(Names(dir).Length == 0, "files after the block: " + string.Join(", ", Names(dir)));
+            }
+        }), services: (path, _, _) =>
+        {
+            if (sleepMs > 0) Thread.Sleep(sleepMs);
+            if (remove) File.Delete(path);
+            return result;
+        });
+        return item!;
+    }
+
+    var antivirus = await Run(unchecked((int)0x80004005), remove: true, sleepMs: 1200); // long enough for a progress tick
+    Check(antivirus.Status == DownloadStatus.Error && antivirus.Error?.Contains("antivirus") == true, $"{antivirus.Status}: {antivirus.Error}");
+    Check(antivirus.Mark == MarkResult.Blocked, $"mark: {antivirus.Mark}");
+
+    var policy = await Run(unchecked((int)0x800C000E), remove: true);
+    Check(policy.Status == DownloadStatus.Error && policy.Error?.Contains("policy") == true, $"{policy.Status}: {policy.Error}");
+
+    var kept = await Run(unchecked((int)0x80004005), remove: false);
+    Check(kept.Status == DownloadStatus.Completed, $"a file that is still there is complete, whatever the answer: {kept.Status}");
+}
+
+static async Task MarkSlowCheck()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    Func<string, string, string?, int> slow = (_, _, _) =>
+    {
+        entered.TrySetResult();
+        Thread.Sleep(5000);
+        return 0;
+    };
+
+    await WithMark(() => WithTemp(async dir =>
+    {
+        // Longer than the 2 s between resume saves, so a progress tick that would save falls inside the check.
+        MarkOfTheWeb.ServicesTimeout = TimeSpan.FromMilliseconds(3500);
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && watch.Elapsed.TotalSeconds < 5.5, $"{d.Status} after {watch.Elapsed.TotalSeconds:F1} s");
+        if (MarkOfTheWeb.SupportedOn(dir)) Check(MarkOfTheWeb.Read(d.TargetPath!)?.Contains("ZoneId=3") == true, "the stamp stands");
+        await Task.Delay(2500); // no resume file may appear next to the finished one
+        Check(Names(dir).SequenceEqual([d.FileName!]), "files: " + string.Join(", ", Names(dir)));
+    }), services: slow);
+
+    entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    await WithMark(() => WithTemp(async dir =>
+    {
+        MarkOfTheWeb.ServicesTimeout = TimeSpan.FromSeconds(30);
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var run = d.StartAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Check(d.Checking, "the download says it is being checked");
+        var watch = Stopwatch.StartNew();
+        await d.PauseAsync();
+        await run;
+        Check(watch.Elapsed.TotalSeconds < 1, $"pause took {watch.Elapsed.TotalSeconds:F1} s");
+        Check(d.Status == DownloadStatus.Completed && !d.Checking, $"pausing during the check: {d.Status}");
+        Check(Names(dir).SequenceEqual([d.FileName!]), "files: " + string.Join(", ", Names(dir)));
+    }), services: slow);
+}
+
 
 static async Task MarkWithWindows()
 {
@@ -1283,6 +1443,26 @@ static Task MarkDrive()
     Check(MarkOfTheWeb.SupportedOn(@"Q:\nowhere") || DriveInfo.GetDrives().Any(d => d.Name.StartsWith('Q')), "a missing drive counts as able");
     Check(MarkOfTheWeb.SupportedOn(""), "no folder counts as able");
     return Task.CompletedTask;
+}
+
+/// <summary>Turn the mark on with fake Windows answers, and put every seam back afterwards.</summary>
+static async Task WithMark(Func<Task> run, int zone = 3, bool policy = true, Func<string, string, string?, int>? services = null)
+{
+    var (enabled, zoneOf, policyAllows, real, timeout) =
+        (MarkOfTheWeb.Enabled, MarkOfTheWeb.ZoneOf, MarkOfTheWeb.PolicyAllows, MarkOfTheWeb.Services, MarkOfTheWeb.ServicesTimeout);
+    MarkOfTheWeb.Enabled = true;
+    MarkOfTheWeb.ZoneOf = _ => zone;
+    MarkOfTheWeb.PolicyAllows = () => policy;
+    MarkOfTheWeb.Services = services ?? ((_, _, _) => 0);
+    try { await run(); }
+    finally
+    {
+        MarkOfTheWeb.Enabled = enabled;
+        MarkOfTheWeb.ZoneOf = zoneOf;
+        MarkOfTheWeb.PolicyAllows = policyAllows;
+        MarkOfTheWeb.Services = real;
+        MarkOfTheWeb.ServicesTimeout = timeout;
+    }
 }
 
 static async Task Throws<T>(Func<Task> run, string message) where T : Exception

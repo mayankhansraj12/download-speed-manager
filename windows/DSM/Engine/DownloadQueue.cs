@@ -116,6 +116,7 @@ public sealed class DownloadQueue
     {
         _global.Rate = Settings.GlobalSpeedLimit;
         Http.PreferIPv4 = Settings.PreferIPv4;
+        MarkOfTheWeb.Enabled = Settings.MarkDownloads && !MarkOfTheWeb.HeldOff;
         Pump();
     }
 

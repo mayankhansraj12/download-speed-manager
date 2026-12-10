@@ -22,6 +22,9 @@ public static class MarkOfTheWeb
     /// <summary>Options → Save to; on by default. The test runner turns it off.</summary>
     public static bool Enabled { get; set; } = true;
 
+    /// <summary>Tests: settings can't turn the mark on, so ordinary test downloads never reach the Windows API.</summary>
+    internal static bool HeldOff;
+
     // Seams for tests; the defaults ask Windows.
     internal static Func<string, int> ZoneOf = SystemZone;
     internal static Func<bool> PolicyAllows = SystemPolicyAllows;

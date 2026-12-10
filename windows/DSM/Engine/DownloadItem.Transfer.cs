@@ -12,6 +12,8 @@ public sealed partial class DownloadItem
         _lastTick = Environment.TickCount64;
         _windowBytes = 0;
         _fatal = null;
+        lock (_sync) _finishing = false;
+        Mark = null;
         LastTryAt = DateTime.Now;
         using var timer = new System.Threading.Timer(_ => Tick(), null, 1000, 1000);
         try
@@ -61,9 +63,28 @@ public sealed partial class DownloadItem
                 }
             }
 
+            lock (_sync) _finishing = true;
             await _saveLock.WaitAsync(CancellationToken.None); // let an in-flight resume save finish
             _saveLock.Release();
+
+            // Mark of the Web: stamped before the final name exists, then checked by Windows under that name.
+            var source = (FinalUrl ?? new Uri(Url)).AbsoluteUri;
+            Headers.TryGetValue("referer", out var referrer);
+            var stamp = MarkOfTheWeb.Stamp(PartPath, [Url, source, referrer], source, referrer);
             MoveIntoPlace();
+
+            Checking = true;
+            var (blocked, result) = await MarkOfTheWeb.CheckAsync(TargetPath!, source, referrer, ct);
+            Checking = false;
+            if (blocked)
+            {
+                Mark = MarkResult.Blocked;
+                throw new DownloadError(MarkOfTheWeb.Describe(result));
+            }
+            Mark = stamp is MarkResult.NotSupported or MarkResult.Failed && MarkOfTheWeb.Read(TargetPath!) is not null
+                ? MarkResult.Marked // Windows managed what our own write could not
+                : stamp;
+
             ForgetSecrets();
             CompletedAt = DateTime.Now;
             Speed = 0;
@@ -71,6 +92,7 @@ public sealed partial class DownloadItem
         }
         catch (Exception ex)
         {
+            Checking = false;
             var stopped = ct.IsCancellationRequested;
             if (!stopped) Error = Http.Describe(ex);
             if (!stopped && SecretsUnreadable && ex is HttpStatusError { Status: 401 or 403 })

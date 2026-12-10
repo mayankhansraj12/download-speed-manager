@@ -80,6 +80,7 @@ public sealed partial class DownloadItem
     private long _lastSave;
     private string? _validator;
     private string? _sealed; // the secret headers as they are written to the list
+    private bool _finishing; // guarded by _sync: the transfer is done, no more resume saves
 
     public DownloadItem(DownloadRecord record, Throttle? globalThrottle = null, Func<string, string>? folderFor = null)
     {
@@ -139,6 +140,12 @@ public sealed partial class DownloadItem
     public DateTime? CompletedAt { get; private set; }
     public DateTime? LastTryAt { get; private set; }
     public IReadOnlyDictionary<string, string> Headers { get; private set; }
+
+    /// <summary>What happened to the Mark of the Web on this run. Not saved in the list.</summary>
+    public MarkResult? Mark { get; private set; }
+
+    /// <summary>True while Windows checks the finished file.</summary>
+    public bool Checking { get; private set; }
 
     /// <summary>The saved sign-in (cookie, Authorization) was written by another Windows account or PC, or for another site.</summary>
     public bool SecretsUnreadable { get; private set; }
@@ -381,6 +388,7 @@ public sealed partial class DownloadItem
         ResumeState state;
         lock (_sync)
         {
+            if (_finishing) return; // the sidecar is deleted when the file is moved into place; never write it again
             var now = Environment.TickCount64;
             if (_segments.Count == 0 || (!force && now - _lastSave < SaveIntervalMs)) return;
             _lastSave = now;
@@ -395,7 +403,7 @@ public sealed partial class DownloadItem
         {
             lock (_sync)
             {
-                if (_segments.Count == 0) return; // discarded while this save waited
+                if (_segments.Count == 0 || _finishing) return; // discarded, or finished, while this save waited
             }
             var tmp = MetaPath + ".tmp";
             await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(state, Json.Options));

@@ -7,6 +7,7 @@ import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DownloadManager } from "./engine/manager.js";
 import { isMain } from "./is-main.js";
+import { VERSION } from "./version.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PUBLIC_DIR = join(ROOT, "public");
@@ -126,7 +127,7 @@ export async function startServer({
     }
     const { pathname, searchParams } = new URL(req.url, `http://${req.headers.host}`);
 
-    if (req.method === "GET" && pathname === "/api/ping") return send(res, 200, { app: "download-speed-manager", version: "0.1.0" });
+    if (req.method === "GET" && pathname === "/api/ping") return send(res, 200, { app: "download-speed-manager", version: VERSION });
     if (req.method === "GET" && pathname === "/api/downloads") return send(res, 200, manager.list());
     if (req.method === "POST" && pathname === "/api/downloads") {
       return send(res, 201, manager.add(toAddOptions(await readJson(req))).toJSON());

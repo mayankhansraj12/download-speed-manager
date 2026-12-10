@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startServer } from "../src/server.js";
+import { VERSION } from "../src/version.js";
 
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -78,6 +79,7 @@ test("API accepts the UI/extension, refuses websites, and completes a download",
 
     const page = await call(app.port, "GET", "/api/ping");
     assert.equal(page.json.app, "download-speed-manager");
+    assert.equal(page.json.version, VERSION);
   } finally {
     await app.close();
     files.closeAllConnections();

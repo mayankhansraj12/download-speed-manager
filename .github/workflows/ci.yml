@@ -55,6 +55,20 @@ jobs:
         with:
           node-version: 22
 
+      # The CHANGELOG is the source of the version: the files that also carry it must match its newest section.
+      - name: Check the version numbers agree
+        run: |
+          node -e "
+            const fs = require('fs');
+            const newest = /^## \[(\d+\.\d+\.\d+)\]/m.exec(fs.readFileSync('CHANGELOG.md', 'utf8'));
+            if (!newest) throw new Error('CHANGELOG.md has no ## [x.y.z] section');
+            for (const file of ['package.json', 'extension/manifest.json']) {
+              const version = JSON.parse(fs.readFileSync(file, 'utf8')).version;
+              if (version !== newest[1]) throw new Error(file + ' says ' + version + ', but the newest CHANGELOG section is ' + newest[1]);
+            }
+            console.log('package.json and extension/manifest.json match CHANGELOG.md: ' + newest[1]);
+          "
+
       # The engine has no runtime dependencies, so nothing needs installing to test it.
       - name: Test the Node engine
         run: npm test

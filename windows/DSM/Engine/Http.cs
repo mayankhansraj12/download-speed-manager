@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
+using Dsm.Platform;
 
 namespace Dsm.Engine;
 
@@ -29,7 +30,8 @@ public sealed record ProbeResult(Uri FinalUri, long? Size, bool Resumable, strin
 
 public static partial class Http
 {
-    public const string UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DownloadSpeedManager/1.0";
+    /// <summary>The fallback User-Agent. Downloads caught from a browser send the browser's own.</summary>
+    public static readonly string UserAgent = $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) DownloadSpeedManager/{AppPaths.VersionText}";
 
     /// <summary>Try IPv4 addresses first (as IDM does), falling back to IPv6.</summary>
     public static bool PreferIPv4 { get; set; } = true;

@@ -54,6 +54,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("browser status says what is known, and no more", BrowserStatusRules),
     ("the native host records which browser reached it", BrowserSeenRecords),
     ("updates: version numbers and the built-in signing key", UpdateBasics),
+    ("one version number everywhere", VersionStrings),
     ("updates: a signed newer release is offered and its installer verified", UpdateAvailable),
     ("updates: unsigned, altered or older releases are refused", UpdateRefused),
     ("updates: an installer that doesn't match the checksum is deleted", UpdateBadInstaller),
@@ -714,6 +715,32 @@ static Task UpdateBasics()
         using var key = ECDsa.Create();
         key.ImportSubjectPublicKeyInfo(Convert.FromBase64String(publicKey), out _);
         Check(key.KeySize == 256, "update keys are P-256");
+    }
+    return Task.CompletedTask;
+}
+
+static Task VersionStrings()
+{
+    // Local builds are 1.0.0 and releases take the tag's number, so only the agreement inside the app is checked;
+    // CI compares package.json and the extension's manifest with the CHANGELOG.
+    Check(Http.UserAgent.EndsWith("DownloadSpeedManager/" + AppPaths.VersionText), Http.UserAgent);
+    Check(UpdateService.CurrentVersion == AppPaths.Version, "the updater uses the app's version");
+    Check(AppPaths.VersionText == AppPaths.Version.ToString(3), AppPaths.VersionText);
+
+    var previous = BrowserSeen.FolderOverride;
+    BrowserSeen.FolderOverride = Path.Combine(Path.GetTempPath(), "dsm-test-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        using var ping = JsonDocument.Parse("""{"type":"ping"}""");
+        var reply = JsonDocument.Parse(JsonSerializer.Serialize(NativeHost.Handle(ping.RootElement, firefox: false))).RootElement;
+        Check(reply.GetProperty("version").GetString() == AppPaths.VersionText, "ping version: " + reply.GetProperty("version"));
+        Check(reply.GetProperty("appVersion").GetString() == AppPaths.VersionText, "ping appVersion");
+        Check(reply.GetProperty("protocol").GetInt32() == NativeHost.Protocol && NativeHost.Protocol == 1, "ping protocol");
+    }
+    finally
+    {
+        try { Directory.Delete(BrowserSeen.FolderOverride, recursive: true); } catch { /* best effort */ }
+        BrowserSeen.FolderOverride = previous;
     }
     return Task.CompletedTask;
 }

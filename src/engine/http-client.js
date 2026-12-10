@@ -3,6 +3,7 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import { posix } from "node:path";
+import { VERSION } from "../version.js";
 
 // Try IPv4 addresses first; it is often the faster, more reliable route. IPv6 stays
 // available as a fallback through Node's happy-eyeballs connect. DSM_IP_FAMILY=auto keeps OS order.
@@ -10,7 +11,7 @@ const PREFER_IPV4 = process.env.DSM_IP_FAMILY !== "auto";
 const lookupIPv4First = (hostname, options, callback) =>
   dns.lookup(hostname, { ...options, order: "ipv4first", verbatim: false }, callback);
 
-export const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DownloadSpeedManager/0.1";
+export const USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) DownloadSpeedManager/${VERSION}`;
 
 // Keep-alive pools let segment workers reuse sockets when a segment is split or retried.
 const agents = {

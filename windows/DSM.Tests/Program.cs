@@ -49,6 +49,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("shutdown pauses running downloads and starts nothing new", ShutdownStartsNothing),
     ("segment takeover math", SegmentMath),
     ("file names are safe on Windows", FileNames),
+    ("a server can't disguise or hide a file's type", ServerNames),
     ("sizes and speeds keep a steady width", Formats),
     ("clipboard: links restored by dictation tools aren't offered again", ClipboardRestores),
     ("browser status says what is known, and no more", BrowserStatusRules),
@@ -564,7 +565,87 @@ static Task FileNames()
     Check(Http.Sanitize("a\u200Bb\u2066c\uFEFF.txt") == "abc.txt", "zero-width and isolate characters are dropped");
     Check(Http.FileNameFromUrl(new Uri("http://x/a/setup%20v2.exe?token=1")) == "setup v2.exe", "URL names");
     Check(Categories.For("movie.mkv") == "Video" && Categories.For("x.unknown") == "Other", "categories");
+
+    // The cases shared with the Node.js tests (test/file-names.json): both cleaners must give the same names.
+    using var cases = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "file-names.json")));
+    static string Escaped(string text) => string.Concat(text.Select(c => c is >= ' ' and < (char)0x7F ? c.ToString() : $"\\u{(int)c:X4}"));
+    foreach (var pair in cases.RootElement.GetProperty("clean").EnumerateArray())
+    {
+        var (input, expected) = (pair[0].GetString()!, pair[1].GetString()!);
+        var once = Http.Sanitize(input);
+        Check(once == expected, $"'{Escaped(input)}' became '{Escaped(once)}', expected '{Escaped(expected)}'");
+        Check(Http.Sanitize(expected) == expected, $"'{Escaped(expected)}' changes when cleaned again");
+    }
+    static string Build(JsonElement spec) =>
+        string.Concat(Enumerable.Repeat(spec.GetProperty("repeat")[0].GetString()!, spec.GetProperty("repeat")[1].GetInt32()))
+        + spec.GetProperty("tail").GetString();
+    foreach (var spec in cases.RootElement.GetProperty("long").EnumerateArray())
+    {
+        var (input, expected) = (Build(spec), Build(spec.GetProperty("expect")));
+        var once = Http.Sanitize(input);
+        Check(once == expected, $"a {input.Length}-unit name became {once.Length} units ending '{Escaped(once[^Math.Min(8, once.Length)..])}'");
+        Check(Http.Sanitize(expected) == expected, $"the shortened {expected.Length}-unit name changes when cleaned again");
+    }
+    foreach (var pair in cases.RootElement.GetProperty("risk").EnumerateArray())
+    {
+        var (name, expected) = (pair[0].GetString()!, pair[1].GetString()!);
+        var risk = Http.RiskOf(name).ToString().ToLowerInvariant();
+        Check(risk == expected, $"{name}: {risk}, expected {expected}");
+    }
+    Check(Http.Sanitize("a" + (char)0xD800 + "b.txt") == "a_b.txt", "half a surrogate pair is replaced");
+
+    Check(Http.FitToFolder(@"C:\d", "short.txt") == "short.txt", "a short name is left alone");
+    var folder36 = @"C:\" + new string('f', 33);
+    var name202 = new string('n', 198) + ".bin";
+    var fitted = Http.FitToFolder(folder36, name202);
+    Check(fitted.Length == 200 && fitted.EndsWith(".bin"), $"{fitted.Length} units in a 36-character folder");
+    Check(Path.Combine(folder36, fitted).Length + " (999)".Length + ".part.dsm.tmp".Length == 256, "the longest helper path is 256 characters");
+    var deep = Http.FitToFolder(@"C:\" + new string('f', 247), new string('n', 100) + ".pdf");
+    Check(deep.Length == 32 && deep.EndsWith(".pdf"), $"a deep folder gives '{deep}'");
+
+    Check(Http.DescribeRisk("report.pdf.exe") is { } warning && warning.Contains(".pdf") && warning.Contains(".exe"), "the disguise is named");
+    Check(Http.DescribeRisk("setup.exe")?.Contains("program") == true, "a program is named");
+    Check(Http.DescribeRisk("notes.txt") is null, "a document gets no warning");
     return Task.CompletedTask;
+}
+
+static async Task ServerNames()
+{
+    var body = RandomNumberGenerator.GetBytes(64 * KB);
+    var rows = new (string Disposition, Func<string, bool> Expected, string Why)[]
+    {
+        ("attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe", n => n == "invoicefdp.exe", "an RFC 5987 name with a right-to-left override"),
+        ("attachment; filename=\"=?UTF-8?B?aW52b2ljZeKArmZkcC5leGU=?=\"", n => n == "invoicefdp.exe", "a MIME-encoded name with a right-to-left override"),
+        ("attachment; filename=\"report.pdf" + new string(' ', 40) + ".exe\"", n => n == "report.pdf .exe", "spaces that push the extension out of view"),
+        ("attachment; filename=\"" + new string('a', 300) + ".pdf\"", n => n.EndsWith(".pdf") && n.Length < 300, "a name too long for the folder"),
+        ("attachment; filename=CON.txt", n => n == "_CON.txt", "a reserved device name"),
+        ("attachment; filename=\"trailing.exe. . \"", n => n == "trailing.exe", "dots and spaces Windows would drop"),
+    };
+    foreach (var (disposition, expected, why) in rows)
+    {
+        using var server = new RangeServer(body) { Disposition = disposition };
+        await WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/file", dir, 2);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, $"{why}: {d.Error}");
+            Check(expected(d.FileName!), $"{why}: saved as '{d.FileName}'");
+            Check(d.TargetPath!.Length + " (999)".Length + ".part.dsm.tmp".Length <= 259, $"{why}: a {d.TargetPath.Length}-character path");
+            Check(Names(dir).SequenceEqual([d.FileName!]), $"{why}: files " + string.Join(", ", Names(dir)));
+        });
+    }
+
+    using (var server = new RangeServer(body) { Disposition = "inline" })
+    {
+        await WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/%E2%80%AEevil%2F..%5Cb.exe", dir, 2);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, d.Error);
+            Check(d.FileName == "evil_.._b.exe", $"the name from the link was '{d.FileName}'");
+            Check(Names(dir).SequenceEqual(["evil_.._b.exe"]), "files: " + string.Join(", ", Names(dir)));
+        });
+    }
 }
 
 static Task Formats()

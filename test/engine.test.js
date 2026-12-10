@@ -2,13 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Download, FILE_CHANGED } from "../src/engine/download.js";
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
-import { RangeReplyError, checkRange, fileNameFrom, sameValidators, sanitizeFileName } from "../src/engine/http-client.js";
+import {
+  DECOYS, PROGRAMS, RangeReplyError, checkRange, fileNameFrom, fitName, nameRisk, sameValidators, sanitizeFileName,
+} from "../src/engine/http-client.js";
 
 const MB = 1024 * 1024;
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
@@ -311,6 +314,62 @@ test("file names from headers and URLs are safe", () => {
   assert.equal(sanitizeFileName("con.txt"), "_con.txt");
   assert.equal(sanitizeFileName("invoice\u202efdp.exe"), "invoicefdp.exe", "a right-to-left override can't disguise the extension");
   assert.equal(sanitizeFileName("a\u200bb\u2066c\ufeff.txt"), "abc.txt");
+
+  // The cases shared with the Windows app's tests: both cleaners must give the same names.
+  const cases = JSON.parse(readFileSync(new URL("./file-names.json", import.meta.url), "utf8"));
+  const escaped = (text) => text.replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`);
+  for (const [input, expected] of cases.clean) {
+    assert.equal(escaped(sanitizeFileName(input)), escaped(expected), escaped(input));
+    assert.equal(sanitizeFileName(expected), expected, `${escaped(expected)} changes when cleaned again`);
+  }
+  const build = ({ repeat: [text, count], tail }) => text.repeat(count) + tail;
+  for (const spec of cases.long) {
+    const [input, expected] = [build(spec), build(spec.expect)];
+    assert.equal(sanitizeFileName(input), expected, `a ${input.length}-unit name`);
+    assert.equal(sanitizeFileName(expected), expected, `the shortened ${expected.length}-unit name changes when cleaned again`);
+  }
+  for (const [name, expected] of cases.risk) assert.equal(nameRisk(name), expected, name);
+  assert.equal(sanitizeFileName(`a${String.fromCharCode(0xd800)}b.txt`), "a_b.txt", "half a surrogate pair is replaced");
+
+  const cjk = fitName(`${"\u{6587}".repeat(250)}.zip`, 200, 236);
+  assert.ok(Buffer.byteLength(cjk) <= 236 && cjk.endsWith(".zip"), `${Buffer.byteLength(cjk)} bytes`);
+  assert.equal(fileNameFrom("attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe", "http://x/y"), "invoicefdp.exe");
+});
+
+test("the program and look-alike lists are the same in both engines", () => {
+  const source = readFileSync(new URL("../windows/DSM/Engine/Http.FileNames.cs", import.meta.url), "utf8");
+  const list = (name) => {
+    const block = new RegExp(`HashSet<string> ${name} =\\s*\\[([\\s\\S]*?)\\];`).exec(source);
+    assert.ok(block, `${name} not found in Http.FileNames.cs`);
+    return [...block[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).join("").trim().split(" ").sort();
+  };
+  assert.deepEqual(list("Programs"), [...PROGRAMS].sort());
+  assert.deepEqual(list("Decoys"), [...DECOYS].sort());
+});
+
+test("a server can't disguise or hide a file's type", async () => {
+  const body = randomBytes(64 * 1024);
+  const rows = [
+    ["attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe", (n) => n === "invoicefdp.exe", "a right-to-left override"],
+    [`attachment; filename="report.pdf${" ".repeat(40)}.exe"`, (n) => n === "report.pdf .exe", "spaces that push the extension out of view"],
+    [`attachment; filename="${"a".repeat(300)}.pdf"`, (n) => n.endsWith(".pdf") && n.length < 300, "a name too long for the folder"],
+    ["attachment; filename=CON.txt", (n) => n === "_CON.txt", "a reserved device name"],
+  ];
+  for (const [disposition, expected, why] of rows) {
+    const srv = await serve(body, { disposition });
+    try {
+      await withTemp(async (dir) => {
+        const d = new Download({ url: `${srv.base}/file`, dir, connections: 2 });
+        await d.start();
+        assert.equal(d.status, "completed", `${why}: ${d.error}`);
+        assert.ok(expected(d.fileName), `${why}: saved as ${d.fileName}`);
+        assert.deepEqual(await readdir(dir), [d.fileName], why);
+        if (process.platform === "win32") assert.ok(d.targetPath.length + 19 <= 259, `${why}: a ${d.targetPath.length}-character path`);
+      });
+    } finally {
+      await srv.close();
+    }
+  }
 });
 
 test("shutdown pauses running downloads and starts nothing new", async () => {

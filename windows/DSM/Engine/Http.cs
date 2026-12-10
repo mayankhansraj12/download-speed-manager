@@ -1,8 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
-using System.Text;
-using System.Text.RegularExpressions;
 using Dsm.Platform;
 
 namespace Dsm.Engine;
@@ -183,43 +181,6 @@ public static partial class Http
                 response.Content.Headers.ContentType?.MediaType, FileNameFrom(response, finalUri));
         }
     }
-
-    public static string FileNameFrom(HttpResponseMessage response, Uri uri)
-    {
-        var disposition = response.Content.Headers.ContentDisposition;
-        var name = (disposition?.FileNameStar ?? disposition?.FileName)?.Trim('"', ' ');
-        if (string.IsNullOrWhiteSpace(name)) name = FileNameFromUrl(uri);
-        return Sanitize(name);
-    }
-
-    public static string FileNameFromUrl(Uri uri)
-    {
-        var last = uri.Segments.LastOrDefault()?.TrimEnd('/') ?? "";
-        try { return Uri.UnescapeDataString(last); } catch (UriFormatException) { return last; }
-    }
-
-    [GeneratedRegex(@"^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$", RegexOptions.IgnoreCase)]
-    private static partial Regex ReservedName();
-
-    /// <summary>Make a name safe for Windows file systems.</summary>
-    public static string Sanitize(string? name)
-    {
-        var invalid = Path.GetInvalidFileNameChars();
-        var builder = new StringBuilder();
-        foreach (var c in name ?? "")
-        {
-            if (IsInvisibleFormatting(c)) continue; // "invoice\u202Efdp.exe" must not display as a PDF
-            builder.Append(c < 32 || invalid.Contains(c) ? '_' : c);
-        }
-        var clean = builder.ToString().Trim().TrimEnd('.', ' ');
-        if (clean.Length == 0) clean = "download";
-        if (ReservedName().IsMatch(clean)) clean = "_" + clean;
-        return clean.Length > 200 ? clean[..200] : clean;
-    }
-
-    /// <summary>Zero-width and text-direction characters, which can hide a file's real extension.</summary>
-    private static bool IsInvisibleFormatting(char c) =>
-        c is (>= '\u200B' and <= '\u200F') or (>= '\u202A' and <= '\u202E') or '\u2060' or (>= '\u2066' and <= '\u2069') or '\uFEFF';
 
     /// <summary>A short, human-readable reason for an exception.</summary>
     public static string Describe(Exception ex) => ex switch

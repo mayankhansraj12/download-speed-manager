@@ -34,7 +34,7 @@ public sealed partial class DownloadItem
             System.IO.Directory.CreateDirectory(Folder);
 
             List<Segment>? segments = null;
-            if (FileName is null) FileName = ClaimName(Folder, name);
+            if (FileName is null) FileName = ClaimName(Folder, Http.FitToFolder(Folder, name));
             else if (Resumable) segments = LoadSegments();
             if (segments is null) PreparePartFile(PartPath, Resumable ? Size : null);
 

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  HttpError, RangeReplyError, checkRange, isRetryable, probe, request, sameValidators, sanitizeFileName,
+  HttpError, RangeReplyError, checkRange, fitToDir, isRetryable, nameRisk, probe, request, sameValidators, sanitizeFileName,
 } from "./http-client.js";
 import { Throttle, sleep } from "./throttle.js";
 import {
@@ -155,13 +155,14 @@ export class Download extends EventEmitter {
       error: this.error,
       createdAt: this.createdAt,
       completedAt: this.completedAt,
+      risk: nameRisk(this.fileName ?? this.suggestedName ?? ""), // "program" or "disguised": the web page says so
       segments: this.resumable ? serializeSegments(this.segments) : [],
     };
   }
 
   /** What the manager persists to recreate this download after a restart. */
   toRecord() {
-    const { segments, speed, eta, activeConnections, ...rest } = this.toJSON();
+    const { segments, speed, eta, activeConnections, risk, ...rest } = this.toJSON();
     return { ...rest, fileName: this.fileName, suggestedName: this.suggestedName, headers: this.headers };
   }
 
@@ -185,7 +186,7 @@ export class Download extends EventEmitter {
         segments = this.resumable ? await this.#loadSegments() : null;
         fh = await open(this.partPath, segments ? "r+" : "w+");
       } else {
-        ({ name: this.fileName, fh } = await claimName(this.dir, this.suggestedName ?? info.fileName));
+        ({ name: this.fileName, fh } = await claimName(this.dir, fitToDir(this.dir, this.suggestedName ?? info.fileName)));
       }
 
       try {

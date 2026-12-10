@@ -83,7 +83,7 @@ public sealed partial class DownloadItem
     {
         Id = string.IsNullOrEmpty(record.Id) ? Guid.NewGuid().ToString("N") : record.Id;
         Url = record.Url;
-        FileName = record.FileName;
+        FileName = record.FileName is { } saved && Path.GetFileName(saved) == saved ? saved : null; // a name with a folder in it claims a new one
         SuggestedName = string.IsNullOrWhiteSpace(record.SuggestedName) ? null : Http.Sanitize(record.SuggestedName);
         Folder = record.Folder;
         Category = record.Category;

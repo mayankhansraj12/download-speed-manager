@@ -263,7 +263,7 @@ dotnet run --project windows/DSM                             # run the app
 powershell -ExecutionPolicy Bypass -File windows\build.ps1   # installer, portable zip and extension in dist\
 ```
 
-Copies you build yourself have no update source, so they never replace themselves with a release. Releases are built by GitHub Actions when a version tag is pushed; see the [release workflow](.github/workflows/release.yml).
+Copies you build yourself have no update source, so they never replace themselves with a release. Releases are built automatically: when a pull request that adds a new CHANGELOG version is merged, GitHub Actions tags, builds, signs and publishes it (see [CONTRIBUTING.md](CONTRIBUTING.md#releases)).
 
 <details>
 <summary><b>Project structure</b></summary>

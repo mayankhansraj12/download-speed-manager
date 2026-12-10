@@ -5,11 +5,19 @@
 #   4. verifies that signature against the public key compiled into the app,
 #   5. records build provenance, then publishes everything as a GitHub Release.
 # Installed copies poll releases/latest/download/latest.json, so publishing is what ships the update.
+# Normally it runs automatically: auto-release.yml calls it after a merge to main adds a new CHANGELOG
+# version. Pushing a v1.2.3 tag by hand still works too.
 name: Release
 
 on:
   push:
     tags: ['v*.*.*']
+  workflow_call:
+    inputs:
+      tag:
+        description: The tag to release, for example v1.2.3. It must already exist on main.
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -30,11 +38,12 @@ jobs:
       id-token: write     # sign the provenance attestation
       attestations: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: ${{ inputs.tag || github.ref_name }}
       REPOSITORY: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0  # full history, to check that the tag is on main
 
       - name: Check the tag and the changelog
@@ -43,7 +52,7 @@ jobs:
         run: |
           if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Release tags look like v1.2.3 (got '$env:TAG')." }
           $version = $Matches[1]
-          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          git merge-base --is-ancestor (git rev-parse HEAD) origin/main
           if ($LASTEXITCODE -ne 0) { throw "$env:TAG is not on main. Merge the change first, then tag a commit on main." }
 
           $changelog = Get-Content CHANGELOG.md -Raw

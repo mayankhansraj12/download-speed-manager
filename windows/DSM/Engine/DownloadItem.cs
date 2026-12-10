@@ -309,7 +309,7 @@ public sealed partial class DownloadItem
                         seg.Speed = seg.Speed is double previous ? previous * 0.5 + segInstant * 0.5 : segInstant;
                         measured.Add(seg.Speed.Value);
                     }
-                    var quiet = now - Math.Max(seg.LastDataAt, seg.AttemptStart);
+                    var quiet = now - Math.Max(Math.Max(seg.LastDataAt, seg.LastReadAt), seg.AttemptStart);
                     var othersCanHelp = flowing || _active.Count < _limit;
                     if (seg.Attempt is { } attempt && !seg.IsDone && ((othersCanHelp && quiet > StallMs) || quiet > DeadMs))
                     {
@@ -414,9 +414,12 @@ public sealed partial class DownloadItem
 
     private async Task<bool> ProbeForChangeAsync(CancellationToken ct)
     {
+        // Workers wait on this answer, so it must end: a server that never answers means "can't tell".
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
-            var now = await Http.ProbeAsync(new Uri(Url), Headers, ct);
+            var now = await Http.ProbeAsync(new Uri(Url), Headers, timeout.Token);
             // The same rule Resume uses (LoadSegments), so the answer is always the one Resume would give.
             return (now.Size is long size && size != Size) || !Http.SameValidators(ETag, LastModified, now.ETag, now.LastModified);
         }

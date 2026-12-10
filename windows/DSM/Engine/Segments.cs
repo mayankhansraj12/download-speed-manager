@@ -13,6 +13,7 @@ public sealed class Segment
     internal long Inflight;
     internal long ActiveSince;
     internal long LastDataAt;
+    internal long LastReadAt; // bytes arrived from the socket, even if the speed limit still holds them back
     internal long AttemptStart;
     internal CancellationTokenSource? Attempt;
     internal CancellationTokenSource? Wake;

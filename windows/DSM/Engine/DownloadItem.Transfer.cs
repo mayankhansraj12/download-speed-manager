@@ -98,6 +98,7 @@ public sealed partial class DownloadItem
             seg.Speed = null;
             seg.WindowBytes = 0;
             seg.LastDataAt = 0;
+            seg.LastReadAt = 0;
             seg.ActiveSince = Environment.TickCount64;
             _active.Add(seg);
         }
@@ -221,7 +222,8 @@ public sealed partial class DownloadItem
                     // Recycled by the stall detector: reconnect right away. An attempt that received nothing
                     // counts, so a server that never sends data is given up on in the end.
                     int empty;
-                    lock (_sync) empty = seg.Received == before ? ++seg.Failures : 0;
+                    // Bytes read but held back by the speed limit are not silence: only a socket that gave nothing counts.
+                    lock (_sync) empty = seg.Received == before && seg.LastReadAt < seg.AttemptStart ? ++seg.Failures : 0;
                     if (empty <= MaxRetries) continue;
                     if (OthersAreWriting()) { HandBack(); return; }
                     throw new DownloadError("The server stopped sending data");
@@ -282,6 +284,7 @@ public sealed partial class DownloadItem
                 {
                     var read = await stream.ReadAsync(buffer, attempt.Token);
                     if (read == 0) break;
+                    lock (_sync) seg.LastReadAt = Environment.TickCount64;
                     await _limiter.TakeAsync(read, attempt.Token);
                     if (_global is not null) await _global.TakeAsync(read, attempt.Token);
 

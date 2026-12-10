@@ -22,6 +22,8 @@ AppPaths.Isolated = true;
 var testData = Path.Combine(Path.GetTempPath(), "dsm-test-data-" + Guid.NewGuid().ToString("N"));
 AppPaths.DataDir = Path.Combine(testData, "data");
 AppPaths.LocalDir = Path.Combine(testData, "local");
+// Finished test downloads must not call the real Windows attachment API; the mark tests turn it on through WithMark.
+MarkOfTheWeb.Enabled = false;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -66,6 +68,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("cookies in the download list are encrypted and leave it when a download finishes", SecretsAtRest),
     ("a download list from an older version is converted when it is opened", SecretsMigration),
     ("secrets from another account, another site or a damaged list are ignored, not fatal", SecretsUnreadableElsewhere),
+    ("the mark follows the setting, Windows zones and policy", MarkRules),
+    ("Windows accepts an ordinary file and never loses one to a long address or path", MarkWithWindows),
+    ("the download folder's drive is asked whether it can keep the mark", MarkDrive),
 };
 
 var only = args.Length > 0 ? args[0] : null;
@@ -1201,6 +1206,83 @@ static async Task WithDataDir(Func<string, Task> run)
         try { await run(dir); }
         finally { AppPaths.DataDir = previous; }
     });
+}
+
+static async Task MarkRules()
+{
+    Check(MarkOfTheWeb.CleanUrl("https://user:pw@example.com/a/b.zip?token=SECRET#part") == "https://example.com/a/b.zip", "user name, query and fragment are left out");
+    Check(MarkOfTheWeb.CleanUrl("http://example.com:80/x.bin") == "http://example.com/x.bin", "a default port is left out");
+    Check(MarkOfTheWeb.CleanUrl("http://example.com:8080/x.bin") == "http://example.com:8080/x.bin", "another port is kept");
+    Check(MarkOfTheWeb.CleanUrl("http://[::1]:8080/x.bin") == "http://[::1]:8080/x.bin", "IPv6: " + MarkOfTheWeb.CleanUrl("http://[::1]:8080/x.bin"));
+    var international = $"https://b{(char)0xFC}cher.example/{(char)0x444}.zip";
+    Check(MarkOfTheWeb.CleanUrl(international) == "https://xn--bcher-kva.example/%D1%84.zip", "IDN: " + MarkOfTheWeb.CleanUrl(international));
+    foreach (var bad in new[] { "ftp://example.com/a.zip", "javascript:alert(1)", "not a link", null, "https://example.com/" + new string('a', 3000) })
+        Check(MarkOfTheWeb.CleanUrl(bad) is null, $"'{bad?[..Math.Min(bad.Length, 40)]}' is not used");
+
+    Check(Encoding.ASCII.GetString(MarkOfTheWeb.Text(3, "https://h.example/f.zip", "https://r.example/page"))
+        == "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://r.example/page\r\nHostUrl=https://h.example/f.zip\r\n", "zone 3 with a referrer");
+    Check(Encoding.ASCII.GetString(MarkOfTheWeb.Text(3, "https://h.example/f.zip", null))
+        == "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://h.example/f.zip\r\n", "zone 3 without a referrer");
+    Check(Encoding.ASCII.GetString(MarkOfTheWeb.Text(4, "about:internet", null))
+        == "[ZoneTransfer]\r\nZoneId=4\r\nHostUrl=about:internet\r\n", "zone 4");
+    await Task.CompletedTask;
+}
+
+static async Task MarkWithWindows()
+{
+    var enabled = MarkOfTheWeb.Enabled;
+    MarkOfTheWeb.Enabled = true; // the real Windows APIs, with every default seam
+    try
+    {
+        await WithTemp(async dir =>
+        {
+            var streams = MarkOfTheWeb.SupportedOn(dir);
+            // Stream contents are checked only where this PC lets them be written: NTFS, Internet zone, no policy against it.
+            var expectMark = streams && MarkOfTheWeb.ZoneOf("https://example.com/") >= 3 && MarkOfTheWeb.PolicyAllows();
+
+            async Task<string?> Finish(string folder, string name, byte[] content, string source)
+            {
+                Directory.CreateDirectory(folder);
+                var part = Path.Combine(folder, name + ".part");
+                var target = Path.Combine(folder, name);
+                File.WriteAllBytes(part, content);
+                var stamp = MarkOfTheWeb.Stamp(part, [source], source, null);
+                Check(!expectMark || stamp == MarkResult.Marked, $"{name}: stamped {stamp}");
+                File.Move(part, target);
+                var watch = Stopwatch.StartNew();
+                var (blocked, result) = await MarkOfTheWeb.CheckAsync(target, source, null);
+                Check(!blocked && File.Exists(target), $"{name}: the file is gone (0x{result:X8})");
+                if (content.Length == 0 || target.Length > 259) Check(watch.ElapsedMilliseconds < 500 && result == 0, $"{name}: the check should be skipped");
+                return MarkOfTheWeb.Read(target);
+            }
+
+            var mark = await Finish(dir, "sample.bin", RandomNumberGenerator.GetBytes(64 * KB), "https://example.com/sample.bin");
+            if (expectMark) Check(mark?.Contains("ZoneId=3") == true && mark.Contains("HostUrl=https://example.com/sample.bin"), "the mark: " + mark);
+
+            var longSource = "https://example.com/" + new string('a', 3000) + ".bin";
+            mark = await Finish(dir, "long address.bin", RandomNumberGenerator.GetBytes(64 * KB), longSource);
+            if (expectMark) Check(mark?.Contains("HostUrl=about:internet") == true && !mark.Contains("aaaa"), "a long address is recorded as about:internet: " + mark);
+
+            var deep = Path.Combine(dir, new string('d', 120), new string('e', 120));
+            mark = await Finish(deep, "deep.bin", RandomNumberGenerator.GetBytes(64 * KB), "https://example.com/deep.bin");
+            if (expectMark) Check(mark?.Contains("ZoneId=3") == true && mark.Contains("HostUrl=https://example.com/deep.bin"), "a long path is stamped: " + mark);
+
+            mark = await Finish(dir, "empty.bin", [], "https://example.com/empty.bin");
+            if (expectMark) Check(mark?.Contains("ZoneId=3") == true, "an empty file is stamped: " + mark);
+        });
+    }
+    finally
+    {
+        MarkOfTheWeb.Enabled = enabled;
+    }
+}
+
+static Task MarkDrive()
+{
+    _ = MarkOfTheWeb.SupportedOn(Path.GetTempPath());
+    Check(MarkOfTheWeb.SupportedOn(@"Q:\nowhere") || DriveInfo.GetDrives().Any(d => d.Name.StartsWith('Q')), "a missing drive counts as able");
+    Check(MarkOfTheWeb.SupportedOn(""), "no folder counts as able");
+    return Task.CompletedTask;
 }
 
 static async Task Throws<T>(Func<Task> run, string message) where T : Exception

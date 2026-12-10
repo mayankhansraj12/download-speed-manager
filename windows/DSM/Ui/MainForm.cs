@@ -499,12 +499,12 @@ internal sealed partial class MainForm : Form
         var active = items.Count(d => d.IsActive);
         var speed = items.Where(d => d.Status == DownloadStatus.Downloading).Sum(d => d.Speed);
         _countLabel.Text = $"{items.Count} downloads, {active} active";
-        _speedLabel.Text = speed > 0 ? Format.Speed(speed) : "0 B/s";
+        _speedLabel.Text = Format.Speed(speed, "0 B/s");
         Tint(_speedLabel, Glyphs.Download, speed > 0 ? Theme.Success : null, speed > 0 ? Theme.SuccessText : null);
         var limit = _shell.Settings.GlobalSpeedLimit;
-        _limitLabel.Text = limit > 0 ? $"Limit {Format.Speed(limit)}" : "No speed limit";
+        _limitLabel.Text = limit > 0 ? $"Limit {Format.Limit(limit)}" : "No speed limit";
         Tint(_limitLabel, Glyphs.Speed, limit > 0 ? Theme.Warning : null, limit > 0 ? Theme.WarningText : null);
-        var title = active > 0 ? $"{Format.Speed(speed)} – Download Speed Manager" : "Download Speed Manager";
+        var title = active > 0 ? $"{Format.Speed(speed, "0 B/s")} – Download Speed Manager" : "Download Speed Manager";
         if (Text != title) Text = title;
         UpdateTaskbar(items);
     }

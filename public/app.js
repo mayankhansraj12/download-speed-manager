@@ -1,4 +1,6 @@
 // Download Speed Manager UI: live list over Server-Sent Events, actions over the JSON API.
+import { formatBytes } from "./format.js";
+
 const $ = (selector) => document.querySelector(selector);
 const list = $("#downloads");
 const addUrl = $("#add-url");
@@ -16,18 +18,6 @@ const TONE = {
   error: "danger",
   cancelled: "danger",
 };
-
-const UNITS = ["B", "KB", "MB", "GB", "TB"];
-function formatBytes(bytes) {
-  if (bytes === null || bytes === undefined) return "?";
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < UNITS.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${value.toFixed(unit && value < 100 ? 1 : 0)} ${UNITS[unit]}`;
-}
 
 function formatEta(seconds) {
   if (seconds === null || seconds === undefined) return "";

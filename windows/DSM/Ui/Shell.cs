@@ -466,7 +466,7 @@ internal sealed class Shell : ApplicationContext
         var items = Queue.Items;
         var active = items.Count(d => d.IsActive);
         var speed = items.Where(d => d.Status == DownloadStatus.Downloading).Sum(d => d.Speed);
-        var text = active > 0 ? $"{AppPaths.AppName}\n{active} active, {Format.Speed(speed)}" : AppPaths.AppName;
+        var text = active > 0 ? $"{AppPaths.AppName}\n{active} active, {Format.Speed(speed, "0 B/s")}" : AppPaths.AppName;
         if (_tray.Text != text) _tray.Text = text.Length > 127 ? text[..127] : text;
     }
 

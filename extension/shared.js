@@ -54,16 +54,21 @@ var DSM =
       async settings() {
         return { ...DEFAULTS, ...(await chrome.storage.local.get(Object.keys(DEFAULTS))) };
       },
+      // The same rule as public/format.js (a test keeps the two copies together): three significant
+      // digits with zeros kept, so "6.00 MB" never jumps to "6 MB". Nothing for an unknown size.
       formatBytes(bytes) {
         if (!(bytes > 0)) return "";
         const units = ["B", "KB", "MB", "GB", "TB"];
         let value = bytes;
+        if (value < 1024) return `${Math.round(value)} B`;
         let unit = 0;
-        while (value >= 1024 && unit < units.length - 1) {
+        for (;;) {
           value /= 1024;
           unit++;
+          const decimals = value < 9.995 ? 2 : value < 99.95 ? 1 : 0;
+          const text = value.toFixed(decimals);
+          if (Number(text) < 1024 || unit === units.length - 1) return `${text} ${units[unit]}`;
         }
-        return `${value.toFixed(unit ? 1 : 0)} ${units[unit]}`;
       },
     };
   })());

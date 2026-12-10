@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
@@ -44,6 +45,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("shutdown pauses running downloads and starts nothing new", ShutdownStartsNothing),
     ("segment takeover math", SegmentMath),
     ("file names are safe on Windows", FileNames),
+    ("sizes and speeds keep a steady width", Formats),
     ("clipboard: links restored by dictation tools aren't offered again", ClipboardRestores),
     ("updates: version numbers and the built-in signing key", UpdateBasics),
     ("updates: a signed newer release is offered and its installer verified", UpdateAvailable),
@@ -552,6 +554,42 @@ static Task FileNames()
     Check(Http.Sanitize("  ") == "download", "empty names");
     Check(Http.FileNameFromUrl(new Uri("http://x/a/setup%20v2.exe?token=1")) == "setup v2.exe", "URL names");
     Check(Categories.For("movie.mkv") == "Video" && Categories.For("x.unknown") == "Other", "categories");
+    return Task.CompletedTask;
+}
+
+static Task Formats()
+{
+    var culture = CultureInfo.CurrentCulture;
+    CultureInfo.CurrentCulture = CultureInfo.InvariantCulture; // "6.00", not "6,00"
+    try
+    {
+        const double MiB = MB, TiB = 1024.0 * 1024 * MB;
+        (long?, string)[] table =
+        [
+            (null, "Unknown"), (0, "0 B"), (1023, "1023 B"), (1024, "1.00 KB"), (1536, "1.50 KB"), (10239, "10.0 KB"),
+            ((long)(6 * MiB), "6.00 MB"), ((long)(6.03 * MiB), "6.03 MB"), ((long)(6.1 * MiB), "6.10 MB"),
+            ((long)(99.94 * MiB), "99.9 MB"), ((long)(99.96 * MiB), "100 MB"), ((long)(1023.4 * MiB), "1023 MB"),
+            ((long)(1023.6 * MiB), "1.00 GB"), ((long)(5000 * TiB), "5000 TB"),
+        ];
+        foreach (var (bytes, text) in table) Check(Dsm.Ui.Format.Bytes(bytes) == text, $"{bytes}: '{Dsm.Ui.Format.Bytes(bytes)}', expected '{text}'");
+
+        var widths = new HashSet<int>();
+        for (var b = (long)(5.9 * MiB); b <= (long)(6.2 * MiB); b += KB) widths.Add(Dsm.Ui.Format.Bytes(b).Length);
+        Check(widths.Count == 1, "widths between 5.9 and 6.2 MB: " + string.Join(", ", widths));
+
+        Check(Dsm.Ui.Format.Speed(0.4) == "", "an idle speed is empty by default");
+        Check(Dsm.Ui.Format.Speed(0.4, "0 B/s") == "0 B/s", "an idle speed with its own text");
+        Check(Dsm.Ui.Format.Speed(1536) == "1.50 KB/s", Dsm.Ui.Format.Speed(1536));
+        Check(Dsm.Ui.Format.Limit(256 * KB) == "256 KB/s" && Dsm.Ui.Format.Limit(MB) == "1 MB/s" && Dsm.Ui.Format.Limit(3 * MB / 2) == "1.5 MB/s",
+            $"limits: {Dsm.Ui.Format.Limit(256 * KB)}, {Dsm.Ui.Format.Limit(MB)}, {Dsm.Ui.Format.Limit(3 * MB / 2)}");
+
+        var cancelled = new DownloadItem(new DownloadRecord { Url = "http://example.com/a.bin", Status = DownloadStatus.Cancelled, Size = MB, Received = MB / 2 });
+        Check(Dsm.Ui.Format.Percent(cancelled) == "", "a cancelled download shows no percentage");
+    }
+    finally
+    {
+        CultureInfo.CurrentCulture = culture;
+    }
     return Task.CompletedTask;
 }
 

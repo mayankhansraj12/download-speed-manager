@@ -24,7 +24,8 @@ public sealed class DownloadRecord
     public DateTime CreatedAt { get; set; }
     public DateTime? CompletedAt { get; set; }
     public DateTime? LastTryAt { get; set; }
-    public Dictionary<string, string> Headers { get; set; } = [];
+    public Dictionary<string, string> Headers { get; set; } = []; // referer and user-agent. Lists from before 1.3.0 also hold cookie and authorization here
+    public string? Secrets { get; set; }                          // cookie and authorization, encrypted for this Windows account
 }
 
 public readonly record struct ConnectionInfo(int Number, long Start, long End, long Received, double Speed, string State);
@@ -78,6 +79,7 @@ public sealed partial class DownloadItem
     private long _lastTick;
     private long _lastSave;
     private string? _validator;
+    private string? _sealed; // the secret headers as they are written to the list
 
     public DownloadItem(DownloadRecord record, Throttle? globalThrottle = null, Func<string, string>? folderFor = null)
     {
@@ -97,7 +99,25 @@ public sealed partial class DownloadItem
         CreatedAt = record.CreatedAt == default ? DateTime.Now : record.CreatedAt;
         CompletedAt = record.CompletedAt;
         LastTryAt = record.LastTryAt;
-        Headers = new Dictionary<string, string>(record.Headers, StringComparer.OrdinalIgnoreCase);
+        var headers = new Dictionary<string, string>(record.Headers ?? [], StringComparer.OrdinalIgnoreCase);
+        if (record.Status == DownloadStatus.Completed)
+        {
+            foreach (var name in headers.Keys.Where(Secrets.IsSecret).ToList()) headers.Remove(name); // a finished download needs no sign-in
+        }
+        else if (record.Secrets is { } stored)
+        {
+            _sealed = stored; // written back unchanged, so the list file doesn't change on every save
+            if (Secrets.Unprotect(stored, record.Url) is { } secret)
+            {
+                foreach (var (name, value) in secret)
+                    if (Secrets.IsSecret(name) && !string.IsNullOrEmpty(value)) headers[name] = value;
+            }
+            else
+            {
+                SecretsUnreadable = true; // another Windows account or PC wrote it: kept, but no use here
+            }
+        }
+        Headers = headers;
         _global = globalThrottle;
         _folderFor = folderFor;
     }
@@ -118,7 +138,10 @@ public sealed partial class DownloadItem
     public DateTime CreatedAt { get; }
     public DateTime? CompletedAt { get; private set; }
     public DateTime? LastTryAt { get; private set; }
-    public IReadOnlyDictionary<string, string> Headers { get; }
+    public IReadOnlyDictionary<string, string> Headers { get; private set; }
+
+    /// <summary>The saved sign-in (cookie, Authorization) was written by another Windows account or PC, or for another site.</summary>
+    public bool SecretsUnreadable { get; private set; }
     public Uri? FinalUrl { get; private set; }
     public string? ETag { get; private set; }
     public string? LastModified { get; private set; }
@@ -260,8 +283,17 @@ public sealed partial class DownloadItem
         Id = Id, Url = Url, FileName = FileName, SuggestedName = SuggestedName, Folder = Folder, Category = Category,
         Status = Status, Size = Size, Received = Received, Connections = Connections, SpeedLimit = SpeedLimit,
         Resumable = Resumable, Error = Error, CreatedAt = CreatedAt, CompletedAt = CompletedAt, LastTryAt = LastTryAt,
-        Headers = new Dictionary<string, string>(Headers),
+        Headers = Headers.Where(h => !Secrets.IsSecret(h.Key)).ToDictionary(h => h.Key, h => h.Value),
+        Secrets = Status == DownloadStatus.Completed ? null : _sealed ??= Secrets.Protect(Headers, Url),
     };
+
+    /// <summary>A finished download needs no sign-in any more: drop cookies and Authorization, in memory and in the list.</summary>
+    private void ForgetSecrets()
+    {
+        Headers = Headers.Where(h => !Secrets.IsSecret(h.Key)).ToDictionary(h => h.Key, h => h.Value, StringComparer.OrdinalIgnoreCase);
+        _sealed = null;
+        SecretsUnreadable = false;
+    }
 
     private void SetStatus(DownloadStatus status)
     {

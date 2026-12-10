@@ -63,6 +63,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a test data folder keeps the app away from the registry", IsolatedCopy),
     ("errors on background threads are written to errors.log", BackgroundErrorsLogged),
     ("a failing listener doesn't change a download's result", ListenerErrorsContained),
+    ("cookies in the download list are encrypted and leave it when a download finishes", SecretsAtRest),
+    ("a download list from an older version is converted when it is opened", SecretsMigration),
+    ("secrets from another account, another site or a damaged list are ignored, not fatal", SecretsUnreadableElsewhere),
 };
 
 var only = args.Length > 0 ? args[0] : null;
@@ -1039,6 +1042,164 @@ static async Task ListenerErrorsContained()
         {
             AppPaths.DataDir = previous;
         }
+    });
+}
+
+static async Task SecretsAtRest()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body) { Accepts = head => head.Contains("Cookie: session=SECRET-COOKIE") };
+    await WithDataDir(async dir =>
+    {
+        var list = Path.Combine(dir, "data", "downloads.json");
+        await SaveSignedInDownload(server, dir);
+        var text = File.ReadAllText(list);
+        Check(!text.Contains("SECRET-COOKIE") && !text.Contains("SECRET-TOKEN"), "the list holds a readable secret:\n" + text);
+        Check(text.Contains("\"secrets\": \"dpapi:") && text.Contains("https://example.com/page"), "the list lacks the protected text or the referer:\n" + text);
+
+        var queue = SecretsQueue(dir);
+        queue.Load();
+        var bytes = File.ReadAllBytes(list);
+        queue.Flush();
+        Check(File.ReadAllBytes(list).SequenceEqual(bytes), "an unchanged list is written byte for byte the same");
+        var item = queue.Items.Single();
+        Check(item.Headers.GetValueOrDefault("cookie") == "session=SECRET-COOKIE", "the cookie is back after loading");
+        Check(item.Headers.GetValueOrDefault("authorization") == "Bearer SECRET-TOKEN", "Authorization is back after loading");
+        Check(!item.SecretsUnreadable, "readable on this account");
+
+        queue.Resume(item);
+        await WaitUntil(() => item.Status is DownloadStatus.Completed or DownloadStatus.Error, "the download to finish");
+        Check(item.Status == DownloadStatus.Completed, $"the server wanted the cookie: {item.Error}");
+        await queue.ShutdownAsync();
+        text = File.ReadAllText(list);
+        Check(text.Contains("\"secrets\": null") && !text.Contains("SECRET"), "a finished download keeps its sign-in:\n" + text);
+        Check(item.Headers.ContainsKey("referer") && !item.Headers.ContainsKey("cookie") && !item.Headers.ContainsKey("authorization"),
+            "headers in memory: " + string.Join(", ", item.Headers.Keys));
+    });
+}
+
+static async Task SecretsMigration()
+{
+    await WithDataDir(dir =>
+    {
+        var list = Path.Combine(dir, "data", "downloads.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(list)!);
+        File.WriteAllText(list, $$"""
+            [
+              { "id": "paused", "url": "http://127.0.0.1:9/a.bin", "folder": {{JsonSerializer.Serialize(dir)}}, "status": "Paused",
+                "headers": { "cookie": "session=OLD-PLAIN", "referer": "http://127.0.0.1:9/page" } },
+              { "id": "done", "url": "http://127.0.0.1:9/b.bin", "fileName": "b.bin", "folder": {{JsonSerializer.Serialize(dir)}}, "status": "Completed",
+                "headers": { "cookie": "session=OLD-PLAIN", "authorization": "Basic OLD-PLAIN" } }
+            ]
+            """);
+        var queue = SecretsQueue(dir);
+        queue.Load();
+        var text = File.ReadAllText(list);
+        Check(!text.Contains("OLD-PLAIN"), "the converted list still holds the cookie:\n" + text);
+        Check(text.Contains("\"secrets\": \"dpapi:") && text.Contains("http://127.0.0.1:9/page"), "the paused download keeps its sign-in and referer:\n" + text);
+        Check(queue.Find("paused")!.Headers.GetValueOrDefault("cookie") == "session=OLD-PLAIN", "the paused download has its cookie in memory");
+        var done = queue.Find("done")!;
+        Check(!done.Headers.ContainsKey("cookie") && !done.Headers.ContainsKey("authorization"), "the finished download dropped its sign-in");
+        return Task.CompletedTask;
+    });
+}
+
+static async Task SecretsUnreadableElsewhere()
+{
+    var body = RandomNumberGenerator.GetBytes(256 * KB);
+    using var server = new RangeServer(body) { Accepts = head => head.Contains("Cookie: session=SECRET-COOKIE") };
+    var variants = new (string Name, Action<DownloadRecord> Change)[]
+    {
+        ("a damaged list", r => r.Secrets = Damage(r.Secrets!)),
+        ("a record moved to another site", r => r.Url = r.Url.Replace("127.0.0.1", "localhost")),
+    };
+    foreach (var (name, change) in variants)
+    {
+        await WithDataDir(async dir =>
+        {
+            var list = Path.Combine(dir, "data", "downloads.json");
+            await SaveSignedInDownload(server, dir);
+            var records = Json.Read<List<DownloadRecord>>(list)!;
+            change(records[0]);
+            Json.WriteAtomic(list, records);
+
+            var queue = SecretsQueue(dir);
+            queue.Load();
+            var item = queue.Items.Single();
+            Check(item.Headers.ContainsKey("referer") && !item.Headers.ContainsKey("cookie"), $"{name}: headers " + string.Join(", ", item.Headers.Keys));
+            Check(item.SecretsUnreadable, $"{name}: the sign-in is reported unreadable");
+            queue.Flush();
+            Check(Json.Read<List<DownloadRecord>>(list)![0].Secrets == records[0].Secrets, $"{name}: the protected text is kept as it was");
+
+            if (records[0].Url.Contains("127.0.0.1"))
+            {
+                queue.Resume(item);
+                await WaitUntil(() => item.Status is DownloadStatus.Completed or DownloadStatus.Error, "the download to stop");
+                Check(item.Status == DownloadStatus.Error && item.Error?.Contains("403") == true && item.Error.Contains("can't be read on this PC"),
+                    $"{name}: {item.Status}: {item.Error}");
+            }
+            await queue.ShutdownAsync();
+        });
+    }
+
+    await WithDataDir(async dir =>
+    {
+        Secrets.ProtectOverride = (_, _) => throw new CryptographicException("no profile");
+        try
+        {
+            await SaveSignedInDownload(server, dir);
+            var text = File.ReadAllText(Path.Combine(dir, "data", "downloads.json"));
+            Check(!text.Contains("SECRET") && text.Contains("\"secrets\": null"), "when Windows can't encrypt, nothing secret is written:\n" + text);
+            Check(File.Exists(ErrorLog.FilePath) && !File.ReadAllText(ErrorLog.FilePath).Contains("SECRET"), "one log line, without the value");
+        }
+        finally
+        {
+            Secrets.ProtectOverride = null;
+        }
+    });
+
+    Check(Secrets.Protect(new Dictionary<string, string> { ["referer"] = "https://example.com/" }, "https://example.com/a") is null, "no secrets, nothing to protect");
+    foreach (var text in new[] { null, "plain", "dpapi:", "dpapi:not base64!" })
+        Check(Secrets.Unprotect(text, "https://example.com/a") is null, $"'{text}' is not readable");
+
+    static string Damage(string text)
+    {
+        var chars = text.ToCharArray();
+        for (int i = chars.Length / 2, changed = 0; changed < 8; i++)
+        {
+            if (!char.IsAsciiLetter(chars[i])) continue;
+            chars[i] = chars[i] == 'A' ? 'B' : 'A';
+            changed++;
+        }
+        return new string(chars);
+    }
+}
+
+/// <summary>A paused download with a cookie, Authorization and a referer, saved to the list in <paramref name="dir"/>\data.</summary>
+static async Task SaveSignedInDownload(RangeServer server, string dir)
+{
+    var queue = SecretsQueue(dir);
+    queue.Add(new AddRequest(server.BaseUrl + "/file", Headers: new Dictionary<string, string>
+    {
+        ["cookie"] = "session=SECRET-COOKIE",
+        ["authorization"] = "Bearer SECRET-TOKEN",
+        ["referer"] = "https://example.com/page",
+    }, StartNow: false));
+    await queue.ShutdownAsync(); // saves the list and stops its save timer
+}
+
+static DownloadQueue SecretsQueue(string dir) =>
+    new(new AppSettings { DownloadFolder = Path.Combine(dir, "files"), SortByCategory = false, MaxConcurrent = 2 });
+
+/// <summary>A temporary folder that is also the data folder (dir\data), put back afterwards.</summary>
+static async Task WithDataDir(Func<string, Task> run)
+{
+    var previous = AppPaths.DataDir;
+    await WithTemp(async dir =>
+    {
+        AppPaths.DataDir = Path.Combine(dir, "data");
+        try { await run(dir); }
+        finally { AppPaths.DataDir = previous; }
     });
 }
 

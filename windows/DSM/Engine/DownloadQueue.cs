@@ -49,13 +49,16 @@ public sealed class DownloadQueue
 
     public void Load()
     {
-        foreach (var record in Json.Read<List<DownloadRecord>>(ListPath) ?? [])
+        var records = Json.Read<List<DownloadRecord>>(ListPath) ?? [];
+        var plain = records.Any(r => r.Headers?.Keys.Any(Secrets.IsSecret) == true);
+        foreach (var record in records)
         {
             // Interrupted downloads come back paused; their .part.dsm file knows where to resume.
             if (record.Status is not (DownloadStatus.Completed or DownloadStatus.Error or DownloadStatus.Cancelled))
                 record.Status = DownloadStatus.Paused;
             Track(new DownloadItem(record, _global, Settings.FolderFor));
         }
+        if (plain) Flush(); // a list from before 1.3.0: write it back without readable cookies now, not at the next change
     }
 
     public DownloadItem Add(AddRequest request)

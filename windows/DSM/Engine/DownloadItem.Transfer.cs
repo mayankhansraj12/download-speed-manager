@@ -64,6 +64,7 @@ public sealed partial class DownloadItem
             await _saveLock.WaitAsync(CancellationToken.None); // let an in-flight resume save finish
             _saveLock.Release();
             MoveIntoPlace();
+            ForgetSecrets();
             CompletedAt = DateTime.Now;
             Speed = 0;
             SetStatus(DownloadStatus.Completed);
@@ -72,6 +73,8 @@ public sealed partial class DownloadItem
         {
             var stopped = ct.IsCancellationRequested;
             if (!stopped) Error = Http.Describe(ex);
+            if (!stopped && SecretsUnreadable && ex is HttpStatusError { Status: 401 or 403 })
+                Error += ". The sign-in saved with this download can't be read on this PC or Windows account. Start it again from the browser.";
             // Discard before the status event, so every listener and the saved list see the reset values.
             if (stopped && _cancelRequested) await DiscardAsync();
             else await SaveStateAsync(force: true);

@@ -62,7 +62,7 @@ internal static class Format
     {
         DownloadStatus.Queued => "Queued",
         DownloadStatus.Connecting => "Connecting…",
-        DownloadStatus.Downloading => "Downloading",
+        DownloadStatus.Downloading => d.Checking ? "Checking the file…" : "Downloading",
         DownloadStatus.Paused => "Paused",
         DownloadStatus.Completed => "Complete",
         DownloadStatus.Error => "Error",

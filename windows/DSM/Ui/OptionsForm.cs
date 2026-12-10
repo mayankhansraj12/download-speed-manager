@@ -23,6 +23,8 @@ internal sealed class OptionsForm : Form
     private readonly CheckBox _ipv4 = Check("Prefer IPv4 connections (falls back to IPv6 automatically)");
     private readonly TextBox _folder = new();
     private readonly CheckBox _byCategory = Check("Save files into category folders (Video, Audio, Documents, …)");
+    private readonly CheckBox _mark = Check("Mark downloaded files as coming from the internet (recommended)");
+    private readonly Label _markDrive = Note("");
     private readonly CheckBox _browser = Check("Catch downloads from Chrome, Edge, Brave and Firefox");
     private readonly CheckBox _checkUpdates = Check("Check for updates automatically");
     private readonly CheckBox _autoInstall = Check("Install updates without asking when no downloads are running");
@@ -68,7 +70,10 @@ internal sealed class OptionsForm : Form
             Row("Overall speed limit (KB/s, 0 = no limit)", _limit),
             _ipv4,
             Note("More connections help on slow or distant servers. Some servers refuse extra connections; the app then uses fewer automatically.")));
-        AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download folder"), folderRow, _byCategory));
+        AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download folder"), folderRow, _byCategory, _mark,
+            Note("Windows then checks downloaded programs with SmartScreen and opens downloaded Office documents in Protected View, " +
+                 "as it does for files saved by a browser. Drives formatted as FAT32 or exFAT can't keep this mark."),
+            _markDrive));
         AddSection(nav, "Browser", Glyphs.Link, Page([_browser, _browserStatus, .. IsolatedNote(),
             Note("1. Open chrome://extensions (or edge://extensions) and turn on Developer mode.\n" +
                  "2. Choose \"Load unpacked\" and select the extension folder.\n" +
@@ -103,6 +108,10 @@ internal sealed class OptionsForm : Form
         _ipv4.Checked = _settings.PreferIPv4;
         _folder.Text = _settings.DownloadFolder;
         _byCategory.Checked = _settings.SortByCategory;
+        _mark.Checked = _settings.MarkDownloads;
+        ShowMarkDrive();
+        _mark.CheckedChanged += (_, _) => ShowMarkDrive();
+        _folder.TextChanged += (_, _) => ShowMarkDrive();
         _browser.Checked = _settings.BrowserIntegration;
         _checkUpdates.Checked = _settings.CheckForUpdates;
         _autoInstall.Checked = _settings.AutoInstallUpdates;
@@ -124,6 +133,18 @@ internal sealed class OptionsForm : Form
         Controls.Add(nav);
         AcceptButton = ok;
         CancelButton = cancel;
+    }
+
+    /// <summary>Warn when the download folder is on a drive that can't keep the Mark of the Web (FAT32, exFAT).</summary>
+    private void ShowMarkDrive()
+    {
+        var folder = _folder.Text.Trim();
+        // Asked as the folder is typed, so only for a complete local path: a half-typed share name could stall the window.
+        var local = Path.IsPathFullyQualified(folder) && !folder.StartsWith(@"\\", StringComparison.Ordinal);
+        var cannot = _mark.Checked && local && !MarkOfTheWeb.SupportedOn(folder);
+        _markDrive.Text = cannot ? "The download folder is on a drive that can't keep this mark." : "";
+        _markDrive.ForeColor = Theme.WarningText;
+        _markDrive.Visible = cannot;
     }
 
     /// <summary>One line per browser saying what is known, and no more. The text carries the state; colour only repeats it.</summary>
@@ -305,6 +326,7 @@ internal sealed class OptionsForm : Form
         _settings.PreferIPv4 = _ipv4.Checked;
         if (_folder.Text.Trim().Length > 0) _settings.DownloadFolder = _folder.Text.Trim();
         _settings.SortByCategory = _byCategory.Checked;
+        _settings.MarkDownloads = _mark.Checked;
         _settings.BrowserIntegration = _browser.Checked;
         _settings.CheckForUpdates = _checkUpdates.Checked;
         _settings.AutoInstallUpdates = _autoInstall.Checked;

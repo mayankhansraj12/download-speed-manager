@@ -23,13 +23,17 @@ internal sealed class OptionsForm : Form
     private readonly CheckBox _ipv4 = Check("Prefer IPv4 connections (falls back to IPv6 automatically)");
     private readonly TextBox _folder = new();
     private readonly CheckBox _byCategory = Check("Save files into category folders (Video, Audio, Documents, …)");
-    private readonly CheckBox _browser = Check("Catch downloads from Chrome, Edge and Firefox");
+    private readonly CheckBox _browser = Check("Catch downloads from Chrome, Edge, Brave and Firefox");
     private readonly CheckBox _checkUpdates = Check("Check for updates automatically");
     private readonly CheckBox _autoInstall = Check("Install updates without asking when no downloads are running");
     private static readonly (string Text, int Hours)[] Intervals = [("Every hour", 1), ("Every 6 hours", 6), ("Every day", 24)];
     private readonly ComboBox _interval = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
     private readonly Label _updateStatus = Note("");
-    private readonly FlowLayoutPanel _browserStatus = new() { AutoSize = true, WrapContents = false, Margin = new Padding(0, 4, 0, 4) };
+    private readonly FlowLayoutPanel _browserStatus = new()
+    {
+        AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = new Padding(0, 4, 0, 4),
+    };
+    private readonly System.Windows.Forms.Timer _browserTimer = new() { Interval = 2000 }; // turns "ready" into "connected" while the extension is added
     private readonly Panel _pages = new() { Dock = DockStyle.Fill, Padding = new Padding(20, 14, 20, 6) };
     private readonly List<(RadioButton Nav, Control Page)> _sections = [];
 
@@ -105,16 +109,11 @@ internal sealed class OptionsForm : Form
         UpdateEnabled();
         _interval.SelectedIndex = Math.Max(0, Array.FindIndex(Intervals, i => i.Hours >= _settings.UpdateCheckHours));
         _updateStatus.Text = UpdateStatus(shell);
-        foreach (var (browser, registered) in BrowserIntegration.Status())
-        {
-            _browserStatus.Controls.Add(new Label
-            {
-                Text = $"● {browser}: {(registered ? "connected" : "not connected")}",
-                AutoSize = true,
-                ForeColor = registered ? Theme.SuccessText : Theme.DangerText, // green works, red needs attention
-                Margin = new Padding(0, 4, 18, 4),
-            });
-        }
+        RenderBrowserStatus();
+        _browser.CheckedChanged += (_, _) => RenderBrowserStatus();
+        _browserTimer.Tick += (_, _) => RenderBrowserStatus();
+        _browserTimer.Start();
+        FormClosed += (_, _) => _browserTimer.Dispose();
 
         var ok = UiKit.Button("OK", (_, _) => Save());
         var cancel = UiKit.Button("Cancel", (_, _) => Close());
@@ -125,6 +124,44 @@ internal sealed class OptionsForm : Form
         Controls.Add(nav);
         AcceptButton = ok;
         CancelButton = cancel;
+    }
+
+    /// <summary>One line per browser saying what is known, and no more. The text carries the state; colour only repeats it.</summary>
+    private void RenderBrowserStatus()
+    {
+        var lines = new List<(string Text, Color Color)>();
+        var now = DateTime.UtcNow;
+        foreach (var browser in BrowserIntegration.BrowserNames)
+        {
+            BrowserFacts facts;
+            try { facts = BrowserIntegration.Facts(browser); }
+            catch { facts = new BrowserFacts(false, null, null); }
+            var state = BrowserIntegration.Describe(_browser.Checked, _settings.BrowserIntegration, facts, AppPaths.ExecutablePath, now);
+            lines.Add(($"● {browser}: {BrowserIntegration.Text(state, facts.Seen)}", state switch
+            {
+                BrowserState.Off or BrowserState.PendingOn or BrowserState.NotFound => Theme.Muted,
+                BrowserState.NotRegistered => Theme.DangerText,
+                BrowserState.OtherCopy or BrowserState.Ready or BrowserState.ExtensionPaused => Theme.WarningText,
+                BrowserState.Connected => Theme.SuccessText,
+                _ => Theme.Text,
+            }));
+        }
+        // A browser that didn't say which it is (an older extension, or a Chromium browser without a brand).
+        if (_browser.Checked && BrowserSeen.Read("Other") is { } other)
+            lines.Add(($"● Another browser: {BrowserIntegration.Text(BrowserState.SeenEarlier, other)}", Theme.Text));
+        if (_browser.Checked != _settings.BrowserIntegration) lines.Add(("Changes take effect when you press OK.", Theme.Muted));
+
+        _browserStatus.SuspendLayout();
+        while (_browserStatus.Controls.Count > lines.Count) _browserStatus.Controls[^1].Dispose();
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (i == _browserStatus.Controls.Count)
+                _browserStatus.Controls.Add(new Label { AutoSize = true, Margin = new Padding(0, 3, 18, 3) });
+            var label = _browserStatus.Controls[i];
+            if (label.Text != lines[i].Text) label.Text = lines[i].Text;
+            label.ForeColor = lines[i].Color;
+        }
+        _browserStatus.ResumeLayout();
     }
 
     private void AddSection(FlowLayoutPanel nav, string title, char glyph, Control page)

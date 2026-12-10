@@ -19,9 +19,9 @@ taskbar buttons and File Explorer copy dialogs show:
 
 | Colour | Meaning | Where |
 |---|---|---|
-| Green | Running fine, or done | Downloading and Complete status, progress bars and segment maps, *Resume* and *Start download* / *Open* buttons, "Receiving data", resume supported, browser connected, live speed |
-| Yellow | Paused, waiting or limited | Paused, Queued and Connecting status, Unfinished, *Pause* / *Pause all*, waiting to retry, "can't resume", an active speed limit |
-| Red | Failed or destructive | Error and Cancelled status, *Delete* and *Stop*, error messages, browser not connected |
+| Green | Running fine, or done | Downloading and Complete status, progress bars and segment maps, *Resume* and *Start download* / *Open* buttons, "Receiving data", resume supported, a browser whose extension is connected, live speed |
+| Yellow | Paused, waiting or limited | Paused, Queued and Connecting status, Unfinished, *Pause* / *Pause all*, waiting to retry, "can't resume", an active speed limit, a browser that is ready but hasn't heard from its extension yet |
+| Red | Failed or destructive | Error and Cancelled status, *Delete* and *Stop*, error messages, a browser that isn't set up |
 | Blue | Brand and selection | Logo, *Add URL*, the selected category, *OK* buttons |
 
 The app's taskbar button and every progress window's taskbar button show progress in the same colours:
@@ -76,7 +76,7 @@ if needed. No local web server is involved.
 |---|---|
 | Multi-connection downloads (1–32 per file) | Byte-range requests over real HTTP/1.1 connections, written to a pre-sized sparse `.part` file |
 | Finishes fast, no "stuck at 99%" | Speed-aware takeover: an idle connection takes over the tail of the segment that would finish last, cut so both finish together |
-| Survives bad connections | Silent connections are reconnected after 6 s; servers that refuse extra connections (HTTP 429/503) get fewer, re-tested every 10 s |
+| Survives bad connections | Silent connections are reconnected after 6 s; a connection that keeps failing hands its part back while the others carry on; servers that refuse extra connections (HTTP 429/503) get fewer, re-tested every 10 s |
 | Pause / resume, even after a restart or crash | Progress is kept in a `.part.dsm` file next to the download; ETag/Last-Modified guard against changed files |
 | Queue | Set how many downloads run at once; *Download later* adds paused |
 | Speed limits | Overall (toolbar, tray) and per download (progress window) |

@@ -51,6 +51,19 @@ var DSM =
       nameFromUrl,
       categoryOf: (name) => byExtension.get(extensionOf(name) ?? "") ?? "Other",
       fileTypes: (text) => new Set(String(text).toLowerCase().split(/[\s,;.]+/).filter(Boolean)),
+      // Which browser this is, for the app's Options → Browser. It never guesses Chrome for an unknown
+      // Chromium browser: anything it can't tell is "Other".
+      browserName(nav = globalThis.navigator) {
+        const brands = nav?.userAgentData?.brands;
+        if (Array.isArray(brands)) {
+          const names = brands.map((b) => b?.brand);
+          if (names.includes("Brave")) return "Brave";
+          if (names.includes("Microsoft Edge")) return "Edge";
+          if (names.includes("Google Chrome")) return "Chrome";
+          return "Other";
+        }
+        return /Firefox\//.test(nav?.userAgent ?? "") ? "Firefox" : "Other";
+      },
       async settings() {
         return { ...DEFAULTS, ...(await chrome.storage.local.get(Object.keys(DEFAULTS))) };
       },

@@ -14,32 +14,44 @@ namespace Dsm.Integration;
 internal static class NativeHost
 {
     public const string Name = "com.downloadspeedmanager.host";
+
+    /// <summary>The message format. Raise only when a message changes in a way an older extension can't handle.</summary>
+    public const int Protocol = 1;
     private const int MaxMessage = 8 * 1024 * 1024; // a link batch with cookies can be large
 
     public static bool IsInvocation(string[] args) =>
         args.Any(a => a.StartsWith("chrome-extension://", StringComparison.OrdinalIgnoreCase)) ||
         (args.Length >= 2 && args[0].EndsWith(".json", StringComparison.OrdinalIgnoreCase) && File.Exists(args[0]));
 
-    public static int Run()
+    /// <summary>Firefox starts the host with its manifest path; Chromium browsers pass the extension's origin.</summary>
+    private static bool IsFirefox(string[] args) => args.Length >= 1 && args[0].EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+
+    public static int Run(string[] args)
     {
+        var firefox = IsFirefox(args);
         using var input = Console.OpenStandardInput();
         using var output = Console.OpenStandardOutput();
         while (Read(input) is { } message)
         {
             object reply;
-            try { reply = Handle(message); }
+            try { reply = Handle(message, firefox); }
             catch (Exception ex) { reply = new { ok = false, error = ex.Message }; }
             Write(output, reply);
         }
         return 0;
     }
 
-    private static object Handle(JsonElement message)
+    internal static object Handle(JsonElement message, bool firefox)
     {
         switch (Str(message, "type"))
         {
             case "ping":
-                return new { ok = true, app = AppPaths.AppId, version = "1.0", appVersion = UpdateService.CurrentVersion.ToString(3) };
+                // Remember which browser's extension got through, for Options → Browser. File I/O only: stdout
+                // carries nothing but replies. An older extension sends no fields; Firefox is known from the arguments.
+                BrowserSeen.Record(Str(message, "browser") ?? (firefox ? "Firefox" : null), Bool(message, "enabled"),
+                    Str(message, "extension"), DateTime.UtcNow);
+                // appVersion repeats version for extensions from 1.2.0 and earlier; it can go after one release.
+                return new { ok = true, app = AppPaths.AppId, protocol = Protocol, version = AppPaths.VersionText, appVersion = AppPaths.VersionText };
 
             case "update-status":
             {
@@ -109,6 +121,10 @@ internal static class NativeHost
 
     private static string? Str(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    /// <summary>true, false, or null when the field is missing or not a boolean.</summary>
+    private static bool? Bool(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False ? value.GetBoolean() : null;
 
     private static bool Flag(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;

@@ -15,7 +15,7 @@ internal static class Program
         ErrorLog.HookBackground(); // before the native-host branch, so its crashes are logged too
 
         // Started by a browser for the extension: speak native messaging on stdin/stdout, no UI.
-        if (NativeHost.IsInvocation(args)) return NativeHost.Run();
+        if (NativeHost.IsInvocation(args)) return NativeHost.Run(args);
 
         var command = CommandLine.Parse(args);
         using var instance = new SingleInstance();

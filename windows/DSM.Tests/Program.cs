@@ -5,6 +5,7 @@ using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dsm;
 using Dsm.Engine;
@@ -16,8 +17,11 @@ using Dsm.Updates;
 const int MB = 1024 * 1024;
 const int KB = 1024;
 
-// The tests never write the registry; this makes sure a mistake can't either.
+// The tests never write the registry or the real data folders; this makes sure a mistake can't either.
 AppPaths.Isolated = true;
+var testData = Path.Combine(Path.GetTempPath(), "dsm-test-data-" + Guid.NewGuid().ToString("N"));
+AppPaths.DataDir = Path.Combine(testData, "data");
+AppPaths.LocalDir = Path.Combine(testData, "local");
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -47,6 +51,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("file names are safe on Windows", FileNames),
     ("sizes and speeds keep a steady width", Formats),
     ("clipboard: links restored by dictation tools aren't offered again", ClipboardRestores),
+    ("browser status says what is known, and no more", BrowserStatusRules),
+    ("the native host records which browser reached it", BrowserSeenRecords),
     ("updates: version numbers and the built-in signing key", UpdateBasics),
     ("updates: a signed newer release is offered and its installer verified", UpdateAvailable),
     ("updates: unsigned, altered or older releases are refused", UpdateRefused),
@@ -73,6 +79,7 @@ foreach (var (name, run) in tests.Where(t => only is null || t.Name.Contains(onl
         Console.WriteLine($"FAIL  {name}: {ex.Message}");
     }
 }
+try { Directory.Delete(testData, recursive: true); } catch { /* best effort */ }
 Console.WriteLine(failed == 0 ? "All tests passed." : $"{failed} test(s) failed.");
 return failed == 0 ? 0 : 1;
 
@@ -620,6 +627,77 @@ static Task ClipboardRestores()
 
     Check(new ClipboardLinkFilter().Offer("  https://example.com/a.zip \r\n") == "https://example.com/a.zip", "surrounding whitespace is ignored");
     return Task.CompletedTask;
+}
+
+static Task BrowserStatusRules()
+{
+    const string me = @"C:\Apps\DSM\DownloadSpeedManager.exe";
+    var now = new DateTime(2026, 12, 11, 12, 0, 0, DateTimeKind.Utc);
+    var fresh = new BrowserSeenInfo(now.AddMinutes(-5), true, "1.2.1");
+    BrowserState Describe(bool ticked, bool applied, bool installed, string? registered, BrowserSeenInfo? seen) =>
+        BrowserIntegration.Describe(ticked, applied, new BrowserFacts(installed, registered, seen), me, now);
+
+    Check(Describe(false, true, true, me, fresh) == BrowserState.Off, "1: an unticked box wins over a fresh record");
+    Check(Describe(true, false, true, me, fresh) == BrowserState.PendingOn, "2: ticked but not saved yet");
+    Check(Describe(true, true, false, null, null) == BrowserState.NotFound, "3: never seen and not installed");
+    Check(Describe(true, true, false, null, fresh) == BrowserState.NotRegistered, "3: a seen record proves the browser is installed");
+    Check(Describe(true, true, true, null, null) == BrowserState.NotRegistered, "4: no registration");
+    Check(Describe(true, true, true, @"D:\Other\DownloadSpeedManager.exe", fresh) == BrowserState.OtherCopy, "5: another copy wins over a fresh record");
+    Check(Describe(true, true, true, @"c:\apps\dsm\downloadspeedmanager.exe", null) == BrowserState.Ready, "6: registered here (any case), never seen");
+    Check(Describe(true, true, true, me, fresh with { Enabled = false }) == BrowserState.ExtensionPaused, "7: the extension's switch is off");
+    Check(Describe(true, true, true, me, fresh) == BrowserState.Connected, "8: seen within 45 minutes");
+    Check(Describe(true, true, true, me, fresh with { Enabled = null }) == BrowserState.Connected, "8: an older extension that doesn't send its switch");
+    Check(Describe(true, true, true, me, fresh with { At = now.AddMinutes(-46) }) == BrowserState.SeenEarlier, "9: seen 46 minutes ago");
+
+    foreach (var state in Enum.GetValues<BrowserState>())
+    {
+        var text = BrowserIntegration.Text(state, fresh);
+        Check(text.Contains("connected") == (state == BrowserState.Connected), $"{state}: '{text}'");
+    }
+    return Task.CompletedTask;
+}
+
+static async Task BrowserSeenRecords()
+{
+    await WithTemp(dir =>
+    {
+        var folder = Path.Combine(dir, "native-messaging");
+        BrowserSeen.FolderOverride = folder;
+        try
+        {
+            static object Ping(string json, bool firefox = false)
+            {
+                using var document = JsonDocument.Parse(json);
+                return NativeHost.Handle(document.RootElement.Clone(), firefox);
+            }
+            static bool Ok(object reply) => JsonDocument.Parse(JsonSerializer.Serialize(reply)).RootElement.GetProperty("ok").GetBoolean();
+
+            Check(Ok(Ping("""{"type":"ping","browser":"Brave","enabled":false,"extension":"1.2.1"}""")), "ping answers ok");
+            var brave = BrowserSeen.Read("Brave");
+            Check(brave is { Enabled: false, Extension: "1.2.1" }, $"Brave record: {brave}");
+            Check(Math.Abs((DateTime.UtcNow - brave!.At).TotalSeconds) < 5, $"recorded at {brave.At:o}");
+
+            Ping("""{"type":"ping","browser":"..\\..\\evil"}""");
+            Check(Names(folder).SequenceEqual(["seen-brave.json", "seen-other.json"]), "an unknown name is 'Other': " + string.Join(", ", Names(folder)));
+            Check(Names(dir).Length == 0, "nothing is written outside the folder");
+
+            Ping("""{"type":"ping"}""", firefox: true);
+            Check(BrowserSeen.Read("Firefox") is { Enabled: null }, "Firefox is known from the host's arguments");
+
+            Ping("""{"type":"ping","browser":"edge","extension":"<script>"}""");
+            Check(BrowserSeen.Read("Edge") is { Extension: null }, "a version that isn't one is not stored");
+
+            var blocker = Path.Combine(dir, "a file");
+            File.WriteAllText(blocker, "");
+            BrowserSeen.FolderOverride = Path.Combine(blocker, "native-messaging");
+            Check(Ok(Ping("""{"type":"ping","browser":"Chrome"}""")), "the ping answers ok even when the record can't be written");
+        }
+        finally
+        {
+            BrowserSeen.FolderOverride = null;
+        }
+        return Task.CompletedTask;
+    });
 }
 
 static Task UpdateBasics()

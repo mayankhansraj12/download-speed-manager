@@ -35,3 +35,13 @@ test("sizes keep a steady width in the page, the CLI and the extension", () => {
   for (const [bytes, text] of SIZES.filter(([bytes]) => bytes > 0)) assert.equal(DSM.formatBytes(bytes), text, `extension: ${bytes}`);
   assert.equal(DSM.formatBytes(0), "", "the extension shows nothing for an unknown size");
 });
+
+test("the extension names its browser without guessing", () => {
+  const chromium = (...brands) => ({ userAgentData: { brands: brands.map((brand) => ({ brand, version: "131" })) }, userAgent: "Mozilla/5.0 Chrome/131" });
+  assert.equal(DSM.browserName(chromium("Not A(Brand", "Brave", "Chromium")), "Brave");
+  assert.equal(DSM.browserName(chromium("Microsoft Edge", "Chromium", "Not A(Brand")), "Edge");
+  assert.equal(DSM.browserName(chromium("Google Chrome", "Chromium", "Not A(Brand")), "Chrome");
+  assert.equal(DSM.browserName(chromium("Chromium", "Not A(Brand")), "Other");
+  assert.equal(DSM.browserName({ userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0" }), "Firefox");
+  assert.equal(DSM.browserName({ userAgent: "Mozilla/5.0 Safari/605.1.15" }), "Other");
+});

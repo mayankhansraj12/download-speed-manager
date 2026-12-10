@@ -25,11 +25,21 @@ async function localFetch(path, init = {}) {
   return fetch(`http://127.0.0.1:${localPort}${path}`, { ...rest, signal: AbortSignal.timeout(timeout) });
 }
 
+/** The ping also tells the app which browser this is and whether catching is on, for its Options → Browser. */
+async function pingMessage() {
+  return {
+    type: "ping",
+    browser: DSM.browserName(),
+    enabled: (await DSM.settings()).enabled,
+    extension: chrome.runtime.getManifest().version,
+  };
+}
+
 /** "native" (Windows app), "local" (Node.js app) or null. Cached briefly so a burst of downloads pings once. */
 async function availableApp(fresh = false) {
   if (!fresh && Date.now() - appCache.at < 5000) return appCache.value;
   let value = null;
-  if ((await nativeSend({ type: "ping" }))?.ok) value = "native";
+  if ((await nativeSend(await pingMessage()))?.ok) value = "native";
   else {
     try {
       if ((await localFetch("/api/ping", { timeout: 800 })).ok) value = "local";
@@ -262,6 +272,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     return;
   }
   if (alarm.name !== UPDATE_ALARM) return;
+  await availableApp(true); // lets the app's Options → Browser know this browser is still connected
   await reloadIfUpdated();
   const { updateStatus } = await chrome.storage.local.get("updateStatus");
   if (!updateStatus || Date.now() - updateStatus.checkedAt > UPDATE_CHECK_MS) await checkForUpdate();
@@ -274,10 +285,17 @@ chrome.runtime.onInstalled.addListener(() => {
     chrome.contextMenus.create({ id: "dsm-all", title: "Download all links with Download Speed Manager…", contexts: ["page", "selection"] });
   });
   updateBadge();
+  availableApp(true);
 });
-chrome.runtime.onStartup.addListener(updateBadge);
+chrome.runtime.onStartup.addListener(() => {
+  updateBadge();
+  availableApp(true);
+});
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.enabled) updateBadge();
+  if (area === "local" && changes.enabled) {
+    updateBadge();
+    availableApp(true); // the app shows when the extension's own switch is off
+  }
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {

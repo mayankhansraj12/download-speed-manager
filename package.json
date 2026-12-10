@@ -1,7 +1,25 @@
 {
   "name": "download-speed-manager",
-  "version": "0.1.0",
+  "version": "1.2.0",
   "description": "Multi-connection download manager with dynamic segmentation, resume, speed limiting and browser capture.",
+  "keywords": [
+    "download-manager",
+    "downloader",
+    "multi-connection",
+    "segmented-download",
+    "resume",
+    "browser-extension",
+    "windows"
+  ],
+  "homepage": "https://github.com/mayankhansraj12/download-speed-manager#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mayankhansraj12/download-speed-manager.git"
+  },
+  "bugs": {
+    "url": "https://github.com/mayankhansraj12/download-speed-manager/issues"
+  },
+  "author": "Download Speed Manager contributors",
   "type": "module",
   "main": "src/server.js",
   "bin": {

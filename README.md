@@ -7,6 +7,7 @@
 **Fast, multi-connection downloads for Windows, with browser capture and signed automatic updates.**
 
 [![CI](https://github.com/mayankhansraj12/download-speed-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/mayankhansraj12/download-speed-manager/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/mayankhansraj12/download-speed-manager/actions/workflows/codeql.yml/badge.svg)](https://github.com/mayankhansraj12/download-speed-manager/actions/workflows/codeql.yml)
 [![Latest release](https://img.shields.io/github/v/release/mayankhansraj12/download-speed-manager?sort=semver&display_name=tag&color=2563eb)](https://github.com/mayankhansraj12/download-speed-manager/releases/latest)
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)](#install)
 [![.NET 10](https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white)](https://dotnet.microsoft.com/download/dotnet/10.0)
@@ -17,7 +18,9 @@
 [Screenshots](#screenshots) ·
 [Browser extension](#browser-extension) ·
 [How it works](#how-it-works) ·
-[Build from source](#build-from-source)
+[Privacy](#privacy-and-security) ·
+[Build from source](#build-from-source) ·
+[Help](SUPPORT.md)
 
 <br>
 
@@ -285,17 +288,29 @@ src/, public/, test/    cross-platform Node.js engine, web UI and tests
 
 </details>
 
+## Privacy and security
+
+- **No telemetry, no accounts.** The app talks only to the servers you download from and, for update checks, to GitHub.
+- **Signed updates.** An update is installed only if its release information carries the project's signature and the installer matches the published SHA-256.
+- **Local-only integration.** The browser extension reaches the app through native messaging, not a network port; the cross-platform version listens on `127.0.0.1` only and rejects requests from web pages.
+- **Verified builds.** Releases are built by GitHub Actions from tagged commits, with build-provenance attestations and checksums, and the code is scanned with CodeQL.
+
+Found a problem? Please report it privately as described in [SECURITY.md](SECURITY.md).
+
 ## Roadmap
 
+- [ ] Use several internet connections at once (Wi-Fi, Ethernet, phone hotspot) for one download
 - [ ] Code-signed releases
 - [ ] WinGet package
 - [ ] Extension listings on the Chrome Web Store, Edge Add-ons and Firefox Add-ons
 - [ ] Download scheduler
 - [ ] Streaming video (HLS/DASH) and FTP
 
+Have an idea? [Suggest a feature](https://github.com/mayankhansraj12/download-speed-manager/issues/new?template=feature_request.yml).
+
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to set up, test and send a change, and [CHANGELOG.md](CHANGELOG.md) lists what changed in each version. Please report security problems privately, as described in [SECURITY.md](SECURITY.md).
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to set up, test and send a change, and [CHANGELOG.md](CHANGELOG.md) lists what changed in each version. For questions and common problems, see [SUPPORT.md](SUPPORT.md). Everyone taking part is expected to follow the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## License
 

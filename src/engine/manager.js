@@ -1,8 +1,8 @@
 // Download queue: concurrency limit, global speed limit, persistence across restarts.
 import { EventEmitter } from "node:events";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Download } from "./download.js";
+import { Download, withoutSecrets } from "./download.js";
 import { Throttle } from "./throttle.js";
 
 const ACTIVE = new Set(["connecting", "downloading"]);
@@ -48,12 +48,19 @@ export class DownloadManager extends EventEmitter {
       return; // first run or unreadable list
     }
     if (data.settings) this.updateSettings(data.settings, { persist: false });
+    let changed = false;
     for (const record of data.downloads ?? []) {
       // Anything interrupted comes back paused; the .part.dsm sidecar knows where to resume.
       const status = ["completed", "error", "cancelled"].includes(record.status) ? record.status : "paused";
       const received = status === "cancelled" ? 0 : record.received; // lists saved by 1.2.0 kept it
-      this.#track(new Download({ ...record, status, received }, { globalThrottle: this.throttle }));
+      let headers = record.headers;
+      if (status === "completed") {
+        headers = withoutSecrets(record.headers); // lists from before 1.3.0 kept the cookies of finished downloads
+        changed ||= Object.keys(headers).length !== Object.keys(record.headers ?? {}).length;
+      }
+      this.#track(new Download({ ...record, status, received, headers }, { globalThrottle: this.throttle }));
     }
+    if (changed) await this.flush(); // write the list back without them now, not at the next change
   }
 
   list() {
@@ -154,8 +161,10 @@ export class DownloadManager extends EventEmitter {
     const tmp = `${this.file}.tmp`;
     this.#saving = this.#saving
       .then(async () => {
-        await mkdir(this.dataDir, { recursive: true });
-        await writeFile(tmp, data);
+        // Readable by its owner only (Linux and macOS; on Windows the folder's own permissions apply).
+        await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+        await writeFile(tmp, data, { mode: 0o600 });
+        await chmod(tmp, 0o600).catch(() => {}); // the mode above applies only when the file is created
         await rename(tmp, this.file);
       })
       .catch((err) => this.emit("warning", err));

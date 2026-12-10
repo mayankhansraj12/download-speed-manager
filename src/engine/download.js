@@ -27,6 +27,11 @@ const MIN_HELPER_SPEED = 32 * 1024;
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 const exists = (path) => stat(path).then(() => true, () => false);
 const fail = (message, retryable) => Object.assign(new Error(message), { retryable });
+const SECRET_HEADERS = ["cookie", "authorization"];
+
+/** The headers without cookie and Authorization: what a finished download keeps. */
+export const withoutSecrets = (headers) =>
+  Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => !SECRET_HEADERS.includes(name.toLowerCase())));
 
 export class Download extends EventEmitter {
   #abort = null;
@@ -212,6 +217,7 @@ export class Download extends EventEmitter {
       await this.#saving;
       await rename(this.partPath, this.targetPath);
       await rm(this.metaPath, { force: true });
+      this.headers = withoutSecrets(this.headers); // a finished download needs no sign-in: gone from memory and the next save
       this.completedAt = Date.now();
       this.#setStatus("completed");
     } catch (err) {

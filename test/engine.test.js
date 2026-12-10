@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Download, FILE_CHANGED } from "../src/engine/download.js";
@@ -394,6 +394,59 @@ test("shutdown pauses running downloads and starts nothing new", async () => {
 
       const saved = JSON.parse(await readFile(join(dir, "data", "downloads.json"), "utf8"));
       assert.deepEqual(saved.downloads.map((d) => d.status), ["paused", "queued", "queued"]);
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("cookies leave the saved list when a download finishes, and the list is private to its owner", async () => {
+  const body = randomBytes(256 * 1024);
+  const srv = await serve(body, { accepts: (req) => req.headers.cookie === "session=SECRET-COOKIE" });
+  try {
+    await withTemp(async (dir) => {
+      const manager = new DownloadManager({ dataDir: join(dir, "data"), downloadDir: join(dir, "files") });
+      const d = manager.add({
+        url: `${srv.base}/file`,
+        headers: { cookie: "session=SECRET-COOKIE", referer: "https://example.com/page" },
+        start: false,
+      });
+      await manager.flush();
+      if (process.platform !== "win32") {
+        assert.equal((await stat(manager.file)).mode & 0o777, 0o600, "downloads.json");
+        assert.equal((await stat(manager.dataDir)).mode & 0o777, 0o700, "the data folder");
+      }
+
+      manager.resume(d.id);
+      while (d.status !== "completed" && d.status !== "error") await wait(20);
+      assert.equal(d.status, "completed", `the server wanted the cookie: ${d.error}`);
+      await manager.flush();
+      const text = await readFile(manager.file, "utf8");
+      assert.ok(!text.includes("SECRET-COOKIE"), "a finished download keeps its cookie");
+      assert.ok(text.includes("https://example.com/page"), "the referer stays");
+      assert.deepEqual(d.headers, { referer: "https://example.com/page" });
+      await manager.shutdown();
+    });
+
+    await withTemp(async (dir) => {
+      // A list from before 1.3.0: a finished download that still has its cookie.
+      const dataDir = join(dir, "data");
+      await mkdir(dataDir);
+      const record = { id: "done", url: `${srv.base}/file`, fileName: "file.bin", dir, status: "completed" };
+      await writeFile(join(dataDir, "downloads.json"), JSON.stringify({
+        version: 1,
+        downloads: [
+          { ...record, headers: { cookie: "session=OLD-PLAIN", authorization: "Basic OLD-PLAIN", referer: "https://example.com/" } },
+          { ...record, id: "paused", fileName: "other.bin", status: "paused", headers: { cookie: "session=KEPT" } },
+        ],
+      }));
+      const manager = new DownloadManager({ dataDir, downloadDir: dir });
+      await manager.load();
+      const text = await readFile(manager.file, "utf8");
+      assert.ok(!text.includes("OLD-PLAIN"), "loading rewrites the list without the finished download's cookie");
+      assert.ok(text.includes("session=KEPT"), "an unfinished download keeps its cookie to resume");
+      assert.deepEqual(manager.get("done").headers, { referer: "https://example.com/" });
+      await manager.shutdown();
     });
   } finally {
     await srv.close();

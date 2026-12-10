@@ -245,7 +245,7 @@ node src/cli.js <url> [-c 16] [-o ~/Downloads] [-n name.zip] [-l 2m]
 | `DSM_DATA_DIR` | `./data` | Download list and settings |
 | `DSM_IP_FAMILY` | `ipv4` | `auto` uses the operating system's IPv6/IPv4 order |
 
-The server listens on `127.0.0.1` only. It rejects requests with an unexpected `Host` header (DNS rebinding) and any request from a web page, so websites can't add downloads or read your list. Cookies from the browser are kept only to resume downloads, are never returned by the API, and are dropped when a download redirects to another site.
+The server listens on `127.0.0.1` only. It rejects requests with an unexpected `Host` header (DNS rebinding) and any request from a web page, so websites can't add downloads or read your list. Cookies from the browser are kept only until a download finishes, are never returned by the API, and are dropped when a download redirects to another site. While a download is unfinished they are stored in the data folder without encryption, in a file only your account can read on Linux and macOS. The Windows app encrypts them.
 
 </details>
 

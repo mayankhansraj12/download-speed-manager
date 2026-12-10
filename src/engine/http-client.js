@@ -192,6 +192,7 @@ export function fileNameFrom(disposition, url) {
 /** Make a name safe for Windows and POSIX file systems. */
 export function sanitizeFileName(name) {
   let clean = String(name ?? "")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "") // these can hide a file's real extension
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
     .trim()
     .replace(/[. ]+$/, "");

@@ -26,6 +26,10 @@ command line), MINOR for new features, PATCH for fixes.
 - Sizes and speeds keep a steady width ("6.00 MB", "6.03 MB") instead of jumping between "6 MB" and
   "6.03 MB". The status bar shows the speed limit as you chose it ("Limit 1 MB/s").
 - Problems on background threads are written to `errors.log` too.
+- File names can no longer hide their real extension with invisible characters.
+- The progress window says "Waiting for data" for a connection that has gone quiet, instead of
+  "Receiving data".
+- The app still closes if pausing the downloads fails on the way out.
 - Web interface: an unsupported link gets a clear message instead of a server error, a cancelled
   download no longer shows its old progress, and stopping the server no longer starts a queued download.
 

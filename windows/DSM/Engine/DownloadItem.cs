@@ -243,9 +243,16 @@ public sealed partial class DownloadItem
         lock (_sync)
         {
             var number = 0;
+            var now = Environment.TickCount64;
             return [.. _active.OrderBy(s => s.Start).Select(s => new ConnectionInfo(++number, s.Start, s.End, s.Received,
-                s.Speed ?? 0, s.Attempt is null ? "Waiting to retry" : s.LastDataAt < s.AttemptStart ? "Connecting" : "Receiving data"))];
+                s.Speed ?? 0, State(s, now)))];
         }
+
+        static string State(Segment s, long now) =>
+            s.Attempt is null ? "Waiting to retry"
+            : s.LastDataAt < s.AttemptStart ? "Connecting"
+            : now - s.LastDataAt > 2000 ? "Waiting for data" // connected, but nothing has arrived for a while
+            : "Receiving data";
     }
 
     public DownloadRecord ToRecord() => new()

@@ -366,7 +366,14 @@ internal sealed class Shell : ApplicationContext
         _updateTimer.Stop();
         foreach (var form in _progress.Values.ToList()) form.Close();
         _main.Hide();
-        await Queue.ShutdownAsync(); // pause running downloads so they resume next time
+        try
+        {
+            await Queue.ShutdownAsync(); // pause running downloads so they resume next time
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex, "Exit"); // still finish exiting: otherwise the app could never be closed
+        }
         _tray.Visible = false;
         _main.Close();
         ExitThread();

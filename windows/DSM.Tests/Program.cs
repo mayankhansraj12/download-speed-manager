@@ -560,6 +560,8 @@ static Task FileNames()
     Check(Http.Sanitize("a<b>:c\"d.txt") == "a_b__c_d.txt", Http.Sanitize("a<b>:c\"d.txt"));
     Check(Http.Sanitize("con.txt") == "_con.txt", "reserved names");
     Check(Http.Sanitize("  ") == "download", "empty names");
+    Check(Http.Sanitize("invoice\u202Efdp.exe") == "invoicefdp.exe", "a right-to-left override can't disguise the extension");
+    Check(Http.Sanitize("a\u200Bb\u2066c\uFEFF.txt") == "abc.txt", "zero-width and isolate characters are dropped");
     Check(Http.FileNameFromUrl(new Uri("http://x/a/setup%20v2.exe?token=1")) == "setup v2.exe", "URL names");
     Check(Categories.For("movie.mkv") == "Video" && Categories.For("x.unknown") == "Other", "categories");
     return Task.CompletedTask;

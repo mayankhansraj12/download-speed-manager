@@ -300,6 +300,8 @@ test("file names from headers and URLs are safe", () => {
   assert.equal(fileNameFrom(undefined, "http://x/"), "download");
   assert.equal(sanitizeFileName('a<b>:c"d.txt'), "a_b__c_d.txt");
   assert.equal(sanitizeFileName("con.txt"), "_con.txt");
+  assert.equal(sanitizeFileName("invoice\u202efdp.exe"), "invoicefdp.exe", "a right-to-left override can't disguise the extension");
+  assert.equal(sanitizeFileName("a\u200bb\u2066c\ufeff.txt"), "abc.txt");
 });
 
 test("shutdown pauses running downloads and starts nothing new", async () => {

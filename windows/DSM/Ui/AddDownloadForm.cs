@@ -112,8 +112,9 @@ internal sealed class AddDownloadForm : Form
             if (result.Resumable) ShowInfo($"{size}  ·  resume supported", Theme.SuccessText);
             else ShowInfo($"{size}  ·  this server can't resume (one connection)", Theme.WarningText);
         }
-        catch (Exception ex) when (!IsDisposed && probe == _probe)
+        catch (Exception ex)
         {
+            if (IsDisposed || probe != _probe) return; // a newer check replaced this one, or the dialog closed
             ShowInfo(ex is OperationCanceledException ? "The server didn't answer in time." : $"Couldn't check the link: {Http.Describe(ex)}",
                 Theme.DangerText);
         }

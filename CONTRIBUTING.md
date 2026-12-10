@@ -26,6 +26,12 @@ When you run the app from source, give it its own data folder so it can't touch 
 $env:DSM_DATA_DIR = "$env:TEMP\dsm-dev"; dotnet run --project windows/DSM
 ```
 
+A copy started this way keeps its settings, download list and browser-integration files in that
+folder. It also leaves the registry alone: it doesn't change the browser registration or the
+start-with-Windows entry, whatever its own options say. To try the browser extension against a
+copy built from source, run it without `DSM_DATA_DIR`, ideally in a spare Windows account, because
+it then registers itself for your browsers in place of an installed copy.
+
 ## Project layout
 
 | Folder | What it is |
@@ -59,7 +65,9 @@ Guidelines:
 
 Releases are automatic. Every change reaches `main` through a pull request, which merges by itself
 once CI passes. To release, include a new `## [x.y.z] - date` section at the top of
-[CHANGELOG.md](CHANGELOG.md) in your pull request. After it merges,
+[CHANGELOG.md](CHANGELOG.md) in your pull request, and set the same number in `package.json` and
+`package-lock.json` (`npm version x.y.z --no-git-tag-version`) and in `extension/manifest.json`. CI
+fails when those files and the newest CHANGELOG section disagree. After it merges,
 [auto-release](.github/workflows/auto-release.yml) tags the commit `vx.y.z`, and the
 [release workflow](.github/workflows/release.yml) builds, signs and publishes it. Installed copies then
 update themselves. Pull requests without a new version section (docs, CI, dependencies) release nothing.

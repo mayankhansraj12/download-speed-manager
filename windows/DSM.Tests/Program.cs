@@ -1,6 +1,12 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Dsm;
 using Dsm.Engine;
 using Dsm.Integration;
@@ -11,6 +17,12 @@ using Dsm.Updates;
 const int MB = 1024 * 1024;
 const int KB = 1024;
 
+// The tests never write the registry or the real data folders; this makes sure a mistake can't either.
+AppPaths.Isolated = true;
+var testData = Path.Combine(Path.GetTempPath(), "dsm-test-data-" + Guid.NewGuid().ToString("N"));
+AppPaths.DataDir = Path.Combine(testData, "data");
+AppPaths.LocalDir = Path.Combine(testData, "local");
+
 var tests = new (string Name, Func<Task> Run)[]
 {
     ("multi-connection download is byte-identical and cleans up", MultiConnection),
@@ -19,17 +31,37 @@ var tests = new (string Name, Func<Task> Run)[]
     ("fast connections take over a slow segment", SlowSegmentTakeover),
     ("a connection that goes silent is recycled", StalledConnection),
     ("pause and resume continue from the saved segments", PauseAndResume),
+    ("cancel forgets the progress and removes the partial files", CancelResetsProgress),
+    ("a download that finishes while being cancelled stays finished", CancelAfterFinish),
     ("speed limit holds the transfer near the configured rate", SpeedLimit),
     ("adapts when the server caps connections (HTTP 429)", ConnectionCap),
+    ("range replies are checked against the expected file", RangeChecks),
+    ("a reply for a different file is never written", WrongTotalNeverWritten),
+    ("a file that changes on the server stops the download; resume starts over", FileChangesMidDownload),
+    ("one odd reply doesn't fail a download whose file is unchanged", OneOddReply),
+    ("a server without ranges that changes its file is downloaded as it is now", NoRangesSizeChange),
+    ("a connection that keeps failing doesn't fail the file while others work", FailingConnection),
+    ("a refused connection is dropped while the others carry on", RefusedConnection),
+    ("when every connection is refused the download stops with the server's answer", AllRefused),
+    ("a server that fails every request is given up on", AllFailing),
+    ("a server that never sends data is given up on", SilentServer),
     ("queue respects the simultaneous-download limit", QueueConcurrency),
+    ("shutdown pauses running downloads and starts nothing new", ShutdownStartsNothing),
     ("segment takeover math", SegmentMath),
     ("file names are safe on Windows", FileNames),
+    ("sizes and speeds keep a steady width", Formats),
     ("clipboard: links restored by dictation tools aren't offered again", ClipboardRestores),
+    ("browser status says what is known, and no more", BrowserStatusRules),
+    ("the native host records which browser reached it", BrowserSeenRecords),
     ("updates: version numbers and the built-in signing key", UpdateBasics),
+    ("one version number everywhere", VersionStrings),
     ("updates: a signed newer release is offered and its installer verified", UpdateAvailable),
     ("updates: unsigned, altered or older releases are refused", UpdateRefused),
     ("updates: an installer that doesn't match the checksum is deleted", UpdateBadInstaller),
     ("command line: --update asks the app to update", UpdateCommand),
+    ("a test data folder keeps the app away from the registry", IsolatedCopy),
+    ("errors on background threads are written to errors.log", BackgroundErrorsLogged),
+    ("a failing listener doesn't change a download's result", ListenerErrorsContained),
 };
 
 var only = args.Length > 0 ? args[0] : null;
@@ -48,6 +80,7 @@ foreach (var (name, run) in tests.Where(t => only is null || t.Name.Contains(onl
         Console.WriteLine($"FAIL  {name}: {ex.Message}");
     }
 }
+try { Directory.Delete(testData, recursive: true); } catch { /* best effort */ }
 Console.WriteLine(failed == 0 ? "All tests passed." : $"{failed} test(s) failed.");
 return failed == 0 ? 0 : 1;
 
@@ -152,6 +185,58 @@ static async Task PauseAndResume()
     });
 }
 
+static async Task CancelResetsProgress()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var events = new List<(DownloadStatus Status, long Received)>();
+        d.StatusChanged += item => { lock (events) events.Add((item.Status, item.Received)); };
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+        await d.CancelAsync();
+        await run;
+        Check(d.Status == DownloadStatus.Cancelled, $"status was {d.Status}");
+        Check(d.Received == 0 && d.SnapshotSegments().Length == 0 && d.Speed == 0, $"progress kept: {d.Received} bytes, {d.SnapshotSegments().Length} segments");
+        Check(d.Fraction == 0 && Dsm.Ui.Format.Percent(d) == "", $"fraction {d.Fraction}, percent '{Dsm.Ui.Format.Percent(d)}'");
+        Check(d.ToRecord().Received == 0, "the saved record keeps the old byte count");
+        Check(d.Size == body.Length, "the size of the file on the server is kept");
+        Check(Names(dir).Length == 0, "leftover files: " + string.Join(", ", Names(dir)));
+        lock (events) Check(events.Any(e => e == (DownloadStatus.Cancelled, 0)), "the Cancelled event must carry the reset values");
+
+        var cancelledRecord = d.ToRecord();
+        cancelledRecord.Received = 1234; // as a list saved by 1.2.0 holds it
+        Check(new DownloadItem(cancelledRecord).Received == 0, "a cancelled entry from an older list shows no progress");
+
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs after starting again");
+    });
+}
+
+static async Task CancelAfterFinish()
+{
+    var body = RandomNumberGenerator.GetBytes(64 * KB);
+    using var server = new RangeServer(body);
+    for (var i = 0; i < 100; i++)
+    {
+        await WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/file", dir, 1);
+            var run = d.StartAsync();
+            await WaitUntil(() => d.Received == body.Length || d.Status == DownloadStatus.Completed, "the whole body");
+            await d.CancelAsync();
+            await run;
+            var path = Path.Combine(dir, "test file.bin");
+            if (d.Status == DownloadStatus.Completed) Check(File.Exists(path) && Same(body, path), $"run {i}: completed but the file is wrong");
+            else if (d.Status == DownloadStatus.Cancelled) Check(Names(dir).Length == 0 && d.Received == 0, $"run {i}: cancelled but left {string.Join(", ", Names(dir))}, {d.Received} bytes");
+            else throw new Exception($"run {i}: unexpected status {d.Status}");
+        });
+    }
+}
+
 static async Task SpeedLimit()
 {
     var body = RandomNumberGenerator.GetBytes(1 * MB);
@@ -181,6 +266,214 @@ static async Task ConnectionCap()
     });
 }
 
+static Task RangeChecks()
+{
+    static HttpResponseMessage Reply(int code, string? contentRange = null, long? length = null, string? etag = null)
+    {
+        var reply = new HttpResponseMessage((HttpStatusCode)code) { Content = new ByteArrayContent([]) };
+        if (contentRange is not null) reply.Content.Headers.ContentRange = ContentRangeHeaderValue.Parse(contentRange);
+        if (length is not null) reply.Content.Headers.ContentLength = length;
+        if (etag is not null) reply.Headers.ETag = EntityTagHeaderValue.Parse(etag);
+        return reply;
+    }
+    static void Accepts(HttpResponseMessage reply, long from, string why)
+    {
+        using (reply)
+        {
+            try { Http.CheckRange(reply, from, 1000, "\"v1\"", null); }
+            catch (RangeReplyError ex) { throw new Exception($"{why}: rejected ({ex.Message})"); }
+        }
+    }
+    static void Rejects(HttpResponseMessage reply, long from, long? total, string why)
+    {
+        using (reply)
+        {
+            try { Http.CheckRange(reply, from, 1000, "\"v1\"", null); }
+            catch (RangeReplyError ex)
+            {
+                Check(ex.Total == total, $"{why}: total {ex.Total}, expected {total}");
+                return;
+            }
+            throw new Exception(why + ": accepted");
+        }
+    }
+
+    Accepts(Reply(206, "bytes 100-199/1000"), 100, "the bytes asked for");
+    Accepts(Reply(206, "bytes 100-199/*"), 100, "an unknown total");
+    Accepts(Reply(200, length: 1000), 0, "the whole file from the start");
+    Accepts(Reply(200, length: 1000, etag: "\"v1\""), 0, "the whole file, same version");
+
+    Rejects(Reply(206, "bytes 100-199/1001"), 100, 1001, "another total");
+    Rejects(Reply(200, length: 1001), 0, 1001, "a whole file of another size");
+    Rejects(Reply(416, "bytes */1001"), 100, 1001, "416 for another size");
+    Rejects(Reply(206, "bytes 101-199/1000"), 100, null, "another start");
+    Rejects(Reply(206), 100, null, "no Content-Range");
+    Rejects(Reply(200, length: 1000), 100, null, "a whole file for a range");
+    Rejects(Reply(200, length: 1000, etag: "\"v2\""), 0, null, "another version");
+    Rejects(Reply(204), 0, null, "an unexpected status");
+    Rejects(Reply(416, "bytes */1000"), 100, null, "416 for the same size");
+
+    Check(Http.SameValidators("\"a\"", "x", "\"a\"", "x"), "equal validators");
+    Check(Http.SameValidators("\"a\"", null, null, "y"), "one side missing");
+    Check(!Http.SameValidators("\"a\"", null, "\"b\"", null), "different ETags");
+    Check(!Http.SameValidators(null, "x", null, "y"), "different dates");
+    return Task.CompletedTask;
+}
+
+static async Task WrongTotalNeverWritten()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { FaultFor = r => !r.Probe && r.Start >= 4 * MB ? RangeServer.Fault.WrongTotal : RangeServer.Fault.None };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error, $"status was {d.Status}");
+        Check(d.Error?.Contains($"{body.Length + 1000}") == true && d.Error.Contains($"{body.Length}"), "the error names both sizes: " + d.Error);
+        Check(!File.Exists(Path.Combine(dir, "test file.bin")), "no finished file");
+        var part = File.ReadAllBytes(Path.Combine(dir, "test file.bin.part"));
+        Check(part.Skip(4 * MB).All(b => b == 0), "bytes from another file were written");
+        Check(server.Faults >= 2, $"{server.Faults} faults");
+    });
+}
+
+static async Task FileChangesMidDownload()
+{
+    foreach (var newLength in new[] { 6 * MB, 8 * MB }) // a 200 with another length, and one with another ETag only
+    {
+        var bodyA = RandomNumberGenerator.GetBytes(8 * MB);
+        var bodyB = RandomNumberGenerator.GetBytes(newLength);
+        using var server = new RangeServer(bodyA) { DelayFor = start => start == 0 ? 40 : 2 };
+        server.ReplaceAfter(5, bodyB, "\"v2\""); // the probe and the four first requests see the old file
+        await WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Error, $"{newLength}: status was {d.Status}");
+            Check(d.Error == DownloadItem.FileChanged, $"{newLength}: error was {d.Error}");
+            Check(!File.Exists(Path.Combine(dir, "test file.bin")), $"{newLength}: no finished file");
+
+            var again = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName));
+            await again.StartAsync();
+            Check(again.Status == DownloadStatus.Completed, $"{newLength}: resume: {again.Error}");
+            Check(Same(bodyB, again.TargetPath!), $"{newLength}: resume must give the new file");
+        });
+    }
+}
+
+static async Task OneOddReply()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    var odd = 0;
+    using var server = new RangeServer(body)
+    {
+        DelayFor = _ => 10,
+        FaultFor = r => !r.Probe && r.Start >= 4 * MB && Interlocked.Increment(ref odd) <= 2 ? RangeServer.Fault.WrongTotal : RangeServer.Fault.None,
+    };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = new List<DownloadStatus>();
+        d.StatusChanged += item => { lock (statuses) statuses.Add(item.Status); };
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.Faults == 2, $"{server.Faults} faults");
+        lock (statuses) Check(!statuses.Contains(DownloadStatus.Error), "the download went through Error");
+    });
+}
+
+static async Task NoRangesSizeChange()
+{
+    var bodyA = RandomNumberGenerator.GetBytes(3 * MB);
+    var bodyB = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(bodyA);
+    server.ReplaceAfter(1, bodyB, "\"v2\""); // only the probe sees the old file
+    await WithTemp(async dir =>
+    {
+        var d = new DownloadItem(new DownloadRecord { Url = server.BaseUrl + "/norange", Folder = dir, Connections = 8, SuggestedName = "plain.bin" });
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(bodyB, Path.Combine(dir, "plain.bin")), "content differs from the file on the server now");
+        Check(d.Size == bodyB.Length, $"size {d.Size}");
+    });
+}
+
+static async Task FailingConnection() => await FailingSecondQuarter(RangeServer.Fault.ServerError, 10);
+
+static async Task RefusedConnection() => await FailingSecondQuarter(RangeServer.Fault.Forbidden, 3);
+
+/// <summary>16 MiB over 4 connections; the first <paramref name="count"/> requests inside the second quarter fail.</summary>
+static async Task FailingSecondQuarter(RangeServer.Fault fault, int count)
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    var failed = 0;
+    using var server = new RangeServer(body)
+    {
+        DelayFor = _ => 40, // a healthy quarter takes about 2.5 s
+        FaultFor = r => !r.Probe && r.Start >= 4 * MB && r.Start < 8 * MB && Interlocked.Increment(ref failed) <= count
+            ? fault : RangeServer.Fault.None,
+    };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = new List<DownloadStatus>();
+        d.StatusChanged += item => { lock (statuses) statuses.Add(item.Status); };
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.Faults == count, $"{server.Faults} faults, expected {count}");
+        lock (statuses) Check(!statuses.Contains(DownloadStatus.Error), "the download went through Error");
+    });
+}
+
+static async Task AllRefused()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { FaultFor = r => r.Probe ? RangeServer.Fault.None : RangeServer.Fault.Forbidden };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error?.Contains("403") == true, $"{d.Status}: {d.Error}");
+        Check(watch.Elapsed.TotalSeconds < 5, $"took {watch.Elapsed.TotalSeconds:F1} s");
+        Check(server.Faults <= 16, $"{server.Faults} refused requests");
+    });
+}
+
+static async Task AllFailing()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { FaultFor = r => r.Probe ? RangeServer.Fault.None : RangeServer.Fault.ServerError };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        d.QuietLimitMs = 300;
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error?.Contains("500") == true, $"{d.Status}: {d.Error}");
+        Check(watch.Elapsed.TotalSeconds < 10, $"took {watch.Elapsed.TotalSeconds:F1} s");
+        Check(server.Requests < 200, $"{server.Requests} requests");
+    });
+}
+
+static async Task SilentServer()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { FaultFor = r => r.Probe ? RangeServer.Fault.None : RangeServer.Fault.HeadersOnly };
+    await WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 1));
+        d.DeadMs = 300;
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error == "The server stopped sending data", $"{d.Status}: {d.Error}");
+        Check(watch.Elapsed.TotalSeconds < 15, $"took {watch.Elapsed.TotalSeconds:F1} s");
+        Check(server.Requests is >= 9 and <= 12, $"{server.Requests} requests");
+    });
+}
+
 static async Task QueueConcurrency()
 {
     var body = RandomNumberGenerator.GetBytes(2 * MB);
@@ -200,8 +493,43 @@ static async Task QueueConcurrency()
         await WaitUntil(() => queue.Items.All(i => i.Status == DownloadStatus.Completed), "all queued downloads", seconds: 30);
         Check(maxActive <= 2, $"{maxActive} downloads ran at once");
         foreach (var i in Enumerable.Range(0, 4)) Check(Same(body, Path.Combine(dir, $"f{i}.bin")), $"f{i}.bin differs");
-        queue.Flush();
+        await queue.ShutdownAsync(); // saves the list and stops its save timer, which would write into the next test's folder
         Check(File.Exists(Path.Combine(dir, "data", "downloads.json")), "download list was not saved");
+    });
+}
+
+static async Task ShutdownStartsNothing()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithTemp(async dir =>
+    {
+        AppPaths.DataDir = Path.Combine(dir, "data");
+        var settings = new AppSettings { DownloadFolder = dir, SortByCategory = false, MaxConcurrent = 1, DefaultConnections = 4 };
+        var queue = new DownloadQueue(settings);
+        var items = Enumerable.Range(0, 3).Select(i => queue.Add(new AddRequest(server.BaseUrl + $"/file?n={i}", FileName: $"f{i}.bin"))).ToList();
+        await WaitUntil(() => items[0].Received >= 1 * MB, "the first download to get going");
+        await queue.ShutdownAsync();
+
+        void CheckStopped(string when)
+        {
+            Check(!items.Any(i => i.IsRunning), $"{when}: something is still running");
+            var statuses = string.Join(", ", items.Select(i => i.Status));
+            Check(statuses == "Paused, Queued, Queued", $"{when}: statuses were {statuses}");
+            Check(!server.Log.Any(r => r.Path.Contains("n=1") || r.Path.Contains("n=2")), $"{when}: a queued download contacted the server");
+            Check(Names(dir).SequenceEqual(["f0.bin.part", "f0.bin.part.dsm"]), $"{when}: files " + string.Join(", ", Names(dir)));
+        }
+        CheckStopped("right after shutdown");
+        await Task.Delay(500);
+        CheckStopped("500 ms later");
+
+        var saved = Json.Read<List<DownloadRecord>>(Path.Combine(dir, "data", "downloads.json"));
+        var savedStatuses = saved is null ? "nothing" : string.Join(", ", saved.Select(r => r.Status));
+        Check(savedStatuses == "Paused, Queued, Queued", "the saved list has " + savedStatuses);
+
+        queue.Resume(items[1]);
+        await Task.Delay(200);
+        Check(items[1].Status == DownloadStatus.Queued && !items[1].IsRunning, "resume after shutdown starts nothing");
     });
 }
 
@@ -232,8 +560,46 @@ static Task FileNames()
     Check(Http.Sanitize("a<b>:c\"d.txt") == "a_b__c_d.txt", Http.Sanitize("a<b>:c\"d.txt"));
     Check(Http.Sanitize("con.txt") == "_con.txt", "reserved names");
     Check(Http.Sanitize("  ") == "download", "empty names");
+    Check(Http.Sanitize("invoice\u202Efdp.exe") == "invoicefdp.exe", "a right-to-left override can't disguise the extension");
+    Check(Http.Sanitize("a\u200Bb\u2066c\uFEFF.txt") == "abc.txt", "zero-width and isolate characters are dropped");
     Check(Http.FileNameFromUrl(new Uri("http://x/a/setup%20v2.exe?token=1")) == "setup v2.exe", "URL names");
     Check(Categories.For("movie.mkv") == "Video" && Categories.For("x.unknown") == "Other", "categories");
+    return Task.CompletedTask;
+}
+
+static Task Formats()
+{
+    var culture = CultureInfo.CurrentCulture;
+    CultureInfo.CurrentCulture = CultureInfo.InvariantCulture; // "6.00", not "6,00"
+    try
+    {
+        const double MiB = MB, TiB = 1024.0 * 1024 * MB;
+        (long?, string)[] table =
+        [
+            (null, "Unknown"), (0, "0 B"), (1023, "1023 B"), (1024, "1.00 KB"), (1536, "1.50 KB"), (10239, "10.0 KB"),
+            ((long)(6 * MiB), "6.00 MB"), ((long)(6.03 * MiB), "6.03 MB"), ((long)(6.1 * MiB), "6.10 MB"),
+            ((long)(99.94 * MiB), "99.9 MB"), ((long)(99.96 * MiB), "100 MB"), ((long)(1023.4 * MiB), "1023 MB"),
+            ((long)(1023.6 * MiB), "1.00 GB"), ((long)(5000 * TiB), "5000 TB"),
+        ];
+        foreach (var (bytes, text) in table) Check(Dsm.Ui.Format.Bytes(bytes) == text, $"{bytes}: '{Dsm.Ui.Format.Bytes(bytes)}', expected '{text}'");
+
+        var widths = new HashSet<int>();
+        for (var b = (long)(5.9 * MiB); b <= (long)(6.2 * MiB); b += KB) widths.Add(Dsm.Ui.Format.Bytes(b).Length);
+        Check(widths.Count == 1, "widths between 5.9 and 6.2 MB: " + string.Join(", ", widths));
+
+        Check(Dsm.Ui.Format.Speed(0.4) == "", "an idle speed is empty by default");
+        Check(Dsm.Ui.Format.Speed(0.4, "0 B/s") == "0 B/s", "an idle speed with its own text");
+        Check(Dsm.Ui.Format.Speed(1536) == "1.50 KB/s", Dsm.Ui.Format.Speed(1536));
+        Check(Dsm.Ui.Format.Limit(256 * KB) == "256 KB/s" && Dsm.Ui.Format.Limit(MB) == "1 MB/s" && Dsm.Ui.Format.Limit(3 * MB / 2) == "1.5 MB/s",
+            $"limits: {Dsm.Ui.Format.Limit(256 * KB)}, {Dsm.Ui.Format.Limit(MB)}, {Dsm.Ui.Format.Limit(3 * MB / 2)}");
+
+        var cancelled = new DownloadItem(new DownloadRecord { Url = "http://example.com/a.bin", Status = DownloadStatus.Cancelled, Size = MB, Received = MB / 2 });
+        Check(Dsm.Ui.Format.Percent(cancelled) == "", "a cancelled download shows no percentage");
+    }
+    finally
+    {
+        CultureInfo.CurrentCulture = culture;
+    }
     return Task.CompletedTask;
 }
 
@@ -266,6 +632,77 @@ static Task ClipboardRestores()
     return Task.CompletedTask;
 }
 
+static Task BrowserStatusRules()
+{
+    const string me = @"C:\Apps\DSM\DownloadSpeedManager.exe";
+    var now = new DateTime(2026, 12, 11, 12, 0, 0, DateTimeKind.Utc);
+    var fresh = new BrowserSeenInfo(now.AddMinutes(-5), true, "1.2.1");
+    BrowserState Describe(bool ticked, bool applied, bool installed, string? registered, BrowserSeenInfo? seen) =>
+        BrowserIntegration.Describe(ticked, applied, new BrowserFacts(installed, registered, seen), me, now);
+
+    Check(Describe(false, true, true, me, fresh) == BrowserState.Off, "1: an unticked box wins over a fresh record");
+    Check(Describe(true, false, true, me, fresh) == BrowserState.PendingOn, "2: ticked but not saved yet");
+    Check(Describe(true, true, false, null, null) == BrowserState.NotFound, "3: never seen and not installed");
+    Check(Describe(true, true, false, null, fresh) == BrowserState.NotRegistered, "3: a seen record proves the browser is installed");
+    Check(Describe(true, true, true, null, null) == BrowserState.NotRegistered, "4: no registration");
+    Check(Describe(true, true, true, @"D:\Other\DownloadSpeedManager.exe", fresh) == BrowserState.OtherCopy, "5: another copy wins over a fresh record");
+    Check(Describe(true, true, true, @"c:\apps\dsm\downloadspeedmanager.exe", null) == BrowserState.Ready, "6: registered here (any case), never seen");
+    Check(Describe(true, true, true, me, fresh with { Enabled = false }) == BrowserState.ExtensionPaused, "7: the extension's switch is off");
+    Check(Describe(true, true, true, me, fresh) == BrowserState.Connected, "8: seen within 45 minutes");
+    Check(Describe(true, true, true, me, fresh with { Enabled = null }) == BrowserState.Connected, "8: an older extension that doesn't send its switch");
+    Check(Describe(true, true, true, me, fresh with { At = now.AddMinutes(-46) }) == BrowserState.SeenEarlier, "9: seen 46 minutes ago");
+
+    foreach (var state in Enum.GetValues<BrowserState>())
+    {
+        var text = BrowserIntegration.Text(state, fresh);
+        Check(text.Contains("connected") == (state == BrowserState.Connected), $"{state}: '{text}'");
+    }
+    return Task.CompletedTask;
+}
+
+static async Task BrowserSeenRecords()
+{
+    await WithTemp(dir =>
+    {
+        var folder = Path.Combine(dir, "native-messaging");
+        BrowserSeen.FolderOverride = folder;
+        try
+        {
+            static object Ping(string json, bool firefox = false)
+            {
+                using var document = JsonDocument.Parse(json);
+                return NativeHost.Handle(document.RootElement.Clone(), firefox);
+            }
+            static bool Ok(object reply) => JsonDocument.Parse(JsonSerializer.Serialize(reply)).RootElement.GetProperty("ok").GetBoolean();
+
+            Check(Ok(Ping("""{"type":"ping","browser":"Brave","enabled":false,"extension":"1.2.1"}""")), "ping answers ok");
+            var brave = BrowserSeen.Read("Brave");
+            Check(brave is { Enabled: false, Extension: "1.2.1" }, $"Brave record: {brave}");
+            Check(Math.Abs((DateTime.UtcNow - brave!.At).TotalSeconds) < 5, $"recorded at {brave.At:o}");
+
+            Ping("""{"type":"ping","browser":"..\\..\\evil"}""");
+            Check(Names(folder).SequenceEqual(["seen-brave.json", "seen-other.json"]), "an unknown name is 'Other': " + string.Join(", ", Names(folder)));
+            Check(Names(dir).Length == 0, "nothing is written outside the folder");
+
+            Ping("""{"type":"ping"}""", firefox: true);
+            Check(BrowserSeen.Read("Firefox") is { Enabled: null }, "Firefox is known from the host's arguments");
+
+            Ping("""{"type":"ping","browser":"edge","extension":"<script>"}""");
+            Check(BrowserSeen.Read("Edge") is { Extension: null }, "a version that isn't one is not stored");
+
+            var blocker = Path.Combine(dir, "a file");
+            File.WriteAllText(blocker, "");
+            BrowserSeen.FolderOverride = Path.Combine(blocker, "native-messaging");
+            Check(Ok(Ping("""{"type":"ping","browser":"Chrome"}""")), "the ping answers ok even when the record can't be written");
+        }
+        finally
+        {
+            BrowserSeen.FolderOverride = null;
+        }
+        return Task.CompletedTask;
+    });
+}
+
 static Task UpdateBasics()
 {
     Check(UpdateManifest.TryParseVersion("v1.2.3", out var tagged) && tagged == new Version(1, 2, 3), "v-prefixed tags");
@@ -280,6 +717,32 @@ static Task UpdateBasics()
         using var key = ECDsa.Create();
         key.ImportSubjectPublicKeyInfo(Convert.FromBase64String(publicKey), out _);
         Check(key.KeySize == 256, "update keys are P-256");
+    }
+    return Task.CompletedTask;
+}
+
+static Task VersionStrings()
+{
+    // Local builds are 1.0.0 and releases take the tag's number, so only the agreement inside the app is checked;
+    // CI compares package.json and the extension's manifest with the CHANGELOG.
+    Check(Http.UserAgent.EndsWith("DownloadSpeedManager/" + AppPaths.VersionText), Http.UserAgent);
+    Check(UpdateService.CurrentVersion == AppPaths.Version, "the updater uses the app's version");
+    Check(AppPaths.VersionText == AppPaths.Version.ToString(3), AppPaths.VersionText);
+
+    var previous = BrowserSeen.FolderOverride;
+    BrowserSeen.FolderOverride = Path.Combine(Path.GetTempPath(), "dsm-test-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        using var ping = JsonDocument.Parse("""{"type":"ping"}""");
+        var reply = JsonDocument.Parse(JsonSerializer.Serialize(NativeHost.Handle(ping.RootElement, firefox: false))).RootElement;
+        Check(reply.GetProperty("version").GetString() == AppPaths.VersionText, "ping version: " + reply.GetProperty("version"));
+        Check(reply.GetProperty("appVersion").GetString() == AppPaths.VersionText, "ping appVersion");
+        Check(reply.GetProperty("protocol").GetInt32() == NativeHost.Protocol && NativeHost.Protocol == 1, "ping protocol");
+    }
+    finally
+    {
+        try { Directory.Delete(BrowserSeen.FolderOverride, recursive: true); } catch { /* best effort */ }
+        BrowserSeen.FolderOverride = previous;
     }
     return Task.CompletedTask;
 }
@@ -389,11 +852,129 @@ static Task UpdateCommand()
     return Task.CompletedTask;
 }
 
+static Task IsolatedCopy()
+{
+    // Pure checks only: never call BrowserIntegration.Register() or Startup.Apply() here. If the guard
+    // were missing, the test itself would rewrite the real registry.
+    Check(AppPaths.IsolatedFolders(null) is null && AppPaths.IsolatedFolders("") is null, "no DSM_DATA_DIR, no isolation");
+    var folders = AppPaths.IsolatedFolders(@"X:\dev data");
+    Check(folders == (@"X:\dev data", @"X:\dev data\local"), $"folders were {folders}");
+
+    var (dataDir, localDir) = (AppPaths.DataDir, AppPaths.LocalDir);
+    try
+    {
+        AppPaths.Isolated = false;
+        AppPaths.UseDataDir(null);
+        Check(!AppPaths.Isolated && AppPaths.DataDir == dataDir && AppPaths.LocalDir == localDir, "an unset DSM_DATA_DIR changes nothing");
+        AppPaths.UseDataDir(@"X:\dev data");
+        Check(AppPaths.Isolated, "DSM_DATA_DIR marks the copy as isolated");
+        Check(AppPaths.DataDir == @"X:\dev data" && AppPaths.LocalDir == @"X:\dev data\local", "both folders move into the test folder");
+    }
+    finally
+    {
+        AppPaths.DataDir = dataDir;
+        AppPaths.LocalDir = localDir;
+        AppPaths.Isolated = true; // as set at the top: no test may touch the real registry
+    }
+    return Task.CompletedTask;
+}
+
+static async Task BackgroundErrorsLogged()
+{
+    var previous = AppPaths.DataDir;
+    await WithTemp(async dir =>
+    {
+        AppPaths.DataDir = Path.Combine(dir, "data");
+        try
+        {
+            ErrorLog.HookBackground();
+            ErrorLog.HookBackground(); // safe twice
+            var marker = Guid.NewGuid().ToString("N");
+            ErrorLog.Write(new InvalidOperationException("boom-1 " + marker), "test");
+            var text = File.ReadAllText(ErrorLog.FilePath);
+            Check(text.Contains("boom-1") && text.Contains("test") && text.Contains($"[{AppPaths.VersionText}]"), "entry content: " + text);
+            Check(Regex.IsMatch(text, @"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2} "), "the time states its offset: " + text.Split('\n')[0]);
+
+            ErrorLog.Write(new InvalidOperationException("twice " + marker), "test");
+            ErrorLog.Write(new InvalidOperationException("twice " + marker), "test");
+            Check(Regex.Matches(File.ReadAllText(ErrorLog.FilePath), "twice " + marker).Count == 1, "a repeat within a minute is written once");
+
+            var taskMarker = "boom-task " + marker;
+            ForgetFaultedTask(taskMarker);
+            var deadline = Stopwatch.StartNew();
+            while (!File.ReadAllText(ErrorLog.FilePath).Contains(taskMarker))
+            {
+                if (deadline.Elapsed.TotalSeconds > 5) throw new Exception("an unobserved task exception was not logged");
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                await Task.Delay(20);
+            }
+
+            File.AppendAllText(ErrorLog.FilePath, new string('x', 1024 * 1024 + 10));
+            ErrorLog.Write(new InvalidOperationException("after rotation " + marker), "test");
+            var dataDir = Path.Combine(dir, "data");
+            Check(File.Exists(Path.Combine(dataDir, "errors.old.log")), "a full log moves to errors.old.log");
+            Check(new FileInfo(ErrorLog.FilePath).Length < 64 * 1024, "the new log starts small");
+
+            var blocker = Path.Combine(dir, "a file");
+            File.WriteAllText(blocker, "");
+            AppPaths.DataDir = Path.Combine(blocker, "data");
+            ErrorLog.Write(new InvalidOperationException("nowhere to write " + marker), "test"); // must not throw
+        }
+        finally
+        {
+            AppPaths.DataDir = previous;
+        }
+    });
+}
+
+[MethodImpl(MethodImplOptions.NoInlining)]
+static void ForgetFaultedTask(string message)
+{
+    var task = Task.Run(() => throw new InvalidOperationException(message));
+    SpinWait.SpinUntil(() => task.IsCompleted);
+}
+
+static async Task ListenerErrorsContained()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    var previous = AppPaths.DataDir;
+    await WithTemp(async dir =>
+    {
+        AppPaths.DataDir = Path.Combine(dir, "data");
+        try
+        {
+            var folder = Path.Combine(dir, "files");
+            var d = New(server.BaseUrl + "/file", folder, 4);
+            var marker = "listener " + Guid.NewGuid().ToString("N");
+            d.StatusChanged += _ => throw new InvalidOperationException(marker);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, $"status {d.Status}: {d.Error}");
+            Check(Same(body, d.TargetPath!), "content differs");
+            Check(File.Exists(ErrorLog.FilePath) && File.ReadAllText(ErrorLog.FilePath).Contains(marker), "the listener's error is logged");
+        }
+        finally
+        {
+            AppPaths.DataDir = previous;
+        }
+    });
+}
+
 static async Task Throws<T>(Func<Task> run, string message) where T : Exception
 {
     try { await run(); }
     catch (T) { return; }
     throw new Exception(message + " (no exception)");
+}
+
+/// <summary>Short retry waits and connection recovery, so failure tests take seconds instead of minutes.</summary>
+static DownloadItem Tuned(DownloadItem d)
+{
+    d.RetryBase = TimeSpan.FromMilliseconds(5);
+    d.RetryCap = TimeSpan.FromMilliseconds(40);
+    d.RecoverMs = 100;
+    return d;
 }
 
 static DownloadItem New(string url, string dir, int connections, long speedLimit = 0, string? fileName = null) =>

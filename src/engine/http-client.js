@@ -3,6 +3,7 @@ import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
 import { posix } from "node:path";
+import { VERSION } from "../version.js";
 
 // Try IPv4 addresses first; it is often the faster, more reliable route. IPv6 stays
 // available as a fallback through Node's happy-eyeballs connect. DSM_IP_FAMILY=auto keeps OS order.
@@ -10,7 +11,7 @@ const PREFER_IPV4 = process.env.DSM_IP_FAMILY !== "auto";
 const lookupIPv4First = (hostname, options, callback) =>
   dns.lookup(hostname, { ...options, order: "ipv4first", verbatim: false }, callback);
 
-export const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DownloadSpeedManager/0.1";
+export const USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) DownloadSpeedManager/${VERSION}`;
 
 // Keep-alive pools let segment workers reuse sockets when a segment is split or retried.
 const agents = {
@@ -27,6 +28,51 @@ export class HttpError extends Error {
     this.status = status;
     this.retryable = status === 408 || status === 429 || status >= 500;
   }
+}
+
+/** A reply that can't be written at the requested offset of this file. */
+export class RangeReplyError extends Error {
+  constructor(message, total = null) {
+    super(message);
+    this.name = "RangeReplyError";
+    this.total = total; // the size the reply claimed, when it disagreed with the expected one
+    this.retryable = false; // the download asks the server whether the file changed instead
+  }
+}
+
+/** False only when both sides have the same kind of validator and they differ. */
+export function sameValidators(etag, lastModified, otherEtag, otherLastModified) {
+  return (!etag || !otherEtag || etag === otherEtag) && (!lastModified || !otherLastModified || lastModified === otherLastModified);
+}
+
+/** Throws a RangeReplyError unless the reply can be written at `from` of a file of `size` bytes. */
+export function checkRange(res, from, { size, etag = null, lastModified = null }) {
+  const status = res.statusCode ?? 0;
+  const h = res.headers ?? {};
+  if (status === 206 || status === 416) {
+    const range = /^bytes\s+(?:(\d+)-(\d+)|\*)\/(\d+|\*)$/i.exec((h["content-range"] ?? "").trim());
+    if (!range) throw new RangeReplyError("The server's reply didn't say which bytes it contains");
+    const total = range[3] === "*" ? null : Number(range[3]);
+    if (total !== null && total !== size) {
+      throw new RangeReplyError(`The server sent a different file than expected (${total} bytes instead of ${size})`, total);
+    }
+    if (status === 416) throw new RangeReplyError("The server no longer has these bytes");
+    const start = range[1] === undefined ? null : Number(range[1]);
+    if (start !== from) throw new RangeReplyError(`Server sent bytes from ${start}, expected ${from}`);
+    return;
+  }
+  if (status === 200) {
+    const length = h["content-length"] === undefined ? null : Number(h["content-length"]);
+    if (length !== null && length !== size) {
+      throw new RangeReplyError(`The server sent a different file than expected (${length} bytes instead of ${size})`, length);
+    }
+    if (!sameValidators(etag, lastModified, h.etag ?? null, h["last-modified"] ?? null)) {
+      throw new RangeReplyError("The server sent a different version of the file");
+    }
+    if (from > 0) throw new RangeReplyError("The server stopped honouring byte ranges");
+    return;
+  }
+  throw new RangeReplyError(`Unexpected reply (HTTP ${status})`);
 }
 
 export function isRetryable(err) {
@@ -146,6 +192,7 @@ export function fileNameFrom(disposition, url) {
 /** Make a name safe for Windows and POSIX file systems. */
 export function sanitizeFileName(name) {
   let clean = String(name ?? "")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "") // these can hide a file's real extension
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
     .trim()
     .replace(/[. ]+$/, "");

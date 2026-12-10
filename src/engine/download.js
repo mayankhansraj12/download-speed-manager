@@ -3,7 +3,9 @@ import { EventEmitter, setMaxListeners } from "node:events";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { HttpError, isRetryable, probe, request, sanitizeFileName } from "./http-client.js";
+import {
+  HttpError, RangeReplyError, checkRange, isRetryable, probe, request, sameValidators, sanitizeFileName,
+} from "./http-client.js";
 import { Throttle, sleep } from "./throttle.js";
 import {
   insertSegment, isDone, planSegments, receivedBytes, serializeSegments, splitForHelper, validSegments,
@@ -12,7 +14,15 @@ import {
 const MAX_RETRIES = 8; // consecutive failures without progress before a segment gives up
 const SAVE_INTERVAL_MS = 2000;
 const STALL_MS = 6000; // reconnect a connection that delivered nothing this long while others flow
-const RECOVER_MS = 10_000; // after a server refused extra connections, try one more this often
+// Timing; tests pass shorter values through the constructor's `tuning` option.
+const TUNING = {
+  retryBaseMs: 500, // first wait after a failed attempt, doubled each time
+  retryCapMs: 30_000, // longest wait between attempts
+  recoverMs: 10_000, // after a server refused extra connections, try one more this often
+  quietLimitMs: 120_000, // a connection out of options fails the file once nothing was written this long
+};
+export const FILE_CHANGED =
+  "The file on the server changed while it was downloading. Resume to download it again from the beginning.";
 const MIN_HELPER_SPEED = 32 * 1024;
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 const exists = (path) => stat(path).then(() => true, () => false);
@@ -31,9 +41,13 @@ export class Download extends EventEmitter {
   #saving = Promise.resolve();
   #connSpeed = 0; // typical per-connection speed, used to plan takeovers
   #lastCappedAt = 0;
+  #lastProgressAt = 0;
+  #changeCheck = null;
+  #changeCheckAt = 0;
 
-  constructor(options = {}, { globalThrottle = null } = {}) {
+  constructor(options = {}, { globalThrottle = null, tuning = {} } = {}) {
     super();
+    this.tuning = { ...TUNING, ...tuning };
     this.id = options.id ?? randomUUID();
     this.url = String(options.url);
     this.dir = options.dir;
@@ -87,6 +101,7 @@ export class Download extends EventEmitter {
     }
   }
 
+  /** Stop, delete the partial file and forget the progress. A completed file is left alone. */
   async cancel() {
     if (this.status === "completed") return;
     this.#cancelRequested = true;
@@ -94,11 +109,21 @@ export class Download extends EventEmitter {
       this.#abort.abort();
       await this.#running;
     }
-    if (this.fileName) {
-      await rm(this.partPath, { force: true });
-      await rm(this.metaPath, { force: true });
-    }
+    if (this.status === "completed") return; // it finished before the cancel landed: keep the file
+    await this.#discard();
     this.#setStatus("cancelled");
+  }
+
+  /** Delete the partial files and forget the progress. Safe to call twice. */
+  async #discard() {
+    this.segments = []; // also stops later saves: there is nothing left to save
+    this.received = 0;
+    this.speed = 0;
+    this.error = null;
+    await this.#saving; // a save in flight must not re-create the sidecar
+    if (this.fileName) {
+      for (const path of [this.partPath, this.metaPath, `${this.metaPath}.tmp`]) await rm(path, { force: true });
+    }
   }
 
   setSpeedLimit(bytesPerSecond) {
@@ -190,7 +215,9 @@ export class Download extends EventEmitter {
       this.#setStatus("completed");
     } catch (err) {
       if (!signal.aborted) this.error = err?.message ?? String(err);
-      await this.#saveState(true);
+      // Discard before the status event, so listeners and the saved list see the reset values.
+      if (signal.aborted && this.#cancelRequested) await this.#discard();
+      else await this.#saveState(true);
       this.#setStatus(signal.aborted ? (this.#cancelRequested ? "cancelled" : "paused") : "error");
     } finally {
       clearInterval(ticker);
@@ -207,6 +234,8 @@ export class Download extends EventEmitter {
     setMaxListeners(128, signal); // every connection's request and throttle wait listens on it
     this.#limit = this.connections;
     this.#connSpeed = 0;
+    this.#changeCheck = null;
+    this.#lastProgressAt = Date.now(); // the quiet-limit clock starts with the transfer
     let fatal = null;
 
     try {
@@ -214,6 +243,7 @@ export class Download extends EventEmitter {
         const launch = (seg) => {
           seg.speed = undefined;
           seg.windowBytes = 0;
+          seg.lastDataAt = 0;
           seg.activeSince = Date.now();
           this.#active.add(seg);
           this.#worker(seg, fh, signal)
@@ -260,8 +290,12 @@ export class Download extends EventEmitter {
     if (!this.segments.every(isDone)) throw new Error("Stopped before every segment finished");
   }
 
+  /**
+   * One connection working through a segment. A connection that has trouble hands its range back to the
+   * pool while others are still writing; the file fails only when a connection is out of options and is
+   * either alone or nothing has been written for `quietLimitMs`.
+   */
   async #worker(seg, fh, signal) {
-    let failures = 0;
     while (!isDone(seg)) {
       const before = seg.received;
       try {
@@ -274,19 +308,27 @@ export class Download extends EventEmitter {
           seg.stalled = false; // recycled by the stall detector: reconnect right away
           continue;
         }
+        const range = err instanceof RangeReplyError;
+        if (range && (await this.#remoteChanged(signal))) throw fail(FILE_CHANGED, false);
+        if (signal.aborted) throw err;
+
         const capped = err instanceof HttpError && (err.status === 429 || err.status === 503);
         if (capped && this.#active.size > 1) {
-          // The server limits connections per client: run with fewer and hand this segment back.
-          this.#limit = Math.max(1, this.#active.size - 1);
-          this.#lastCappedAt = Date.now();
+          this.#handBack(); // the server caps connections per client; not a failure of this range
           return;
         }
-        if (seg.received > before) failures = 0;
-        if (!isRetryable(err) || ++failures > MAX_RETRIES) throw err;
+        seg.failures = (seg.failures ?? 0) + 1; // stays with the range when it goes back to the pool
+        const refused = !range && !isRetryable(err);
+        const spent = seg.failures > MAX_RETRIES;
+        if ((range || refused || spent) && this.#othersAreWriting()) {
+          this.#handBack(); // the others carry on; this range is tried again when a connection is free
+          return;
+        }
+        if (refused || spent) throw err; // alone, or nothing written for quietLimitMs: the download fails
         const wake = new AbortController(); // lets a takeover end the back-off early
         seg.wake = wake;
         try {
-          await sleep(Math.min(30_000, 500 * 2 ** failures), AbortSignal.any([signal, wake.signal]));
+          await sleep(this.#backoff(seg.failures), AbortSignal.any([signal, wake.signal]));
         } catch (sleepErr) {
           if (signal.aborted) throw sleepErr;
         } finally {
@@ -313,13 +355,8 @@ export class Download extends EventEmitter {
     }
     try {
       const status = res.statusCode ?? 0;
-      if (status >= 400) throw new HttpError(status, res.finalUrl);
-      if (status === 206) {
-        const start = Number(/bytes\s+(\d+)-/i.exec(res.headers["content-range"] ?? "")?.[1]);
-        if (start !== from) throw fail(`Server sent bytes from ${start}, expected ${from}`, false);
-      } else if (from > 0) {
-        throw fail("The server stopped honouring byte ranges or the file changed. Restart the download.", false);
-      }
+      if (status >= 400 && status !== 416) throw new HttpError(status, res.finalUrl);
+      checkRange(res, from, this); // nothing from a reply that doesn't fit is written
 
       for await (const chunk of res) {
         await this.limiter.take(chunk.length, signal);
@@ -337,6 +374,8 @@ export class Download extends EventEmitter {
         seg.received += piece.length;
         seg.windowBytes = (seg.windowBytes ?? 0) + piece.length;
         seg.lastDataAt = Date.now();
+        seg.failures = 0;
+        this.#lastProgressAt = seg.lastDataAt;
         this.received += piece.length;
         this.#windowBytes += piece.length;
         if (isDone(seg)) break;
@@ -357,6 +396,9 @@ export class Download extends EventEmitter {
         const res = await request(this.url, { headers: this.headers, signal });
         try {
           if ((res.statusCode ?? 0) >= 400) throw new HttpError(res.statusCode, res.finalUrl);
+          // This transfer always starts at zero, so its own reply is the truth: adopt a size that changed since the probe.
+          const length = res.headers["content-length"];
+          if (length !== undefined && Number(length) !== this.size) this.size = Number(length);
           for await (const chunk of res) {
             await this.limiter.take(chunk.length, signal);
             if (this.globalThrottle) await this.globalThrottle.take(chunk.length, signal);
@@ -368,11 +410,11 @@ export class Download extends EventEmitter {
           if (!res.complete) res.destroy();
         }
         if (this.size !== null && this.received < this.size) throw fail("Connection closed before the file finished", true);
-        if (this.size === null) this.size = this.received;
+        this.size = this.received;
         return;
       } catch (err) {
         if (signal.aborted || !isRetryable(err) || ++failures > MAX_RETRIES) throw err;
-        await sleep(Math.min(30_000, 500 * 2 ** failures), signal);
+        await sleep(this.#backoff(failures), signal);
       }
     }
   }
@@ -384,8 +426,7 @@ export class Download extends EventEmitter {
       const sameFile =
         saved.size === this.size &&
         part.size === this.size &&
-        (!saved.etag || !this.etag || saved.etag === this.etag) &&
-        (!saved.lastModified || !this.lastModified || saved.lastModified === this.lastModified);
+        sameValidators(saved.etag, saved.lastModified, this.etag, this.lastModified);
       if (!sameFile || !validSegments(saved.segments, this.size)) return null;
       return saved.segments.map(({ start, end, received }) => ({ start, end, received })).sort((a, b) => a.start - b.start);
     } catch {
@@ -448,11 +489,40 @@ export class Download extends EventEmitter {
       const median = measured[Math.floor(measured.length / 2)];
       this.#connSpeed = this.#connSpeed ? this.#connSpeed * 0.8 + median * 0.2 : median;
     }
-    if (this.#limit < this.connections && now - this.#lastCappedAt > RECOVER_MS) {
+    if (this.#limit < this.connections && now - this.#lastCappedAt > this.tuning.recoverMs) {
       this.#limit++; // the server refused connections earlier; probe whether it allows one more now
       this.#lastCappedAt = now;
     }
     this.#reschedule();
+  }
+
+  /** A reply didn't fit this file. Ask the server again: has the file itself changed? One probe answers a burst. */
+  #remoteChanged(signal) {
+    const now = Date.now();
+    if (!this.#changeCheck || now - this.#changeCheckAt > this.tuning.recoverMs) {
+      this.#changeCheckAt = now;
+      this.#changeCheck = probe(this.url, { headers: this.headers, signal }).then(
+        // The same rule Resume uses (#loadSegments), so the answer is always the one Resume would give.
+        (info) => (info.size !== null && info.size !== this.size) || !sameValidators(this.etag, this.lastModified, info.etag, info.lastModified),
+        () => false, // can't tell: treat the reply as that connection's problem
+      );
+    }
+    return this.#changeCheck;
+  }
+
+  /** End this worker and put its range back in the pool, running with one connection fewer for now. */
+  #handBack() {
+    this.#limit = Math.max(1, this.#active.size - 1);
+    this.#lastCappedAt = Date.now();
+  }
+
+  /** Another connection is working, and some connection wrote a byte within quietLimitMs. */
+  #othersAreWriting() {
+    return this.#active.size > 1 && Date.now() - this.#lastProgressAt <= this.tuning.quietLimitMs;
+  }
+
+  #backoff(failures) {
+    return Math.min(this.tuning.retryCapMs, this.tuning.retryBaseMs * 2 ** failures);
   }
 
   /** Expected speed of a fresh connection: the typical connection, not the slowest. */

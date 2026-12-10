@@ -68,8 +68,9 @@ internal sealed class SingleInstance : IDisposable
             {
                 return;
             }
-            catch
+            catch (Exception ex)
             {
+                ErrorLog.Write(ex, "Command pipe");
                 await Task.Delay(100); // a misbehaving client must not stop the listener
             }
         }

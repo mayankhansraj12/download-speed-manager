@@ -29,8 +29,7 @@ public static class UpdateService
 {
     private const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\DownloadSpeedManager";
 
-    // Declared before Client: static initializers run in this order and the client's User-Agent uses it.
-    public static Version CurrentVersion { get; } = Normalize(typeof(UpdateService).Assembly.GetName().Version);
+    public static Version CurrentVersion => AppPaths.Version;
 
     private static readonly HttpClient Client = CreateClient();
 
@@ -46,8 +45,6 @@ public static class UpdateService
         : null;
 
     public static string? ReleasesPage => Repository is { } repository ? $"https://github.com/{repository}/releases" : null;
-
-    private static Version Normalize(Version? v) => v is null ? new Version(0, 0, 0) : new Version(v.Major, v.Minor, Math.Max(0, v.Build));
 
     private static HttpClient CreateClient()
     {

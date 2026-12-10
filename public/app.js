@@ -1,4 +1,6 @@
 // Download Speed Manager UI: live list over Server-Sent Events, actions over the JSON API.
+import { formatBytes } from "./format.js";
+
 const $ = (selector) => document.querySelector(selector);
 const list = $("#downloads");
 const addUrl = $("#add-url");
@@ -16,18 +18,6 @@ const TONE = {
   error: "danger",
   cancelled: "danger",
 };
-
-const UNITS = ["B", "KB", "MB", "GB", "TB"];
-function formatBytes(bytes) {
-  if (bytes === null || bytes === undefined) return "?";
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < UNITS.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${value.toFixed(unit && value < 100 ? 1 : 0)} ${UNITS[unit]}`;
-}
 
 function formatEta(seconds) {
   if (seconds === null || seconds === undefined) return "";
@@ -221,8 +211,11 @@ function renderRow(d) {
   setText(status, d.status);
   status.dataset.status = d.status;
 
-  const pct = d.size ? Math.floor((d.received / d.size) * 100) : null;
-  const sizes = d.size ? `${formatBytes(d.received)} of ${formatBytes(d.size)} (${pct}%)` : formatBytes(d.received);
+  const cancelled = d.status === "cancelled"; // no progress to show: the size alone, or nothing
+  const pct = d.size && !cancelled ? Math.floor((d.received / d.size) * 100) : null;
+  const sizes = cancelled
+    ? (d.size ? formatBytes(d.size) : "")
+    : d.size ? `${formatBytes(d.received)} of ${formatBytes(d.size)} (${pct}%)` : formatBytes(d.received);
   setText(row.querySelector(".sizes"), sizes);
   const map = row.querySelector(".map");
   const value = d.status === "completed" ? 100 : pct;

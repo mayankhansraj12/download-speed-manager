@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import { Download } from "./engine/download.js";
 import { probe, sanitizeFileName } from "./engine/http-client.js";
 import { isMain } from "./is-main.js";
+import { formatBytes } from "../public/format.js";
 
 const USAGE = `Usage: node src/cli.js <url> [options]
 
@@ -22,17 +23,8 @@ export function parseSize(text) {
   return Math.round(Number(match[1]) * 1024 ** ["", "k", "m", "g"].indexOf(match[2].toLowerCase()));
 }
 
-export function formatBytes(bytes) {
-  if (bytes === null || bytes === undefined) return "?";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${value.toFixed(unit ? 1 : 0)} ${units[unit]}`;
-}
+// One implementation for the CLI and the web page.
+export { formatBytes };
 
 const formatEta = (seconds) =>
   seconds === null ? "--:--" : `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;

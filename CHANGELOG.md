@@ -9,6 +9,36 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-11
+
+### Fixed
+
+- A download no longer fails because one of its connections has trouble. The app carries on with the
+  connections that work and tries the missing part again.
+- A reply that belongs to a different file is never written to disk. If the file changes on the server
+  during a download, the download stops and says so, and **Resume** starts it again.
+- A server that accepts a connection and then sends nothing now ends in an error instead of waiting
+  for ever.
+- Closing the app no longer starts the next queued download on its way out.
+- Deleting a download at the moment it finishes now respects "Also delete downloaded files from disk".
+- **Options → Browser** shows what is really known for each browser, Brave included: off, ready, the
+  extension's own switch is off, or connected. It updates as you tick the box.
+- Sizes and speeds keep a steady width ("6.00 MB", "6.03 MB") instead of jumping between "6 MB" and
+  "6.03 MB". The status bar shows the speed limit as you chose it ("Limit 1 MB/s").
+- Problems on background threads are written to `errors.log` too.
+- File names can no longer hide their real extension with invisible characters.
+- The progress window says "Waiting for data" for a connection that has gone quiet, instead of
+  "Receiving data".
+- The app still closes if pausing the downloads fails on the way out.
+- Web interface: an unsupported link gets a clear message instead of a server error, a cancelled
+  download no longer shows its old progress, and stopping the server no longer starts a queued download.
+
+### Changed
+
+- The app, the browser extension and the Node.js engine report the same version number.
+- A copy started with `DSM_DATA_DIR` no longer changes the browser registration or the
+  start-with-Windows entry.
+
 ## [1.2.0] - 2026-11-19
 
 ### Changed

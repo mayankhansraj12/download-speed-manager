@@ -153,7 +153,7 @@ internal sealed class ProgressForm : Form
         };
         _status.ForeColor = Theme.TextForStatus(d.Status);
         _size.Text = Format.Bytes(d.Size);
-        _downloaded.Text = d.Fraction is double f ? $"{Format.Bytes(d.Received)}  ({f * 100:0.0}%)" : Format.Bytes(d.Received);
+        _downloaded.Text = pct.Length > 0 ? $"{Format.Bytes(d.Received)}  ({pct})" : Format.Bytes(d.Received);
         _speed.Text = d.Status == DownloadStatus.Downloading ? Format.Speed(d.Speed) : "–";
         _eta.Text = d.Status == DownloadStatus.Downloading ? Format.Eta(d.EtaSeconds) : "–";
         var checking = d.Status is DownloadStatus.Queued or DownloadStatus.Connecting && d.Size is null;

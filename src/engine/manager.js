@@ -8,6 +8,7 @@ import { Throttle } from "./throttle.js";
 const ACTIVE = new Set(["connecting", "downloading"]);
 const FORWARDED_HEADERS = new Set(["cookie", "referer", "user-agent", "authorization"]);
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
+const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
 
 /** Keep only headers that help a server recognise the browser session, rejecting header injection. */
 export function pickHeaders(headers = {}) {
@@ -25,6 +26,7 @@ export class DownloadManager extends EventEmitter {
   #saving = Promise.resolve();
   #pumping = false;
   #pumpAgain = false;
+  #closing = false; // set by shutdown(): nothing new starts after it
 
   constructor({ dataDir, downloadDir, settings = {} }) {
     super();
@@ -49,7 +51,8 @@ export class DownloadManager extends EventEmitter {
     for (const record of data.downloads ?? []) {
       // Anything interrupted comes back paused; the .part.dsm sidecar knows where to resume.
       const status = ["completed", "error", "cancelled"].includes(record.status) ? record.status : "paused";
-      this.#track(new Download({ ...record, status }, { globalThrottle: this.throttle }));
+      const received = status === "cancelled" ? 0 : record.received; // lists saved by 1.2.0 kept it
+      this.#track(new Download({ ...record, status, received }, { globalThrottle: this.throttle }));
     }
   }
 
@@ -62,8 +65,13 @@ export class DownloadManager extends EventEmitter {
   }
 
   add({ url, fileName, dir, connections, speedLimit, headers, start = true } = {}) {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("Only http and https URLs are supported");
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw badRequest("That isn't a valid link");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw badRequest("Only http and https links are supported");
     const download = new Download(
       {
         url: parsed.href,
@@ -99,11 +107,9 @@ export class DownloadManager extends EventEmitter {
 
   async remove(id, { deleteFile = false } = {}) {
     const download = this.#require(id);
-    if (download.status === "completed") {
-      if (deleteFile) await rm(download.targetPath, { force: true });
-    } else {
-      await download.cancel();
-    }
+    if (download.status !== "completed") await download.cancel();
+    // Checked again: a download that finished while being cancelled is a complete file now.
+    if (download.status === "completed" && deleteFile) await rm(download.targetPath, { force: true });
     download.removeAllListeners();
     this.#downloads.delete(id);
     this.#persist();
@@ -131,8 +137,9 @@ export class DownloadManager extends EventEmitter {
     return { ...s };
   }
 
-  /** Pause everything that is running and write the list to disk. */
+  /** Pause everything that is running, start nothing new, and write the list to disk. */
   async shutdown() {
+    this.#closing = true; // #pump starts nothing from here on; queued downloads stay queued
     await Promise.all([...this.#downloads.values()].filter((d) => d.isRunning).map((d) => d.pause()));
     await this.flush();
   }
@@ -179,6 +186,7 @@ export class DownloadManager extends EventEmitter {
 
   /** Start queued downloads, oldest first, while slots are free. Re-entrant safe. */
   #pump() {
+    if (this.#closing) return;
     if (this.#pumping) {
       this.#pumpAgain = true;
       return;

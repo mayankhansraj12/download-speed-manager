@@ -18,6 +18,7 @@ public sealed class DownloadQueue
     private readonly System.Threading.Timer _saveTimer;
     private bool _pumping;
     private bool _pumpAgain;
+    private bool _closing; // guarded by _gate: set by ShutdownAsync, after which nothing new starts
 
     public DownloadQueue(AppSettings settings)
     {
@@ -92,7 +93,8 @@ public sealed class DownloadQueue
     public async Task RemoveAsync(DownloadItem item, bool deleteFile)
     {
         if (item.Status != DownloadStatus.Completed) await item.CancelAsync();
-        else if (deleteFile && item.TargetPath is { } path) TryDelete(path);
+        // Checked again: a download that finished while being cancelled is a complete file now.
+        if (item.Status == DownloadStatus.Completed && deleteFile && item.TargetPath is { } path) TryDelete(path);
         lock (_gate) _items.Remove(item);
         ItemRemoved?.Invoke(item);
         ScheduleSave();
@@ -114,9 +116,13 @@ public sealed class DownloadQueue
         Pump();
     }
 
+    /// <summary>Pause what is running, start nothing new, and save the list. Queued downloads stay queued.</summary>
     public async Task ShutdownAsync()
     {
+        lock (_gate) _closing = true;                                  // Pump() starts nothing from here on
+        SpinWait.SpinUntil(() => { lock (_gate) return !_pumping; }); // a Pump already running finishes its starts first
         await Task.WhenAll(Items.Where(i => i.IsRunning).Select(i => i.PauseAsync()));
+        _saveTimer.Change(Timeout.Infinite, Timeout.Infinite);
         Flush();
     }
 
@@ -126,9 +132,9 @@ public sealed class DownloadQueue
         {
             lock (_flushGate) Json.WriteAtomic(ListPath, Items.Select(i => i.ToRecord()).ToList());
         }
-        catch
+        catch (Exception ex)
         {
-            // Retried on the next change.
+            ErrorLog.Write(ex, "Saving the download list"); // retried on the next change
         }
     }
 
@@ -154,6 +160,7 @@ public sealed class DownloadQueue
     {
         lock (_gate)
         {
+            if (_closing) return;
             if (_pumping)
             {
                 _pumpAgain = true;
@@ -176,7 +183,7 @@ public sealed class DownloadQueue
             }
             lock (_gate)
             {
-                if (!_pumpAgain)
+                if (_closing || !_pumpAgain)
                 {
                     _pumping = false;
                     return;

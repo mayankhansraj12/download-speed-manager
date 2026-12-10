@@ -13,8 +13,33 @@ public static class AppPaths
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppId);
 
     /// <summary>Machine-local data: browser integration manifests.</summary>
-    public static string LocalDir { get; } =
+    public static string LocalDir { get; set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppId);
+
+    /// <summary>True when DSM_DATA_DIR gives this copy a private data folder (development and tests).
+    /// Such a copy never writes the browser registration or the start-with-Windows entry.</summary>
+    public static bool Isolated { get; set; }
+
+    /// <summary>The folders a DSM_DATA_DIR value asks for, or null when it is unset.</summary>
+    public static (string DataDir, string LocalDir)? IsolatedFolders(string? dataDir) =>
+        string.IsNullOrEmpty(dataDir) ? null : (dataDir, Path.Combine(dataDir, "local"));
+
+    /// <summary>Apply DSM_DATA_DIR: keep every file of this copy, and nothing else, in that folder.</summary>
+    public static void UseDataDir(string? dataDir)
+    {
+        if (IsolatedFolders(dataDir) is not { } folders) return;
+        DataDir = folders.DataDir;
+        LocalDir = folders.LocalDir;
+        Isolated = true;
+    }
+
+    /// <summary>The version this exe was built as. Everything that shows or sends a version reads it here.</summary>
+    public static Version Version { get; } = Normalize(typeof(AppPaths).Assembly.GetName().Version);
+
+    /// <summary>"1.2.1": <see cref="Version"/> as people and servers see it.</summary>
+    public static string VersionText => Version.ToString(3);
+
+    private static Version Normalize(Version? v) => v is null ? new Version(0, 0, 0) : new Version(v.Major, v.Minor, Math.Max(0, v.Build));
 
     public static string ExecutablePath => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, AppId + ".exe");
 }

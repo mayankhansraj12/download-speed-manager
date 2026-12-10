@@ -225,7 +225,9 @@ internal sealed class Shell : ApplicationContext
     /// <summary>Run on the UI thread.</summary>
     public void Post(Action action)
     {
-        if (!_main.IsDisposed && _main.IsHandleCreated) _main.BeginInvoke(action);
+        if (_main.IsDisposed || !_main.IsHandleCreated) return;
+        try { _main.BeginInvoke(action); }
+        catch (InvalidOperationException) { /* the window closed in between (during exit) */ }
     }
 
     public void ShowMain()
@@ -364,7 +366,14 @@ internal sealed class Shell : ApplicationContext
         _updateTimer.Stop();
         foreach (var form in _progress.Values.ToList()) form.Close();
         _main.Hide();
-        await Queue.ShutdownAsync(); // pause running downloads so they resume next time
+        try
+        {
+            await Queue.ShutdownAsync(); // pause running downloads so they resume next time
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex, "Exit"); // still finish exiting: otherwise the app could never be closed
+        }
         _tray.Visible = false;
         _main.Close();
         ExitThread();
@@ -464,7 +473,7 @@ internal sealed class Shell : ApplicationContext
         var items = Queue.Items;
         var active = items.Count(d => d.IsActive);
         var speed = items.Where(d => d.Status == DownloadStatus.Downloading).Sum(d => d.Speed);
-        var text = active > 0 ? $"{AppPaths.AppName}\n{active} active, {Format.Speed(speed)}" : AppPaths.AppName;
+        var text = active > 0 ? $"{AppPaths.AppName}\n{active} active, {Format.Speed(speed, "0 B/s")}" : AppPaths.AppName;
         if (_tray.Text != text) _tray.Text = text.Length > 127 ? text[..127] : text;
     }
 

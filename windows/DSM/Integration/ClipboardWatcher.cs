@@ -72,6 +72,7 @@ internal static class Startup
 
     public static void Apply(bool enabled)
     {
+        if (AppPaths.Isolated) return; // a test copy must not add or remove the real autostart entry
         using var key = Registry.CurrentUser.CreateSubKey(RunKey);
         if (enabled) key.SetValue(AppPaths.AppId, $"\"{AppPaths.ExecutablePath}\" --tray");
         else key.DeleteValue(AppPaths.AppId, throwOnMissingValue: false);

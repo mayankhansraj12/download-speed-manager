@@ -70,12 +70,13 @@ public sealed partial class DownloadItem
         }
         catch (Exception ex)
         {
-            if (!ct.IsCancellationRequested) Error = Http.Describe(ex);
-            await SaveStateAsync(force: true);
+            var stopped = ct.IsCancellationRequested;
+            if (!stopped) Error = Http.Describe(ex);
+            // Discard before the status event, so every listener and the saved list see the reset values.
+            if (stopped && _cancelRequested) await DiscardAsync();
+            else await SaveStateAsync(force: true);
             Speed = 0;
-            SetStatus(ct.IsCancellationRequested
-                ? (_cancelRequested ? DownloadStatus.Cancelled : DownloadStatus.Paused)
-                : DownloadStatus.Error);
+            SetStatus(stopped ? (_cancelRequested ? DownloadStatus.Cancelled : DownloadStatus.Paused) : DownloadStatus.Error);
         }
     }
 
@@ -88,6 +89,8 @@ public sealed partial class DownloadItem
         {
             _limit = Connections;
             _connSpeed = 0;
+            _changeCheck = null;
+            _lastProgressAt = Environment.TickCount64; // the quiet-limit clock starts with the transfer
         }
 
         void Activate(Segment seg) // caller holds _sync
@@ -95,6 +98,7 @@ public sealed partial class DownloadItem
             seg.Speed = null;
             seg.WindowBytes = 0;
             seg.LastDataAt = 0;
+            seg.LastReadAt = 0;
             seg.ActiveSince = Environment.TickCount64;
             _active.Add(seg);
         }
@@ -178,9 +182,13 @@ public sealed partial class DownloadItem
         }
     }
 
+    /// <summary>
+    /// One connection working through a segment. A connection that has trouble hands its range back to
+    /// the pool while others are still writing; the file fails only when a connection is out of options
+    /// and is either alone or nothing has been written for <see cref="QuietLimitMs"/>.
+    /// </summary>
     private async Task WorkerAsync(Segment seg, SafeFileHandle file, CancellationToken ct)
     {
-        var failures = 0;
         while (true)
         {
             long before;
@@ -201,27 +209,45 @@ public sealed partial class DownloadItem
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 bool done, stalled;
-                long received;
                 lock (_sync)
                 {
                     done = seg.IsDone;
                     stalled = seg.Stalled;
                     seg.Stalled = false;
-                    received = seg.Received;
                 }
-                if (done) return;      // another connection took over the rest of this segment
-                if (stalled) continue; // recycled by the stall detector: reconnect right away
+                if (done) return; // another connection took over the rest of this segment
+
+                if (stalled)
+                {
+                    // Recycled by the stall detector: reconnect right away. An attempt that received nothing
+                    // counts, so a server that never sends data is given up on in the end.
+                    int empty;
+                    // Bytes read but held back by the speed limit are not silence: only a socket that gave nothing counts.
+                    lock (_sync) empty = seg.Received == before && seg.LastReadAt < seg.AttemptStart ? ++seg.Failures : 0;
+                    if (empty <= MaxRetries) continue;
+                    if (OthersAreWriting()) { HandBack(); return; }
+                    throw new DownloadError("The server stopped sending data");
+                }
+
+                var range = ex is RangeReplyError;
+                if (range && await RemoteChangedAsync(ct)) throw new DownloadError(FileChanged);
+
                 if (ex is HttpStatusError { Status: 429 or 503 } && ActiveConnections > 1)
                 {
-                    lock (_sync)
-                    {
-                        _limit = Math.Max(1, _active.Count - 1); // the server caps connections per client
-                        _lastCappedAt = Environment.TickCount64;
-                    }
-                    return; // hand this segment back to the pool
+                    HandBack(); // the server caps connections per client; not a failure of this range
+                    return;
                 }
-                if (received > before) failures = 0;
-                if (!Http.IsRetryable(ex) || ++failures > MaxRetries) throw;
+
+                int failures;
+                lock (_sync) failures = ++seg.Failures;
+                var refused = !range && !Http.IsRetryable(ex);
+                var spent = failures > MaxRetries;
+                if ((range || refused || spent) && OthersAreWriting())
+                {
+                    HandBack(); // the others carry on; this range is tried again when a connection is free
+                    return;
+                }
+                if (refused || spent) throw; // alone, or nothing written for QuietLimitMs: the download fails
 
                 using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct); // a takeover can end the wait early
                 lock (_sync) seg.Wake = wake;
@@ -250,22 +276,15 @@ public sealed partial class DownloadItem
             using (response)
             {
                 var code = (int)response.StatusCode;
-                if (code >= 400) throw new HttpStatusError(code, finalUri.Host);
-                if (code == 206)
-                {
-                    var start = response.Content.Headers.ContentRange?.From;
-                    if (start != from) throw new DownloadError($"Server sent bytes from {start}, expected {from}");
-                }
-                else if (from > 0)
-                {
-                    throw new DownloadError("The server stopped honouring byte ranges or the file changed. Restart the download.");
-                }
+                if (code >= 400 && code != 416) throw new HttpStatusError(code, finalUri.Host);
+                Http.CheckRange(response, from, Size!.Value, ETag, LastModified); // nothing from a reply that doesn't fit is written
 
                 await using var stream = await response.Content.ReadAsStreamAsync(attempt.Token);
                 while (true)
                 {
                     var read = await stream.ReadAsync(buffer, attempt.Token);
                     if (read == 0) break;
+                    lock (_sync) seg.LastReadAt = Environment.TickCount64;
                     await _limiter.TakeAsync(read, attempt.Token);
                     if (_global is not null) await _global.TakeAsync(read, attempt.Token);
 
@@ -286,6 +305,8 @@ public sealed partial class DownloadItem
                         seg.Received += count;
                         seg.WindowBytes += count;
                         seg.LastDataAt = Environment.TickCount64;
+                        seg.Failures = 0;
+                        _lastProgressAt = seg.LastDataAt;
                         Received += count;
                         _windowBytes += count;
                         if (seg.IsDone) break;
@@ -335,6 +356,8 @@ public sealed partial class DownloadItem
                     using (response)
                     {
                         if ((int)response.StatusCode >= 400) throw new HttpStatusError((int)response.StatusCode, finalUri.Host);
+                        // This transfer always starts at zero, so its own reply is the truth: adopt a size that changed since the probe.
+                        if (response.Content.Headers.ContentLength is long length && length != Size) Size = length;
                         await using var stream = await response.Content.ReadAsStreamAsync(attempt.Token);
                         while (true)
                         {
@@ -355,7 +378,7 @@ public sealed partial class DownloadItem
                     }
                     if (Size is long size && Received < size)
                         throw new DownloadError("Connection closed before the file finished", retryable: true);
-                    Size ??= Received;
+                    Size = Received;
                     return;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -379,7 +402,14 @@ public sealed partial class DownloadItem
         }
     }
 
-    private static TimeSpan Backoff(int failures) => TimeSpan.FromMilliseconds(Math.Min(30_000, 500 * Math.Pow(2, failures)));
+    /// <summary>Another connection is working, and some connection wrote a byte within <see cref="QuietLimitMs"/>.</summary>
+    private bool OthersAreWriting()
+    {
+        lock (_sync) return _active.Count > 1 && Environment.TickCount64 - _lastProgressAt <= QuietLimitMs;
+    }
+
+    private TimeSpan Backoff(int failures) =>
+        TimeSpan.FromMilliseconds(Math.Min(RetryCap.TotalMilliseconds, RetryBase.TotalMilliseconds * Math.Pow(2, failures)));
 
     /// <summary>Create (or truncate) the .part file; pre-size it as a sparse file when the size is known.</summary>
     private static void PreparePartFile(string path, long? size)

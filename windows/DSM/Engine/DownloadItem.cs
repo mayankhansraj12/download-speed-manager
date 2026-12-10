@@ -44,9 +44,17 @@ public sealed partial class DownloadItem
     private const int MaxRetries = 8;
     private const long SaveIntervalMs = 2000;
     private const long StallMs = 6000;     // reconnect a quiet connection while others are flowing
-    private const long DeadMs = 30_000;    // reconnect any connection that has been silent this long
-    private const long RecoverMs = 10_000; // after a server refused connections, re-test one this often
     private const double MinHelperSpeed = 32 * 1024;
+
+    // Timing. Fields rather than constants so tests can shorten them; the app never changes them.
+    internal TimeSpan RetryBase = TimeSpan.FromMilliseconds(500); // first wait after a failed attempt, doubled each time
+    internal TimeSpan RetryCap = TimeSpan.FromSeconds(30);        // longest wait between attempts
+    internal long RecoverMs = 10_000;   // after a server refused connections, re-test one this often
+    internal long DeadMs = 30_000;      // reconnect any connection that has been silent this long
+    internal long QuietLimitMs = 120_000; // a connection out of options fails the file once nothing was written this long
+
+    internal const string FileChanged =
+        "The file on the server changed while it was downloading. Resume to download it again from the beginning.";
 
     private readonly object _sync = new();
     private readonly Throttle _limiter = new();
@@ -63,6 +71,9 @@ public sealed partial class DownloadItem
     private int _limit = 1;
     private double _connSpeed;
     private long _lastCappedAt;
+    private long _lastProgressAt;
+    private Task<bool>? _changeCheck;
+    private long _changeCheckAt;
     private long _windowBytes;
     private long _lastTick;
     private long _lastSave;
@@ -78,7 +89,7 @@ public sealed partial class DownloadItem
         Category = record.Category;
         Status = record.Status;
         Size = record.Size;
-        Received = record.Received;
+        Received = record.Status == DownloadStatus.Cancelled ? 0 : record.Received; // lists saved by 1.2.0 kept it
         Connections = Math.Clamp(record.Connections, 1, 32);
         _limiter.Rate = record.SpeedLimit;
         Resumable = record.Resumable;
@@ -165,7 +176,7 @@ public sealed partial class DownloadItem
         }
     }
 
-    /// <summary>Stop and delete the partial file. Completed files are left alone.</summary>
+    /// <summary>Stop, delete the partial file and forget the progress. Completed files are left alone.</summary>
     public async Task CancelAsync()
     {
         if (Status == DownloadStatus.Completed) return;
@@ -177,12 +188,35 @@ public sealed partial class DownloadItem
             _cts?.Cancel();
             await running;
         }
-        if (TargetPath is not null)
-        {
-            TryDelete(PartPath);
-            TryDelete(MetaPath);
-        }
+        if (Status == DownloadStatus.Completed) return; // it finished before the cancel landed: keep the file
+        await DiscardAsync();
         SetStatus(DownloadStatus.Cancelled);
+    }
+
+    /// <summary>Delete the partial files and forget the progress. Safe to call twice.</summary>
+    private async Task DiscardAsync()
+    {
+        await _saveLock.WaitAsync(); // a resume save in flight must not re-create the .part.dsm
+        try
+        {
+            lock (_sync)
+            {
+                _segments.Clear(); // also stops later saves: there is nothing left to save
+                Received = 0;
+                Speed = 0;
+                Error = null;
+            }
+            if (TargetPath is not null)
+            {
+                TryDelete(PartPath);
+                TryDelete(MetaPath);
+                TryDelete(MetaPath + ".tmp");
+            }
+        }
+        finally
+        {
+            _saveLock.Release();
+        }
     }
 
     public void SetConnections(int count)
@@ -209,9 +243,16 @@ public sealed partial class DownloadItem
         lock (_sync)
         {
             var number = 0;
+            var now = Environment.TickCount64;
             return [.. _active.OrderBy(s => s.Start).Select(s => new ConnectionInfo(++number, s.Start, s.End, s.Received,
-                s.Speed ?? 0, s.Attempt is null ? "Waiting to retry" : s.LastDataAt < s.AttemptStart ? "Connecting" : "Receiving data"))];
+                s.Speed ?? 0, State(s, now)))];
         }
+
+        static string State(Segment s, long now) =>
+            s.Attempt is null ? "Waiting to retry"
+            : s.LastDataAt < s.AttemptStart ? "Connecting"
+            : now - s.LastDataAt > 2000 ? "Waiting for data" // connected, but nothing has arrived for a while
+            : "Receiving data";
     }
 
     public DownloadRecord ToRecord() => new()
@@ -226,7 +267,18 @@ public sealed partial class DownloadItem
     {
         if (Status == status) return;
         Status = status;
-        StatusChanged?.Invoke(this);
+        Raise(StatusChanged, "StatusChanged handler");
+    }
+
+    /// <summary>Call every listener on its own: a listener's problem must not change the download's result.</summary>
+    private void Raise(Action<DownloadItem>? handlers, string source)
+    {
+        if (handlers is null) return;
+        foreach (var handler in handlers.GetInvocationList().Cast<Action<DownloadItem>>())
+        {
+            try { handler(this); }
+            catch (Exception ex) { ErrorLog.Write(ex, source); }
+        }
     }
 
     /// <summary>Once a second: speeds, stall recycling, connection-limit recovery, progress events.</summary>
@@ -257,7 +309,7 @@ public sealed partial class DownloadItem
                         seg.Speed = seg.Speed is double previous ? previous * 0.5 + segInstant * 0.5 : segInstant;
                         measured.Add(seg.Speed.Value);
                     }
-                    var quiet = now - Math.Max(seg.LastDataAt, seg.AttemptStart);
+                    var quiet = now - Math.Max(Math.Max(seg.LastDataAt, seg.LastReadAt), seg.AttemptStart);
                     var othersCanHelp = flowing || _active.Count < _limit;
                     if (seg.Attempt is { } attempt && !seg.IsDone && ((othersCanHelp && quiet > StallMs) || quiet > DeadMs))
                     {
@@ -280,11 +332,11 @@ public sealed partial class DownloadItem
             foreach (var attempt in stalled) TryCancel(attempt);
             reschedule?.Invoke();
             if (Status == DownloadStatus.Downloading) _ = SaveStateAsync();
-            Progress?.Invoke(this);
+            Raise(Progress, "Progress handler");
         }
-        catch
+        catch (Exception ex)
         {
-            // A timer callback must never take the application down.
+            ErrorLog.Write(ex, "Download timer"); // a timer callback must never take the application down
         }
     }
 
@@ -309,6 +361,10 @@ public sealed partial class DownloadItem
         await _saveLock.WaitAsync();
         try
         {
+            lock (_sync)
+            {
+                if (_segments.Count == 0) return; // discarded while this save waited
+            }
             var tmp = MetaPath + ".tmp";
             await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(state, Json.Options));
             File.Move(tmp, MetaPath, overwrite: true);
@@ -331,14 +387,55 @@ public sealed partial class DownloadItem
             var part = new FileInfo(PartPath);
             if (saved is null || Size is not long size || !part.Exists) return null;
             var sameFile = saved.Size == size && part.Length == size
-                && (saved.ETag is null || ETag is null || saved.ETag == ETag)
-                && (saved.LastModified is null || LastModified is null || saved.LastModified == LastModified);
+                && Http.SameValidators(saved.ETag, saved.LastModified, ETag, LastModified);
             if (!sameFile || !Segments.AreValid(saved.Segments, size)) return null;
             return [.. saved.Segments.OrderBy(s => s.Start).Select(s => new Segment { Start = s.Start, End = s.End, Received = s.Received })];
         }
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>A reply didn't fit this file. Ask the server again: has the file itself changed?</summary>
+    private Task<bool> RemoteChangedAsync(CancellationToken ct)
+    {
+        lock (_sync)
+        {
+            var now = Environment.TickCount64;
+            if (_changeCheck is null || now - _changeCheckAt > RecoverMs) // one probe answers a burst of bad replies
+            {
+                _changeCheckAt = now;
+                _changeCheck = Task.Run(() => ProbeForChangeAsync(ct), CancellationToken.None);
+            }
+            return _changeCheck;
+        }
+    }
+
+    private async Task<bool> ProbeForChangeAsync(CancellationToken ct)
+    {
+        // Workers wait on this answer, so it must end: a server that never answers means "can't tell".
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            var now = await Http.ProbeAsync(new Uri(Url), Headers, timeout.Token);
+            // The same rule Resume uses (LoadSegments), so the answer is always the one Resume would give.
+            return (now.Size is long size && size != Size) || !Http.SameValidators(ETag, LastModified, now.ETag, now.LastModified);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false; // can't tell: treat the reply as that connection's problem
+        }
+    }
+
+    /// <summary>End this worker and put its range back in the pool, running with one connection fewer for now.</summary>
+    private void HandBack()
+    {
+        lock (_sync)
+        {
+            _limit = Math.Max(1, _active.Count - 1);
+            _lastCappedAt = Environment.TickCount64;
         }
     }
 

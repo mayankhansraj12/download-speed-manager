@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startServer } from "../src/server.js";
+import { VERSION } from "../src/version.js";
 
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -78,10 +79,48 @@ test("API accepts the UI/extension, refuses websites, and completes a download",
 
     const page = await call(app.port, "GET", "/api/ping");
     assert.equal(page.json.app, "download-speed-manager");
+    assert.equal(page.json.version, VERSION);
   } finally {
     await app.close();
     files.closeAllConnections();
     await new Promise((resolve) => files.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("API answers 400, never 500, for input it can't use", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsm-api-"));
+  const app = await startServer({ port: 0, dataDir: join(dir, "data"), downloadDir: join(dir, "downloads") });
+  try {
+    const kept = await call(app.port, "POST", "/api/downloads", { body: { url: "http://127.0.0.1:9/a.zip", start: false } });
+    assert.equal(kept.status, 201);
+
+    const bodies = [
+      { url: "ftp://example.com/a.zip" },
+      { url: "javascript:alert(1)" },
+      { url: "file:///etc/passwd" },
+      { url: "not a url" },
+      { url: 123 },
+      {},
+      [],
+      null,
+    ];
+    for (const body of bodies) {
+      const reply = await call(app.port, "POST", "/api/downloads", { body });
+      assert.equal(reply.status, 400, `POST ${JSON.stringify(body)}`);
+      assert.ok(reply.json?.error, `POST ${JSON.stringify(body)} explains the problem`);
+    }
+    for (const [method, path] of [["PUT", "/api/settings"], ["PATCH", `/api/downloads/${kept.json.id}`]]) {
+      const reply = await call(app.port, method, path, { body: null });
+      assert.equal(reply.status, 400, `${method} ${path} with null`);
+      assert.ok(reply.json?.error);
+    }
+
+    const list = (await call(app.port, "GET", "/api/downloads")).json;
+    assert.deepEqual(list.map((d) => d.id), [kept.json.id], "nothing else was added");
+    assert.equal((await call(app.port, "PATCH", "/api/downloads/does-not-exist", { body: {} })).status, 404);
+  } finally {
+    await app.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

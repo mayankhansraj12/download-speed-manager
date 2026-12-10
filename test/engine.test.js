@@ -5,47 +5,83 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Download } from "../src/engine/download.js";
+import { Download, FILE_CHANGED } from "../src/engine/download.js";
+import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
-import { fileNameFrom, sanitizeFileName } from "../src/engine/http-client.js";
+import { RangeReplyError, checkRange, fileNameFrom, sameValidators, sanitizeFileName } from "../src/engine/http-client.js";
 
 const MB = 1024 * 1024;
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Short retry waits and connection recovery, so failure tests take seconds instead of minutes.
+const TUNED = { tuning: { retryBaseMs: 5, retryCapMs: 40, recoverMs: 100 } };
 
 /**
- * Local file server. /file honours Range, /norange ignores it, /redirect points at /file.
- * `delayFor(start)` returns a per-64KiB-chunk delay for a request starting at byte `start`.
+ * Local file server. /file (and any other path) honours Range and If-Range, /norange ignores both,
+ * /redirect points at /file. `delayFor(start)` returns a per-64KiB-chunk delay for a request starting
+ * at byte `start`. `faultFor(request)` makes chosen replies misbehave: "wrong-total", "wrong-start",
+ * "no-content-range", "ignore-range", "forbidden" (403), "server-error" (500) or "headers-only"; and
+ * `replaceAfter(requests, body, etag)` changes the file on the server: requests numbered above
+ * `requests` see the new one, while transfers already running keep sending the old body.
  */
-async function serve(body, { delayFor = () => 0, stallFor = () => false } = {}) {
-  const stats = { open: 0, maxOpen: 0, bytes: 0 };
+async function serve(body, { delayFor = () => 0, stallFor = () => false, faultFor = () => "none" } = {}) {
+  const stats = { open: 0, maxOpen: 0, bytes: 0, requests: 0, faults: 0, log: [] };
+  let replacement = null;
   const server = http.createServer(async (req, res) => {
+    const number = ++stats.requests;
+    const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
+    const ifRange = req.headers["if-range"] ?? null;
+    const request = {
+      number,
+      path: req.url,
+      start: range ? Number(range[1]) : 0,
+      end: range && range[2] ? Number(range[2]) : null,
+      probe: !!range && range[1] === "0" && range[2] === "0",
+      ifRange,
+    };
+    stats.log.push(request);
     if (req.url === "/redirect") {
       res.writeHead(302, { location: "/file" });
       return res.end();
     }
+    let [file, etag] = replacement && number > replacement.after ? [replacement.body, replacement.etag] : [body, '"v1"'];
+    const fault = faultFor(request) ?? "none";
+    if (fault !== "none") stats.faults++;
+    if (fault === "forbidden" || fault === "server-error") {
+      res.writeHead(fault === "forbidden" ? 403 : 500, { "content-length": 0 });
+      return res.end();
+    }
+
     const ranges = req.url !== "/norange";
+    const honour = ranges && range && fault !== "ignore-range" && (!ifRange || ifRange === etag);
     const headers = {
       "content-type": "application/octet-stream",
       "content-disposition": 'attachment; filename="test file.bin"',
-      etag: '"v1"',
+      etag,
     };
     let start = 0;
-    let end = body.length - 1;
+    let end = file.length - 1;
     let status = 200;
-    const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
     if (ranges) headers["accept-ranges"] = "bytes";
-    if (ranges && range) {
-      start = Number(range[1]);
-      end = range[2] ? Math.min(Number(range[2]), body.length - 1) : body.length - 1;
+    if (honour) {
+      start = request.start;
+      end = request.end !== null ? Math.min(request.end, file.length - 1) : file.length - 1;
       status = 206;
-      headers["content-range"] = `bytes ${start}-${end}/${body.length}`;
+      const total = fault === "wrong-total" ? file.length + 1000 : file.length;
+      if (fault === "wrong-start") start++;
+      if (fault !== "no-content-range") headers["content-range"] = `bytes ${start}-${end}/${total}`;
     }
     headers["content-length"] = end - start + 1;
     res.writeHead(status, headers);
     stats.open++;
     stats.maxOpen = Math.max(stats.maxOpen, stats.open);
     res.on("close", () => stats.open--);
+    if (fault === "headers-only") {
+      res.flushHeaders();
+      await new Promise((resolve) => (res.socket?.destroyed ? resolve() : res.once("close", resolve)));
+      return;
+    }
+    if (fault === "wrong-total") file = Buffer.alloc(file.length, 0xee);
 
     const delay = delayFor(start);
     const stall = stallFor(start);
@@ -55,7 +91,7 @@ async function serve(body, { delayFor = () => 0, stallFor = () => false } = {}) 
         await new Promise((resolve) => (res.socket?.destroyed ? resolve() : res.once("close", resolve)));
         break;
       }
-      const chunk = body.subarray(i, Math.min(i + 64 * 1024, end + 1));
+      const chunk = file.subarray(i, Math.min(i + 64 * 1024, end + 1));
       stats.bytes += chunk.length;
       if (!res.write(chunk)) {
         await new Promise((resolve) => {
@@ -77,6 +113,9 @@ async function serve(body, { delayFor = () => 0, stallFor = () => false } = {}) 
   return {
     base,
     stats,
+    replaceAfter: (after, newBody, etag) => {
+      replacement = { after, body: newBody, etag };
+    },
     close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }),
   };
 }
@@ -261,4 +300,250 @@ test("file names from headers and URLs are safe", () => {
   assert.equal(fileNameFrom(undefined, "http://x/"), "download");
   assert.equal(sanitizeFileName('a<b>:c"d.txt'), "a_b__c_d.txt");
   assert.equal(sanitizeFileName("con.txt"), "_con.txt");
+  assert.equal(sanitizeFileName("invoice\u202efdp.exe"), "invoicefdp.exe", "a right-to-left override can't disguise the extension");
+  assert.equal(sanitizeFileName("a\u200bb\u2066c\ufeff.txt"), "abc.txt");
+});
+
+test("shutdown pauses running downloads and starts nothing new", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body, { delayFor: () => 25 });
+  try {
+    await withTemp(async (dir) => {
+      const manager = new DownloadManager({ dataDir: join(dir, "data"), downloadDir: dir, settings: { maxConcurrent: 1, connections: 4 } });
+      const items = [0, 1, 2].map((n) => manager.add({ url: `${srv.base}/file?n=${n}`, fileName: `f${n}.bin` }));
+      while (items[0].received < 1 * MB) await wait(20);
+      await manager.shutdown();
+
+      const checkStopped = async (when) => {
+        assert.deepEqual(items.map((d) => d.status), ["paused", "queued", "queued"], when);
+        assert.ok(items.every((d) => !d.isRunning), `${when}: something is still running`);
+        assert.ok(!srv.stats.log.some((r) => /n=[12]/.test(r.path)), `${when}: a queued download contacted the server`);
+        assert.deepEqual((await readdir(dir)).filter((f) => f !== "data").sort(), ["f0.bin.part", "f0.bin.part.dsm"], when);
+      };
+      await checkStopped("right after shutdown");
+      await wait(500);
+      await checkStopped("500 ms later");
+
+      const saved = JSON.parse(await readFile(join(dir, "data", "downloads.json"), "utf8"));
+      assert.deepEqual(saved.downloads.map((d) => d.status), ["paused", "queued", "queued"]);
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("cancel forgets the progress and removes the partial files", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body, { delayFor: () => 25 });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 });
+      const events = [];
+      d.on("status", (status) => events.push([status, d.received]));
+      const run = d.start();
+      while (d.received < 2 * MB) await wait(20);
+      await d.cancel();
+      await run;
+      assert.equal(d.status, "cancelled");
+      assert.equal(d.received, 0);
+      assert.equal(d.segments.length, 0);
+      assert.equal(d.toJSON().received, 0);
+      assert.deepEqual(d.toJSON().segments, []);
+      assert.equal(d.size, body.length, "the size of the file on the server is kept");
+      assert.deepEqual(await readdir(dir), []);
+      assert.ok(events.some(([status, received]) => status === "cancelled" && received === 0), "the cancelled event carries the reset values");
+
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("range replies are checked against the expected file", () => {
+  const expected = { size: 1000, etag: '"v1"', lastModified: null };
+  const reply = (statusCode, headers = {}) => ({ statusCode, headers });
+  const accepts = (res, from, why) => assert.doesNotThrow(() => checkRange(res, from, expected), why);
+  const rejects = (res, from, total, why) => {
+    let error = null;
+    try {
+      checkRange(res, from, expected);
+    } catch (err) {
+      error = err;
+    }
+    assert.ok(error instanceof RangeReplyError, `${why}: accepted`);
+    assert.equal(error.total, total, `${why}: total`);
+  };
+
+  accepts(reply(206, { "content-range": "bytes 100-199/1000" }), 100, "the bytes asked for");
+  accepts(reply(206, { "content-range": "bytes 100-199/*" }), 100, "an unknown total");
+  accepts(reply(200, { "content-length": "1000" }), 0, "the whole file from the start");
+  accepts(reply(200, { "content-length": "1000", etag: '"v1"' }), 0, "the whole file, same version");
+
+  rejects(reply(206, { "content-range": "bytes 100-199/1001" }), 100, 1001, "another total");
+  rejects(reply(200, { "content-length": "1001" }), 0, 1001, "a whole file of another size");
+  rejects(reply(416, { "content-range": "bytes */1001" }), 100, 1001, "416 for another size");
+  rejects(reply(206, { "content-range": "bytes 101-199/1000" }), 100, null, "another start");
+  rejects(reply(206), 100, null, "no Content-Range");
+  rejects(reply(200, { "content-length": "1000" }), 100, null, "a whole file for a range");
+  rejects(reply(200, { "content-length": "1000", etag: '"v2"' }), 0, null, "another version");
+  rejects(reply(204), 0, null, "an unexpected status");
+  rejects(reply(416, { "content-range": "bytes */1000" }), 100, null, "416 for the same size");
+
+  assert.ok(sameValidators('"a"', "x", '"a"', "x"), "equal validators");
+  assert.ok(sameValidators('"a"', null, null, "y"), "one side missing");
+  assert.ok(!sameValidators('"a"', null, '"b"', null), "different ETags");
+  assert.ok(!sameValidators(null, "x", null, "y"), "different dates");
+});
+
+test("a reply for a different file is never written", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body, { faultFor: (r) => (!r.probe && r.start >= 4 * MB ? "wrong-total" : "none") });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, TUNED);
+      await d.start();
+      assert.equal(d.status, "error");
+      assert.ok(d.error.includes(String(body.length + 1000)) && d.error.includes(String(body.length)), d.error);
+      assert.ok(!(await readdir(dir)).includes("test file.bin"), "no finished file");
+      const part = await readFile(join(dir, "test file.bin.part"));
+      assert.ok(part.subarray(4 * MB).every((b) => b === 0), "bytes from another file were written");
+      assert.ok(srv.stats.faults >= 2);
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a file that changes on the server stops the download; resume starts over", async () => {
+  for (const newLength of [6 * MB, 8 * MB]) {
+    // A 200 with another length, and one with another ETag only.
+    const bodyA = randomBytes(8 * MB);
+    const bodyB = randomBytes(newLength);
+    const srv = await serve(bodyA, { delayFor: (start) => (start === 0 ? 40 : 2) });
+    srv.replaceAfter(5, bodyB, '"v2"'); // the probe and the four first requests see the old file
+    try {
+      await withTemp(async (dir) => {
+        const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, TUNED);
+        await d.start();
+        assert.equal(d.status, "error", `${newLength}`);
+        assert.equal(d.error, FILE_CHANGED);
+        assert.ok(!(await readdir(dir)).includes("test file.bin"), "no finished file");
+
+        const again = new Download({ url: `${srv.base}/file`, dir, connections: 4, fileName: d.fileName }, TUNED);
+        await again.start();
+        assert.equal(again.status, "completed", again.error);
+        assert.equal(sha(await readFile(again.targetPath)), sha(bodyB), "resume must give the new file");
+      });
+    } finally {
+      await srv.close();
+    }
+  }
+});
+
+test("one odd reply doesn't fail a download whose file is unchanged", async () => {
+  const body = randomBytes(8 * MB);
+  let odd = 0;
+  const srv = await serve(body, {
+    delayFor: () => 10,
+    faultFor: (r) => (!r.probe && r.start >= 4 * MB && ++odd <= 2 ? "wrong-total" : "none"),
+  });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, TUNED);
+      const statuses = [];
+      d.on("status", (status) => statuses.push(status));
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+      assert.equal(srv.stats.faults, 2);
+      assert.ok(!statuses.includes("error"), "the download went through error");
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a server without ranges that changes its file is downloaded as it is now", async () => {
+  const bodyA = randomBytes(3 * MB);
+  const bodyB = randomBytes(4 * MB);
+  const srv = await serve(bodyA);
+  srv.replaceAfter(1, bodyB, '"v2"'); // only the probe sees the old file
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/norange`, dir, connections: 8, suggestedName: "plain.bin" });
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(join(dir, "plain.bin"))), sha(bodyB));
+      assert.equal(d.size, bodyB.length);
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+/** 16 MiB over 4 connections; the first `count` requests inside the second quarter fail with `fault`. */
+async function failingSecondQuarter(fault, count) {
+  const body = randomBytes(16 * MB);
+  let failed = 0;
+  const srv = await serve(body, {
+    delayFor: () => 40, // a healthy quarter takes about 2.5 s
+    faultFor: (r) => (!r.probe && r.start >= 4 * MB && r.start < 8 * MB && ++failed <= count ? fault : "none"),
+  });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, TUNED);
+      const statuses = [];
+      d.on("status", (status) => statuses.push(status));
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+      assert.equal(srv.stats.faults, count);
+      assert.ok(!statuses.includes("error"), "the download went through error");
+    });
+  } finally {
+    await srv.close();
+  }
+}
+
+test("a connection that keeps failing doesn't fail the file while others work", () => failingSecondQuarter("server-error", 10));
+
+test("a refused connection is dropped while the others carry on", () => failingSecondQuarter("forbidden", 3));
+
+test("when every connection is refused the download stops with the server's answer", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body, { faultFor: (r) => (r.probe ? "none" : "forbidden") });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, TUNED);
+      const started = Date.now();
+      await d.start();
+      assert.equal(d.status, "error");
+      assert.match(d.error, /403/);
+      assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+      assert.ok(srv.stats.faults <= 16, `${srv.stats.faults} refused requests`);
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a server that fails every request is given up on", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body, { faultFor: (r) => (r.probe ? "none" : "server-error") });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, { tuning: { ...TUNED.tuning, quietLimitMs: 300 } });
+      const started = Date.now();
+      await d.start();
+      assert.equal(d.status, "error");
+      assert.match(d.error, /500/);
+      assert.ok(Date.now() - started < 10_000, `took ${Date.now() - started} ms`);
+      assert.ok(srv.stats.requests < 200, `${srv.stats.requests} requests`);
+    });
+  } finally {
+    await srv.close();
+  }
 });

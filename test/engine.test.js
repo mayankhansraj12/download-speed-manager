@@ -423,7 +423,8 @@ test("cookies leave the saved list when a download finishes, and the list is pri
       await manager.flush();
       const text = await readFile(manager.file, "utf8");
       assert.ok(!text.includes("SECRET-COOKIE"), "a finished download keeps its cookie");
-      assert.ok(text.includes("https://example.com/page"), "the referer stays");
+      const saved = JSON.parse(text).downloads.find((r) => r.id === d.id);
+      assert.equal(saved?.headers?.referer, "https://example.com/page", "the referer stays");
       assert.deepEqual(d.headers, { referer: "https://example.com/page" });
       await manager.shutdown();
     });

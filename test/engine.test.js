@@ -6,6 +6,7 @@ import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Download } from "../src/engine/download.js";
+import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
 import { fileNameFrom, sanitizeFileName } from "../src/engine/http-client.js";
 
@@ -297,4 +298,32 @@ test("file names from headers and URLs are safe", () => {
   assert.equal(fileNameFrom(undefined, "http://x/"), "download");
   assert.equal(sanitizeFileName('a<b>:c"d.txt'), "a_b__c_d.txt");
   assert.equal(sanitizeFileName("con.txt"), "_con.txt");
+});
+
+test("shutdown pauses running downloads and starts nothing new", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body, { delayFor: () => 25 });
+  try {
+    await withTemp(async (dir) => {
+      const manager = new DownloadManager({ dataDir: join(dir, "data"), downloadDir: dir, settings: { maxConcurrent: 1, connections: 4 } });
+      const items = [0, 1, 2].map((n) => manager.add({ url: `${srv.base}/file?n=${n}`, fileName: `f${n}.bin` }));
+      while (items[0].received < 1 * MB) await wait(20);
+      await manager.shutdown();
+
+      const checkStopped = async (when) => {
+        assert.deepEqual(items.map((d) => d.status), ["paused", "queued", "queued"], when);
+        assert.ok(items.every((d) => !d.isRunning), `${when}: something is still running`);
+        assert.ok(!srv.stats.log.some((r) => /n=[12]/.test(r.path)), `${when}: a queued download contacted the server`);
+        assert.deepEqual((await readdir(dir)).filter((f) => f !== "data").sort(), ["f0.bin.part", "f0.bin.part.dsm"], when);
+      };
+      await checkStopped("right after shutdown");
+      await wait(500);
+      await checkStopped("500 ms later");
+
+      const saved = JSON.parse(await readFile(join(dir, "data", "downloads.json"), "utf8"));
+      assert.deepEqual(saved.downloads.map((d) => d.status), ["paused", "queued", "queued"]);
+    });
+  } finally {
+    await srv.close();
+  }
 });

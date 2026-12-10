@@ -18,6 +18,7 @@ public sealed class DownloadQueue
     private readonly System.Threading.Timer _saveTimer;
     private bool _pumping;
     private bool _pumpAgain;
+    private bool _closing; // guarded by _gate: set by ShutdownAsync, after which nothing new starts
 
     public DownloadQueue(AppSettings settings)
     {
@@ -114,9 +115,13 @@ public sealed class DownloadQueue
         Pump();
     }
 
+    /// <summary>Pause what is running, start nothing new, and save the list. Queued downloads stay queued.</summary>
     public async Task ShutdownAsync()
     {
+        lock (_gate) _closing = true;                                  // Pump() starts nothing from here on
+        SpinWait.SpinUntil(() => { lock (_gate) return !_pumping; }); // a Pump already running finishes its starts first
         await Task.WhenAll(Items.Where(i => i.IsRunning).Select(i => i.PauseAsync()));
+        _saveTimer.Change(Timeout.Infinite, Timeout.Infinite);
         Flush();
     }
 
@@ -154,6 +159,7 @@ public sealed class DownloadQueue
     {
         lock (_gate)
         {
+            if (_closing) return;
             if (_pumping)
             {
                 _pumpAgain = true;
@@ -176,7 +182,7 @@ public sealed class DownloadQueue
             }
             lock (_gate)
             {
-                if (!_pumpAgain)
+                if (_closing || !_pumpAgain)
                 {
                     _pumping = false;
                     return;

@@ -27,6 +27,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("speed limit holds the transfer near the configured rate", SpeedLimit),
     ("adapts when the server caps connections (HTTP 429)", ConnectionCap),
     ("queue respects the simultaneous-download limit", QueueConcurrency),
+    ("shutdown pauses running downloads and starts nothing new", ShutdownStartsNothing),
     ("segment takeover math", SegmentMath),
     ("file names are safe on Windows", FileNames),
     ("clipboard: links restored by dictation tools aren't offered again", ClipboardRestores),
@@ -210,6 +211,40 @@ static async Task QueueConcurrency()
         foreach (var i in Enumerable.Range(0, 4)) Check(Same(body, Path.Combine(dir, $"f{i}.bin")), $"f{i}.bin differs");
         queue.Flush();
         Check(File.Exists(Path.Combine(dir, "data", "downloads.json")), "download list was not saved");
+    });
+}
+
+static async Task ShutdownStartsNothing()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithTemp(async dir =>
+    {
+        AppPaths.DataDir = Path.Combine(dir, "data");
+        var settings = new AppSettings { DownloadFolder = dir, SortByCategory = false, MaxConcurrent = 1, DefaultConnections = 4 };
+        var queue = new DownloadQueue(settings);
+        var items = Enumerable.Range(0, 3).Select(i => queue.Add(new AddRequest(server.BaseUrl + $"/file?n={i}", FileName: $"f{i}.bin"))).ToList();
+        await WaitUntil(() => items[0].Received >= 1 * MB, "the first download to get going");
+        await queue.ShutdownAsync();
+
+        void CheckStopped(string when)
+        {
+            Check(!items.Any(i => i.IsRunning), $"{when}: something is still running");
+            var statuses = string.Join(", ", items.Select(i => i.Status));
+            Check(statuses == "Paused, Queued, Queued", $"{when}: statuses were {statuses}");
+            Check(!server.Log.Any(r => r.Path.Contains("n=1") || r.Path.Contains("n=2")), $"{when}: a queued download contacted the server");
+            Check(Names(dir).SequenceEqual(["f0.bin.part", "f0.bin.part.dsm"]), $"{when}: files " + string.Join(", ", Names(dir)));
+        }
+        CheckStopped("right after shutdown");
+        await Task.Delay(500);
+        CheckStopped("500 ms later");
+
+        var saved = Json.Read<List<DownloadRecord>>(Path.Combine(dir, "data", "downloads.json"));
+        Check(saved is not null && string.Join(", ", saved.Select(r => r.Status)) == "Paused, Queued, Queued", "the saved list has the same statuses");
+
+        queue.Resume(items[1]);
+        await Task.Delay(200);
+        Check(items[1].Status == DownloadStatus.Queued && !items[1].IsRunning, "resume after shutdown starts nothing");
     });
 }
 

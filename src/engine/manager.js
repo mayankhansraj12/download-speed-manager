@@ -25,6 +25,7 @@ export class DownloadManager extends EventEmitter {
   #saving = Promise.resolve();
   #pumping = false;
   #pumpAgain = false;
+  #closing = false; // set by shutdown(): nothing new starts after it
 
   constructor({ dataDir, downloadDir, settings = {} }) {
     super();
@@ -131,8 +132,9 @@ export class DownloadManager extends EventEmitter {
     return { ...s };
   }
 
-  /** Pause everything that is running and write the list to disk. */
+  /** Pause everything that is running, start nothing new, and write the list to disk. */
   async shutdown() {
+    this.#closing = true; // #pump starts nothing from here on; queued downloads stay queued
     await Promise.all([...this.#downloads.values()].filter((d) => d.isRunning).map((d) => d.pause()));
     await this.flush();
   }
@@ -179,6 +181,7 @@ export class DownloadManager extends EventEmitter {
 
   /** Start queued downloads, oldest first, while slots are free. Re-entrant safe. */
   #pump() {
+    if (this.#closing) return;
     if (this.#pumping) {
       this.#pumpAgain = true;
       return;

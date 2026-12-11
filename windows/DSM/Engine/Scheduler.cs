@@ -10,8 +10,13 @@ namespace Dsm.Engine;
 /// </summary>
 public sealed class Scheduler
 {
+    /// <summary>A clock that went back by more than this was wrong, or the PC travelled: what was dealt with "later than now" is forgotten.
+    /// Less than this is a daylight-saving hour or a correction, and nothing runs twice because of it (cron's rule).</summary>
+    internal static readonly TimeSpan ClockJump = TimeSpan.FromHours(3);
+
     private readonly DownloadQueue _queue;
     private readonly Action _save;
+    private string? _shape;      // the schedule's times and days at the last tick; null: take them as they are
     private bool _ticked;        // false until the first tick
     private Run? _run;           // set while downloads the schedule started are under way
 
@@ -37,8 +42,21 @@ public sealed class Scheduler
         var s = _queue.Settings.Schedule;
         var now = Now;
         var changed = false;
+        // An edited schedule counts from now: nothing that was due before the edit runs because of the edit.
+        var shape = $"{s.StartEnabled} {s.StartTime} {s.StopEnabled} {s.StopTime} {s.Days} {s.OnceOn}";
         var first = !_ticked;
         _ticked = true;
+        if (_shape is not null && shape != _shape)
+        {
+            s.LastStart = s.LastStop = now;
+            _run = null;
+            changed = true;
+        }
+        _shape = shape;
+
+        // The clock went back a long way: what was "dealt with" lies in the future now and would hold the schedule up until then.
+        if (s.LastStart - now > ClockJump) (s.LastStart, changed) = (now, true);
+        if (s.LastStop - now > ClockJump) (s.LastStop, changed) = (now, true);
 
         var stop = Schedule.StopDue(s, now) is { } stopAt && !(s.LastStop >= stopAt) ? stopAt : (DateTime?)null;
         var start = Schedule.StartDue(s, now) is { } startAt && !(s.LastStart >= startAt) ? startAt : (DateTime?)null;
@@ -89,6 +107,7 @@ public sealed class Scheduler
             {
                 s.StartEnabled = s.StopEnabled = false;
                 s.OnceOn = null;
+                _shape = null; // not an edit by the user: the next tick takes the new shape as it is
                 changed = true;
             }
         }

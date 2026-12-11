@@ -1675,3 +1675,41 @@ test("checksums are read the way they are copied, and from headers", () => {
   assert.equal(fromHeaders({ "repr-digest": "sha-256=:AAAA:" }, false), null);
   assert.equal(fromHeaders({}, false), null);
 });
+
+test("a finished file is compared with its checksum before it gets its name", async () => {
+  const body = randomBytes(4 * MB);
+  const srv = await serve(body);
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4, checksum: `sha256:${sha(body)}`, checksumFrom: "you" });
+      const seen = [];
+      d.on("details", async () => seen.push({ status: d.status, verifying: d.verifying, files: await readdir(dir) }));
+      let early = false;
+      d.on("status", (status) => { if (status === "completed" && d.verify !== "verified") early = true; });
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(d.verify, "verified");
+      assert.equal(d.toJSON().sha256, sha(body));
+      assert.ok(!early, "complete before the check had its answer");
+      await wait(50);
+      assert.ok(seen.some((s) => s.status === "downloading" && s.verifying && s.files.includes("test file.bin.part")), JSON.stringify(seen));
+      assert.ok(await d.hashIsCurrent());
+      assert.deepEqual(await readdir(dir), ["test file.bin"]);
+      const record = d.toRecord();
+      assert.equal(record.verify, "verified");
+      assert.equal(record.hashes.sha256, sha(body));
+      assert.equal(record.verifying, undefined);
+
+      const wrong = new Download({ url: `${srv.base}/file`, dir, connections: 4, checksum: `md5:${"0".repeat(32)}`, checksumFrom: "you" });
+      await wrong.start();
+      assert.equal(wrong.status, "completed", "a mismatch is a result, not a failure");
+      assert.equal(wrong.verify, "mismatch");
+      assert.equal(wrong.toJSON().sha256, sha(body), "the SHA-256 comes with another kind");
+      assert.equal(sha(await readFile(wrong.targetPath)), sha(body), "the file is kept");
+      await wrong.expect(`sha256:${sha(body)}`);
+      assert.equal(wrong.verify, "verified", "a corrected value is compared at once");
+    });
+  } finally {
+    await srv.close();
+  }
+});

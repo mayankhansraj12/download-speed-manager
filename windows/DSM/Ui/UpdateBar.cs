@@ -54,6 +54,16 @@ internal sealed class UpdateBar : Panel
     /// <summary>F6 lands on the first button that can be used.</summary>
     public void FocusFirst() => (_install.Enabled ? _install : _notes).Focus();
 
+    /// <summary>What the bar last said, so each text is said once.</summary>
+    private string _said = "";
+
+    private void Tell(string text, bool important)
+    {
+        if (text == _said) return;
+        _said = text;
+        Announcer.Say(text, important);
+    }
+
     public event EventHandler? InstallClicked;
     public event EventHandler? NotesClicked;
 
@@ -70,6 +80,7 @@ internal sealed class UpdateBar : Panel
         _later.Visible = true;
         Visible = true;
         _icon.AccessibleName = required ? "Important update" : "Update available";
+        Tell($"{_text.Text} Press F6 to move to the update bar.", important: true);
     }
 
     public void ShowProgress(string text)
@@ -81,6 +92,9 @@ internal sealed class UpdateBar : Panel
         _install.Enabled = _later.Enabled = false;
         Visible = true;
         _icon.AccessibleName = "Updating";
+        // "Downloading the update… 42%" changes every percent: say the sentence once, without the number.
+        var at = text.IndexOf('…');
+        Tell(at >= 0 && at < text.Length - 1 && text.EndsWith('%') ? text[..(at + 1)] : text, important: false);
     }
 
     public void ShowError(string text)
@@ -93,6 +107,7 @@ internal sealed class UpdateBar : Panel
         _install.Enabled = _later.Enabled = true;
         Visible = true;
         _icon.AccessibleName = "Update failed";
+        Tell(text, important: true);
     }
 
     private void SetStripe(Color color)

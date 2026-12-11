@@ -14,6 +14,9 @@ internal sealed class Shell : ApplicationContext
     private readonly ClipboardWatcher? _clipboard = Headless ? null : new();
     private readonly Dictionary<string, ProgressForm> _progress = [];
     private readonly HashSet<string> _quiet = [];
+    private readonly HashSet<string> _failedTold = [];
+    private readonly Digest _finished;
+    private readonly Digest _failed;
     private readonly System.Windows.Forms.Timer _trayTimer = new() { Interval = 1000 };
     private readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = 20_000 }; // first check 20 s after start
     private readonly ToolStripMenuItem _trayInstall = new() { Visible = false };
@@ -36,6 +39,9 @@ internal sealed class Shell : ApplicationContext
         AppIcon = LoadIcon();
         _main = new MainForm(this);
         _ = _main.Handle; // lets background events reach the UI thread while the window is hidden
+        // Downloads that end within a moment of each other make one notice ("3 downloads complete: …"), not one each.
+        _finished = new Digest(items => Notice(Digest.Summary("Download complete", "downloads complete", items), ToolTipIcon.Info));
+        _failed = new Digest(items => Notice(Digest.Summary("Download failed", "downloads failed", items), ToolTipIcon.Error));
         BuildTray();
         if (_clipboard is not null)
         {
@@ -101,7 +107,9 @@ internal sealed class Shell : ApplicationContext
         _main.ShowUpdate(check, portable);
         if (_notifiedVersion == check.Manifest!.Version) return;
         _notifiedVersion = check.Manifest.Version;
-        _tray.ShowBalloonTip(5000, "Update available", $"Download Speed Manager {check.Manifest.Version} is ready to install.", ToolTipIcon.Info);
+        // With a window of the app active, the bar's own sentence is the notice; a balloon would say it twice.
+        if (Form.ActiveForm is null && !Headless)
+            _tray.ShowBalloonTip(5000, "Update available", $"Download Speed Manager {check.Manifest.Version} is ready to install.", ToolTipIcon.Info);
     }
 
     /// <summary>"Update" from the browser extension or --update: check now and install if there is something newer.</summary>
@@ -437,14 +445,29 @@ internal sealed class Shell : ApplicationContext
         {
             ShowProgress(item);
         }
+        // A failure changes one word in the list and opens no window. Say it, once, unless the download was added to be quiet.
+        // These calls arrive late: two changes in a row can both find the download already failed. Tell each failure once.
+        if (item.Status != DownloadStatus.Error) _failedTold.Remove(item.Id);
+        else if (_failedTold.Add(item.Id) && !_quiet.Contains(item.Id)) _failed.Add(item.DisplayName, item.Error ?? "");
     }
 
     private void OnItemCompleted(DownloadItem item)
     {
         if (_progress.TryGetValue(item.Id, out var form) && form.CloseWhenDone) CloseProgress(item);
         if (_quiet.Remove(item.Id)) return;
-        if (Settings.ShowCompletionDialog) new CompletedForm(this, item).Show();
-        else _tray.ShowBalloonTip(4000, "Download complete", item.DisplayName, ToolTipIcon.Info);
+        if (Settings.ShowCompletionDialog) new CompletedForm(this, item).Show(); // the dialog says it
+        else _finished.Add(item.DisplayName);
+    }
+
+    /// <summary>
+    /// One notice, by one route. While a window of the app is active the screen reader is told directly and nothing pops up:
+    /// the list already shows it. Otherwise Windows shows a notification, which screen readers read by themselves.
+    /// </summary>
+    private void Notice((string Title, string Text) notice, ToolTipIcon icon)
+    {
+        Noticed?.Invoke(notice.Title, notice.Text);
+        if (Form.ActiveForm is not null) Announcer.Say($"{notice.Title}: {notice.Text}", important: true);
+        else if (!Headless) _tray.ShowBalloonTip(4000, notice.Title, notice.Text, icon);
     }
 
     private void BuildTray()
@@ -502,6 +525,8 @@ internal sealed class Shell : ApplicationContext
             _trayTimer.Dispose();
             _updateTimer.Dispose();
             _clipboard?.Dispose();
+            _finished.Dispose();
+            _failed.Dispose();
         }
         base.Dispose(disposing);
     }

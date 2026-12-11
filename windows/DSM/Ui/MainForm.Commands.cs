@@ -97,7 +97,20 @@ internal sealed partial class MainForm
             Button("Options", Glyphs.Settings, (_, _) => _shell.ShowOptions()),
         ]);
 
-        _search.TextChanged += (_, _) => MarkDirty();
+        _search.TextChanged += (_, _) =>
+        {
+            MarkDirty();
+            _searchSettled.Stop();
+            _searchSettled.Start();
+        };
+        // Once the typing stops, say how many downloads match: the list changes without the focus moving.
+        _searchSettled.Tick += (_, _) =>
+        {
+            _searchSettled.Stop();
+            if (_search.Text.Trim().Length == 0) return;
+            var count = _list.Items.Count;
+            Announcer.Say(count == 0 ? "No downloads match" : count == 1 ? "1 download matches" : $"{count} downloads match");
+        };
         _search.ResultsRequested += (_, _) =>
         {
             _list.Focus();
@@ -241,14 +254,21 @@ internal sealed partial class MainForm
 
     private void ResumeSelected()
     {
-        foreach (var d in Selected().Where(d => d.Status != DownloadStatus.Completed && !d.IsRunning)) _shell.Queue.Resume(d);
+        var items = Selected().Where(d => d.Status != DownloadStatus.Completed && !d.IsRunning).ToList();
+        foreach (var d in items) _shell.Queue.Resume(d);
+        if (items.Count > 0) Announcer.Say(items.Count == 1 ? $"Resumed {items[0].DisplayName}" : $"Resumed {items.Count} downloads");
     }
+
+    /// <summary>"Paused holiday.mp4", "Deleted 3 downloads": what a command did, for the screen reader.</summary>
+    private static string Did(string verb, IReadOnlyList<DownloadItem> items) =>
+        items.Count == 1 ? $"{verb} {items[0].DisplayName}" : $"{verb} {items.Count} downloads";
 
     private async void PauseSelected()
     {
         // Pausing a download that isn't running does nothing, so only the running ones are asked.
         var items = Selected().Where(d => d.IsRunning || d.Status == DownloadStatus.Queued).ToList();
         await Task.WhenAll(items.Select(d => d.PauseAsync()));
+        if (items.Count > 0) Announcer.Say(Did("Paused", items));
     }
 
     /// <summary>Space: pause what is running in the selection; if nothing is, resume what can be resumed.</summary>
@@ -281,6 +301,7 @@ internal sealed partial class MainForm
             await _shell.Queue.RemoveAsync(d, alsoFiles.Checked);
         }
         KeepFocusAt(at);
+        Announcer.Say(Did("Deleted", items));
     }
 
     /// <summary>After rows went away: the row that took the place of the focused one gets the focus, so the list doesn't lose it.</summary>
@@ -296,7 +317,9 @@ internal sealed partial class MainForm
 
     private void RemoveCompleted()
     {
-        foreach (var d in _shell.Queue.Items.Where(d => d.Status == DownloadStatus.Completed)) _ = _shell.Queue.RemoveAsync(d, deleteFile: false);
+        var finished = _shell.Queue.Items.Where(d => d.Status == DownloadStatus.Completed).ToList();
+        foreach (var d in finished) _ = _shell.Queue.RemoveAsync(d, deleteFile: false);
+        if (finished.Count > 0) Announcer.Say(finished.Count == 1 ? "Cleared 1 finished download" : $"Cleared {finished.Count} finished downloads");
     }
 
     private void OpenSelected()
@@ -316,7 +339,9 @@ internal sealed partial class MainForm
 
     private void CopyLink()
     {
-        if (Selected().FirstOrDefault() is { } d) _shell.CopyToClipboard(d.Url);
+        if (Selected().FirstOrDefault() is not { } d) return;
+        _shell.CopyToClipboard(d.Url);
+        Announcer.Say("Link copied");
     }
 
     private void ShowSelectedProgress()

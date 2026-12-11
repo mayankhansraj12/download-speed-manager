@@ -26,6 +26,7 @@ internal sealed partial class MainForm : Form
     private readonly ContextMenuStrip _rowMenu = new();
     private readonly UpdateBar _updateBar = new();
     private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 500 };
+    private readonly System.Windows.Forms.Timer _searchSettled = new() { Interval = 800 }; // the search result is said once the typing stops
     private readonly Dictionary<string, ListViewItem> _rows = [];
     private readonly Dictionary<string, string> _navLabels = []; // what each sidebar row shows; its Text is what a screen reader reads
     private readonly List<ToolStripItem> _needsSelection = [];

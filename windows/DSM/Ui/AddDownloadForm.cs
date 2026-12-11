@@ -19,6 +19,7 @@ internal sealed class AddDownloadForm : Form
     private readonly PictureBox _icon = new() { SizeMode = PictureBoxSizeMode.CenterImage };
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 600 };
     private readonly System.Windows.Forms.Timer _folderDebounce = new() { Interval = 600 };
+    private readonly System.Windows.Forms.Timer _tell = new() { Interval = 700 }; // the result of a link check is said once it has settled
     private CancellationTokenSource? _probe;
     private (string Text, Color Color, long? Size)? _checked; // what the last successful link check found
     private int _spaceAsked;
@@ -101,6 +102,7 @@ internal sealed class AddDownloadForm : Form
         _folderDebounce.Tick += (_, _) => { _folderDebounce.Stop(); _ = ShowSpaceAsync(); };
         _category.SelectedIndexChanged += (_, _) => { if (!_folderEdited) SetFolder(_settings.FolderFor((string)_category.SelectedItem!)); };
         _debounce.Tick += (_, _) => { _debounce.Stop(); _ = CheckLinkAsync(); };
+        _tell.Tick += (_, _) => Tell();
         Shown += (_, _) =>
         {
             TopMost = true; // links from the browser or clipboard should not open behind other windows
@@ -114,13 +116,14 @@ internal sealed class AddDownloadForm : Form
             _probe?.Cancel();
             _debounce.Dispose();
             _folderDebounce.Dispose();
+            _tell.Dispose();
         };
     }
 
     /// <summary>The request to add, set when the user presses Start download or Download later.</summary>
     public AddRequest? Result { get; private set; }
 
-    private async Task CheckLinkAsync()
+    internal async Task CheckLinkAsync()
     {
         _probe?.Cancel();
         _checked = null;
@@ -188,9 +191,23 @@ internal sealed class AddDownloadForm : Form
     /// <summary>Status line under the address: green fine, yellow limitation, red problem, grey neutral.</summary>
     private void ShowInfo(string text, Color color)
     {
+        var changed = _info.Text != text;
         _info.Text = text;
         _info.ForeColor = color;
         Describe();
+        // The line changes without the focus moving, and twice in a row (the link's details, then the free space):
+        // say where it ends up, once, and never "Checking…".
+        if (!changed || color == Theme.Muted) return;
+        _tell.Stop();
+        _tell.Start();
+    }
+
+    private void Tell()
+    {
+        _tell.Stop();
+        if (!Visible || _info.ForeColor == Theme.Muted) return;
+        var text = _info.Text.Replace("  ·  ", ", ");
+        Announcer.Say(_space.Visible ? $"{text}. {_space.Text}" : text, important: _space.Visible || _info.ForeColor == Theme.DangerText);
     }
 
     /// <summary>What a screen reader reads with the address field: the lines under it.</summary>
@@ -205,7 +222,10 @@ internal sealed class AddDownloadForm : Form
         _nameNote.Text = risk == NameRisk.None ? "" : Http.DescribeRisk(name) ?? "";
         _nameNote.ForeColor = risk == NameRisk.Disguised ? Theme.DangerText : Theme.WarningText;
         _nameNote.Visible = risk != NameRisk.None;
+        var said = _name.AccessibleDescription;
         _name.AccessibleDescription = _nameNote.Visible ? _nameNote.Text : null; // read with the name field
+        // A warning that appears while the dialog is open is said; one that was there from the start is read with the field.
+        if (Visible && _nameNote.Visible && said != _nameNote.Text) Announcer.Say(_nameNote.Text, important: true);
     }
 
     private void SetName(string name)

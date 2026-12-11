@@ -119,6 +119,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Tab goes through every window in the order it is read", TabOrders),
     ("the update bar is in the Tab order, left to right", UpdateBarTabOrder),
     ("every letter is used once per window", AltLetters),
+    ("one notice when downloads end, none while they run", Notices),
+    ("the update bar says each thing once", UpdateBarSaysOnce),
+    ("a link check is said once", LinkCheckSaidOnce),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -2623,8 +2626,12 @@ static void ShowOffScreen(Form form)
     form.StartPosition = FormStartPosition.Manual;
     form.Location = new Point(-20000, -20000);
     form.ShowInTaskbar = false;
+    var context = SynchronizationContext.Current;
     ShowWindow(form.Handle, 4); // SW_SHOWNOACTIVATE
     Application.DoEvents();
+    // DoEvents takes the thread's synchronization context away when it ends: put it back, or the test's next await
+    // would continue on a pool thread and touch the windows from there.
+    SynchronizationContext.SetSynchronizationContext(context);
 
     [DllImport("user32.dll")]
     static extern bool ShowWindow(nint hwnd, int command);
@@ -2685,6 +2692,7 @@ static Task AccessibleValues() => OnUi(async (shell, queue, _) =>
     var main = shell.MainWindow;
     ShowOffScreen(main);
     await Task.Delay(700); // the window fills its list from a 500 ms timer
+    Check(!main.InvokeRequired, "the test continued off the window's thread");
     var tree = Only<TreeView>(main);
     var list = Only<ListView>(main);
 
@@ -2884,3 +2892,90 @@ static Task AltLetters() => OnUi((shell, queue, _) =>
     }
     return Task.CompletedTask;
 }, SampleList());
+
+static Task Notices()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    var server = new RangeServer(body) { DelayFor = _ => 5, Accepts = head => !head.Contains("/gone", StringComparison.Ordinal) };
+    return OnUi(async (shell, queue, _) =>
+    {
+        var said = new List<string>();
+        var noticed = new List<string>();
+        var (heard, shown, quiet) = (Announcer.Heard, Shell.Noticed, Digest.QuietMs);
+        Announcer.Heard = (text, _) => said.Add(text);
+        Shell.Noticed = (title, text) => noticed.Add($"{title}: {text}");
+        Digest.QuietMs = 1500;
+        try
+        {
+            queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: "one.bin"));
+            queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: "two.bin"));
+            queue.Add(new AddRequest(server.BaseUrl + "/gone", FileName: "gone.bin"));
+            await WaitUntil(() => queue.Items.All(i => i.Status is DownloadStatus.Completed or DownloadStatus.Error), "the downloads to end", seconds: 30);
+            await WaitUntil(() => noticed.Count >= 2, "the notices", seconds: 10);
+            await Task.Delay(Digest.QuietMs + 500); // nothing more may follow
+            Check(noticed.Count == 2, $"{noticed.Count} notices: {string.Join(" / ", noticed)}");
+            Check(noticed.Contains("2 downloads complete: one.bin, two.bin") || noticed.Contains("2 downloads complete: two.bin, one.bin"), string.Join(" / ", noticed));
+            Check(noticed.Any(n => n.StartsWith("Download failed: gone.bin. ", StringComparison.Ordinal) && n.Contains("403")), string.Join(" / ", noticed));
+            Check(said.Count == 0, $"said while no window was active: {string.Join(" / ", said)}"); // and never a percentage
+        }
+        finally
+        {
+            (Announcer.Heard, Shell.Noticed, Digest.QuietMs) = (heard, shown, quiet);
+            server.Dispose();
+        }
+    });
+}
+
+static Task UpdateBarSaysOnce() => OnUi((shell, _, _) =>
+{
+    var said = new List<string>();
+    var heard = Announcer.Heard;
+    Announcer.Heard = (text, _) => said.Add(text);
+    try
+    {
+        var main = shell.MainWindow;
+        main.ShowUpdate(new UpdateCheck(UpdateState.Available, new UpdateManifest { Version = "1.6.0" }), portable: false);
+        Check(said.Count == 1 && said[0].StartsWith("Version 1.6.0 is available.", StringComparison.Ordinal) && said[0].EndsWith("Press F6 to move to the update bar.", StringComparison.Ordinal),
+            string.Join(" / ", said));
+        main.ShowUpdateProgress("Downloading the update… 41%");
+        main.ShowUpdateProgress("Downloading the update… 42%");
+        Check(said.Count == 2 && said[1] == "Downloading the update…", string.Join(" / ", said)); // once, and never the number
+        main.ShowUpdateError("The update couldn't be installed: the disk is full.");
+        main.ShowUpdateError("The update couldn't be installed: the disk is full.");
+        Check(said.Count == 3 && said[2] == "The update couldn't be installed: the disk is full.", string.Join(" / ", said));
+    }
+    finally
+    {
+        Announcer.Heard = heard;
+    }
+    return Task.CompletedTask;
+});
+
+static Task LinkCheckSaidOnce()
+{
+    var server = new RangeServer(RandomNumberGenerator.GetBytes(MB));
+    return OnUi(async (shell, _, _) =>
+    {
+        var said = new List<string>();
+        var (heard, free) = (Announcer.Heard, DiskSpace.FreeOverride);
+        Announcer.Heard = (text, _) => said.Add(text);
+        DiskSpace.FreeOverride = _ => 120L * 1024 * MB; // so the line gains its free-space part, as it does on a real drive
+        try
+        {
+            var form = new AddDownloadForm(shell.Settings, new AddRequest(server.BaseUrl + "/file"), shell.AppIcon);
+            ShowOffScreen(form); // Shown isn't raised this way, so the test starts the check itself
+            await form.CheckLinkAsync();
+            await WaitUntil(() => said.Count > 0, "the result of the link check", seconds: 5);
+            Check(!form.InvokeRequired, "the test continued off the window's thread");
+            await Task.Delay(1000); // nothing more may follow
+            Check(said.Count == 1 && said[0].Contains("resume supported", StringComparison.Ordinal) && said[0].Contains(" free on ", StringComparison.Ordinal),
+                $"{said.Count} sentences: {string.Join(" / ", said)}");
+            form.Close();
+        }
+        finally
+        {
+            (Announcer.Heard, DiskSpace.FreeOverride) = (heard, free);
+            server.Dispose();
+        }
+    });
+}

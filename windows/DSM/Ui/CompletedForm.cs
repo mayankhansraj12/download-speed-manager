@@ -72,6 +72,9 @@ internal sealed class CompletedForm : Form
             TopMost = true;
             Activate();
             TopMost = false;
+            // A screen reader reads the title and the focused button; the name, size and any warning are plain text it would skip.
+            Announcer.Say(string.Join(" ", new[] { $"Download complete: {item.DisplayName}.", details.Text + ".", Http.DescribeRisk(item.DisplayName) }
+                .Where(s => s is not null)), important: true);
         };
         FormClosed += (_, _) =>
         {

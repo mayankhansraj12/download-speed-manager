@@ -48,6 +48,9 @@ internal static class Program
         if (capture >= 0 && capture + 1 < args.Length) Capture.Schedule(shell, args[capture + 1]);
         var frames = Array.IndexOf(args, "--capture-frames");
         if (frames >= 0 && frames + 1 < args.Length) Capture.ScheduleFrames(shell, args[frames + 1]);
+        // Checking the update bar by hand (it has no feed in a test copy): DSM_SHOW_UPDATE=1.6.0 shows it for a made-up version.
+        if (Environment.GetEnvironmentVariable("DSM_SHOW_UPDATE") is { Length: > 0 } version)
+            shell.Post(() => shell.MainWindow.ShowUpdate(new Updates.UpdateCheck(Updates.UpdateState.Available, new Updates.UpdateManifest { Version = version }), portable: false));
 #endif
         Application.Run(shell);
         return 0;

@@ -33,6 +33,9 @@ jobs:
       - name: Check the release tool builds
         run: dotnet build windows/tools/ReleaseTool/ReleaseTool.csproj -c Release -nologo
 
+      - name: Check the accessibility reading tool builds
+        run: dotnet build windows/tools/UiaDump/UiaDump.csproj -c Release -nologo
+
       - name: Build installer, portable zip and extension
         shell: pwsh
         run: ./windows/build.ps1 -Version "0.0.${{ github.run_number }}" -SkipTests

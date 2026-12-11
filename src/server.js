@@ -142,9 +142,19 @@ export async function startServer({
       return;
     }
 
-    const match = /^\/api\/downloads\/([\w-]+)(?:\/(pause|resume|cancel))?$/.exec(pathname);
+    const match = /^\/api\/downloads\/([\w-]+)(?:\/(pause|resume|cancel|address))?$/.exec(pathname);
     if (match) {
       const [, id, action] = match;
+      if (req.method === "POST" && action === "address") {
+        const body = await readJson(req);
+        if (typeof body.url !== "string") throw Object.assign(httpError(400, "Missing url"), { reason: "bad-url" });
+        const { download, check } = await manager.rebind(id, {
+          url: body.url,
+          headers: { ...(body.headers ?? {}), cookie: body.cookies, referer: body.referrer, "user-agent": body.userAgent },
+          resume: body.resume !== false,
+        });
+        return send(res, 200, { ...download.toJSON(), check });
+      }
       if (req.method === "POST" && action === "pause") {
         await manager.pause(id);
         return send(res, 200, manager.get(id).toJSON());
@@ -169,7 +179,8 @@ export async function startServer({
     handle(req, res).catch((err) => {
       const status = err.status ?? (err.code === "ERR_INVALID_URL" ? 400 : 500);
       if (status === 500) console.error("[dsm]", err);
-      if (!res.headersSent) send(res, status, { error: err.message });
+      // `reason` says which rule refused a new address or a restart, for the page to act on.
+      if (!res.headersSent) send(res, status, err.reason ? { error: err.message, reason: err.reason } : { error: err.message });
       else res.end();
     });
   });

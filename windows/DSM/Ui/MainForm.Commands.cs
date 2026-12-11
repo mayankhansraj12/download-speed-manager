@@ -43,6 +43,7 @@ internal sealed partial class MainForm
             NeedsUnfinished(Item("&Start at…", Glyphs.Clock, (_, _) => StartSelectedAt())),
             NeedsUnfinished(Item("Refresh &address…", Glyphs.Link, (_, _) => RefreshSelected())),
             NeedsUnfinished(Item("Restart from the &beginning…", Glyphs.Download, (_, _) => RestartSelected())),
+            NeedsSelection(Item("Chec&ksum…", Glyphs.Check, (_, _) => ShowSelectedChecksum())),
             new ToolStripSeparator(),
             NeedsSelection(Item("Sho&w progress", Glyphs.Speed, (_, _) => ShowSelectedProgress())),
             NeedsSelection(Item("Proper&ties", Glyphs.Info, (_, _) => ShowSelectedProperties(), keyText: "Alt+Enter")),
@@ -201,6 +202,7 @@ internal sealed partial class MainForm
             NeedsUnfinished(Item("Start at…", Glyphs.Clock, (_, _) => StartSelectedAt())),
             NeedsUnfinished(Item("Refresh address…", Glyphs.Link, (_, _) => RefreshSelected())),
             NeedsUnfinished(Item("Restart from the beginning…", Glyphs.Download, (_, _) => RestartSelected())),
+            Item("Checksum…", Glyphs.Check, (_, _) => ShowSelectedChecksum()),
             Item("Show progress", Glyphs.Speed, (_, _) => ShowSelectedProgress()),
             Item("Properties", Glyphs.Info, (_, _) => ShowSelectedProperties()),
         ]);
@@ -427,6 +429,11 @@ internal sealed partial class MainForm
         if (TaskDialog.ShowDialog(this, page) != restart) return;
         foreach (var d in items) await _shell.Queue.RestartAsync(d);
         Announcer.Say(Did("Restarted", items));
+    }
+
+    private void ShowSelectedChecksum()
+    {
+        if (Selected().FirstOrDefault() is { } d) _shell.ShowChecksum(d);
     }
 
     private void ShowSelectedProperties()

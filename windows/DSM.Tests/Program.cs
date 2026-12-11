@@ -2748,7 +2748,7 @@ static Task PropertiesWindow() => OnUi((shell, queue, _) =>
     var stops = TabStops(properties);
     Console.WriteLine("      Properties, Tab: " + string.Join(" > ", stops));
     Check(stops.Take(fields.Count).SequenceEqual(fields.Select(f => f.AccessibilityObject.Name!)), "Tab goes through the fields top to bottom");
-    Check(stops.Skip(fields.Count).SequenceEqual(["Refresh address…", "Copy address", "Open folder", "Show progress", "Close"]), "then the buttons, left to right");
+    Check(stops.Skip(fields.Count).SequenceEqual(["Refresh address…", "Copy address", "Checksum…", "Open folder", "Show progress", "Close"]), "then the buttons, left to right");
     properties.Close();
 
     return Task.CompletedTask;
@@ -6256,6 +6256,9 @@ static Task ChecksumShown()
         var list = Only<ListView>(main);
         var row = list.Items.Cast<ListViewItem>().Single(r => r.Text == "mismatch.zip");
         Check(row.SubItems[5].Text == "Checksum doesn't match" && row.ToolTipText.StartsWith(said[1], StringComparison.Ordinal), $"{row.SubItems[5].Text} / {row.ToolTipText}");
+        Check(MenuItem(main, "Chec&ksum…") is { } item && !item.Enabled, "Checksum… with nothing selected");
+        row.Selected = true;
+        Check(MenuItem(main, "Chec&ksum…").Enabled, "Checksum… with a download selected");
     }, ChecksumList(@"C:\Downloads", sha));
 }
 

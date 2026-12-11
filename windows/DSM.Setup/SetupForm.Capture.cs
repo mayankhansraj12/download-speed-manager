@@ -33,7 +33,7 @@ internal sealed partial class SetupForm
             }
             else if (page == Failed)
             {
-                var file = Path.Combine(_options.Folder ?? Installer.DefaultFolder, _uninstall ? Installer.UninstallerExe : Installer.AppExe);
+                var file = Path.Join(_options.Folder ?? Installer.DefaultFolder, _uninstall ? Installer.UninstallerExe : Installer.AppExe);
                 _error = $"The process cannot access the file '{file}' because it is being used by another process.";
                 ShowStep(last);
             }
@@ -43,7 +43,7 @@ internal sealed partial class SetupForm
                 ShowStep(page);
             }
             await Task.Delay(500);
-            Save(Path.Combine(folder, $"{prefix}-{++index}.png"));
+            Save(Path.Join(folder, $"{prefix}-{++index}.png"));
         }
         _busy = false;
         Close();

@@ -452,7 +452,7 @@ internal sealed partial class SetupForm : Form
             var chosen = dialog.SelectedPath;
             _folder.Text = Path.GetFileName(chosen).Equals(Installer.AppName, StringComparison.OrdinalIgnoreCase)
                 ? chosen
-                : Path.Combine(chosen, Installer.AppName);
+                : Path.Join(chosen, Installer.AppName);
         }
     }
 

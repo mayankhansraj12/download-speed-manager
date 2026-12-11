@@ -156,6 +156,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a test copy never sleeps, hibernates or shuts down the PC", TestCopyLeavesPowerAlone),
     ("the wake timer: asked for only when it should be", WakeTimerRules),
     ("the schedule is saved with the settings, and old settings still load", ScheduleSettingsFile),
+    ("schedule arithmetic: starts, stops and days", ScheduleMath),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4072,6 +4073,46 @@ static Task ScheduleSettingsFile() => WithTemp(dir =>
     Check(typed is { StartEnabled: true, Days: Days.Weekend } && typed.StartTime == new TimeOnly(1, 0), "typed by hand");
     return Task.CompletedTask;
 });
+
+static Task ScheduleMath()
+{
+    Check(At(14, 0).DayOfWeek == DayOfWeek.Monday, "the 14th of December 2026 is a Monday");
+    var s = new ScheduleSettings { StartEnabled = true, StartTime = new(1, 0), StopEnabled = true, StopTime = new(7, 0) };
+    Check(Schedule.StartDue(s, At(14, 0, 59, 59)) == At(13, 1), "before today's start, the latest is yesterday's");
+    Check(Schedule.StartDue(s, At(14, 1)) == At(14, 1), "at the start");
+    Check(Schedule.StopFor(s, At(14, 1)) == At(14, 7), "the stop of a start");
+    Check(Schedule.StopDue(s, At(14, 6, 59)) == At(13, 7) && Schedule.StopDue(s, At(14, 7)) == At(14, 7), "the latest stop");
+    Check(Schedule.NextStart(s, At(14, 1)) == At(15, 1) && Schedule.NextStart(s, At(14, 0, 59)) == At(14, 1), "the next start");
+    Check(Schedule.NextStop(s, At(14, 3)) == At(14, 7) && Schedule.NextStop(s, At(14, 8)) == At(15, 7), "the next stop");
+
+    // Past midnight, on weekdays: a stop follows its start into the next day.
+    var night = new ScheduleSettings { StartEnabled = true, StartTime = new(23, 0), StopEnabled = true, StopTime = new(6, 0), Days = Days.Weekdays };
+    Check(Schedule.StopFor(night, At(18, 23)) == At(19, 6), "Friday's start stops on Saturday");
+    Check(Schedule.StartDue(night, At(20, 12)) == At(18, 23), "on Sunday the latest start was Friday's");
+    Check(Schedule.StopDue(night, At(19, 5)) == At(18, 6), "Saturday 05:00: the latest stop was Friday morning's");
+    Check(Schedule.StopDue(night, At(19, 6)) == At(19, 6), "Saturday 06:00 is a stop");
+    Check(Schedule.StopDue(night, At(21, 7)) == At(19, 6), "no stop on Sunday or Monday morning");
+    Check(Schedule.NextStart(night, At(19, 0)) == At(21, 23), "after Friday comes Monday");
+    Check(Schedule.NextStop(night, At(19, 0)) == At(19, 6) && Schedule.NextStop(night, At(19, 7)) == At(22, 6), "the next stop past midnight");
+
+    var stopOnly = new ScheduleSettings { StopEnabled = true, StopTime = new(7, 0), Days = Days.Monday };
+    Check(Schedule.StartDue(stopOnly, At(14, 12)) is null && Schedule.StopDue(stopOnly, At(14, 12)) == At(14, 7), "a stop without a start has the days to itself");
+    Check(Schedule.NextStop(stopOnly, At(14, 12)) == At(21, 7) && Schedule.NextStart(stopOnly, At(14, 12)) is null, "the next Monday");
+
+    var once = new ScheduleSettings { StartEnabled = true, StartTime = new(1, 0), OnceOn = new DateOnly(2026, 12, 15) };
+    Check(Schedule.StartDue(once, At(15, 0, 59)) is null && Schedule.StartDue(once, At(20, 0)) == At(15, 1), "once: due from its time on, on no other day");
+    Check(Schedule.NextStart(once, At(14, 0)) == At(15, 1) && Schedule.NextStart(once, At(15, 1)) is null, "once: nothing after it");
+    Check(Schedule.NextTime(new(1, 0), At(14, 0, 30)) == At(14, 1) && Schedule.NextTime(new(1, 0), At(14, 1)) == At(15, 1), "a time alone means today if it is still ahead, else tomorrow");
+
+    Check(Schedule.StartDue(new ScheduleSettings { StartEnabled = true, Days = Days.None }, At(14, 12)) is null, "no day chosen");
+    Check(Schedule.StartDue(new ScheduleSettings(), At(14, 12)) is null && Schedule.StopDue(new ScheduleSettings(), At(14, 12)) is null, "nothing ticked");
+
+    Check(Schedule.Describe(At(14, 1), At(14, 0)) == $"{At(14, 1):t}" && Schedule.Describe(At(15, 1), At(14, 2)) == $"tomorrow {At(15, 1):t}", "today and tomorrow");
+    Check(Schedule.Describe(At(18, 1), At(14, 2)) == $"{At(18, 1):ddd} {At(18, 1):t}" && Schedule.Describe(At(28, 1), At(14, 2)).Contains("28", StringComparison.Ordinal), "later days");
+    Check(Schedule.Describe(Days.All) == "every day" && Schedule.Describe(Days.Weekdays) == "Monday to Friday" && Schedule.Describe(Days.Weekend) == "Saturday and Sunday", "the usual sets of days");
+    Check(Schedule.Describe(Days.Monday | Days.Wednesday | Days.Sunday) == "Mon, Wed, Sun" && Schedule.Describe(Days.Monday | Days.Sunday, DayOfWeek.Sunday) == "Sun, Mon", "chosen days, from the first day of the week");
+    return Task.CompletedTask;
+}
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

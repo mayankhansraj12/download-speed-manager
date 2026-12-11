@@ -179,7 +179,7 @@ export async function startServer({
         await manager.cancel(id);
         return send(res, 200, manager.get(id).toJSON());
       }
-      if (req.method === "PATCH" && !action) return send(res, 200, manager.configure(id, await readJson(req)).toJSON());
+      if (req.method === "PATCH" && !action) return send(res, 200, (await manager.configure(id, await readJson(req))).toJSON());
       if (req.method === "DELETE" && !action) {
         await manager.remove(id, { deleteFile: searchParams.get("deleteFile") === "1" });
         return send(res, 204);

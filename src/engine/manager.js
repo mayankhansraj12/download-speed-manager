@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Download, parseLink, withoutSecrets } from "./download.js";
 import { limitAt, normalizeSchedule, stamp, startDue, stopDue, stopFor, unstamp, wallClock } from "./schedule.js";
 import { Throttle } from "./throttle.js";
+import { parseChecksum } from "./checksum.js";
 
 const ACTIVE = new Set(["connecting", "downloading"]);
 // A clock that went back by more than this was wrong: what was dealt with "later than now" is forgotten. Less is a
@@ -105,7 +106,9 @@ export class DownloadManager extends EventEmitter {
     return this.#downloads.get(id) ?? null;
   }
 
-  add({ url, fileName, dir, connections, speedLimit, headers, start = true } = {}) {
+  add({ url, fileName, dir, connections, speedLimit, headers, checksum, start = true } = {}) {
+    const expected = parseChecksum(checksum);
+    if (expected.problem) throw badRequest(expected.problem);
     let parsed;
     try {
       parsed = new URL(url);
@@ -121,6 +124,8 @@ export class DownloadManager extends EventEmitter {
         connections: connections ?? this.settings.connections,
         speedLimit,
         headers: pickHeaders(headers),
+        checksum: expected.checksum,
+        checksumFrom: "you",
         status: start ? "queued" : "paused",
       },
       { globalThrottle: this.throttle },
@@ -272,8 +277,13 @@ export class DownloadManager extends EventEmitter {
     if (changed) this.#persist();
   }
 
-  configure(id, { connections, speedLimit } = {}) {
+  async configure(id, { connections, speedLimit, checksum } = {}) {
     const download = this.#require(id);
+    if (checksum !== undefined) {
+      const expected = parseChecksum(checksum); // "" or null takes it back
+      if (expected.problem) throw badRequest(expected.problem);
+      await download.expect(expected.checksum);
+    }
     if (connections !== undefined) download.setConnections(connections);
     if (speedLimit !== undefined) download.setSpeedLimit(Math.max(0, Number(speedLimit) || 0));
     this.#persist();
@@ -301,9 +311,18 @@ export class DownloadManager extends EventEmitter {
     return { ...s };
   }
 
+  /** Hash a finished download's file and compare it with its checksum. Answers at once; the list shows the progress. */
+  verify(id) {
+    const download = this.#require(id);
+    if (download.status !== "completed") throw Object.assign(new Error("Only a finished download can be checked"), { status: 409 });
+    download.checkNow().catch((err) => this.emit("warning", err));
+    return download;
+  }
+
   /** Pause everything that is running, start nothing new, and write the list to disk. */
   async shutdown() {
     this.#closing = true; // #pump starts nothing from here on; queued downloads stay queued
+    for (const d of this.#downloads.values()) d.stopChecking(); // a check asked for by hand ends with the app
     await Promise.all([...this.#downloads.values()].filter((d) => d.isRunning).map((d) => d.pause()));
     await this.flush();
   }
@@ -341,6 +360,11 @@ export class DownloadManager extends EventEmitter {
       this.#pump();
       this.emit("change", download);
     });
+    download.on("details", () => {
+      this.#persist();
+      this.#pump(); // a download that is only being checked no longer takes a place
+      this.emit("change", download);
+    });
     download.on("warning", (err) => this.emit("warning", err));
   }
 
@@ -362,7 +386,7 @@ export class DownloadManager extends EventEmitter {
       do {
         this.#pumpAgain = false;
         const all = [...this.#downloads.values()];
-        let running = all.filter((d) => ACTIVE.has(d.status)).length;
+        let running = all.filter((d) => ACTIVE.has(d.status) && !d.verifying).length;
         for (const d of all) {
           if (running >= this.settings.maxConcurrent) break;
           if (d.status === "queued" && !d.isRunning) {

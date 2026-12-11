@@ -1,6 +1,6 @@
 // One download: probe, segmented (or single-stream) transfer, pause/resume, crash-safe progress.
 import { EventEmitter, setMaxListeners } from "node:events";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import * as fsp from "node:fs/promises"; // a namespace import: a Node without statfs must still load this module
 import { join } from "node:path";
@@ -169,6 +169,7 @@ export class Download extends EventEmitter {
   #poke = null; // ends the current sleep of a wait
   #poked = false; // a nudge arrived while no wait was sleeping
   #finishing = false; // the transfer is done: no more resume saves
+  #inline = null; // what a single-connection transfer hashed while it wrote
   #check = null; // a check of the finished file, asked for later
   #checkStop = null;
   #verifyDone = 0;
@@ -386,10 +387,16 @@ export class Download extends EventEmitter {
    * download: a mismatch is a result the list shows, and a check that can't be made, or is stopped, leaves "not checked".
    */
   async #verifyFinished(signal) {
-    if (!this.expected) return;
+    const inline = this.#inline;
+    this.#inline = null;
+    if (!this.expected) {
+      if (inline) this.hashes = inline; // hashed for free while it was written: kept for showing
+      return;
+    }
     this.#phase(true);
     try {
-      this.hashes = await this.#hash(this.partPath, signal);
+      const [algorithm] = this.expected.split(":");
+      this.hashes = inline?.[algorithm] ? inline : await this.#hash(this.partPath, signal);
       this.verifyNote = null;
       this.verify = this.#compare();
     } catch (err) {
@@ -635,7 +642,7 @@ export class Download extends EventEmitter {
     this.#poked = false;
     this.#finishing = false;
     // A new run makes a new file: what was found about the old one no longer applies, nor what a server said about it.
-    [this.hashes, this.checked, this.verify, this.verifyNote] = [{}, null, null, null];
+    [this.hashes, this.checked, this.verify, this.verifyNote, this.#inline] = [{}, null, null, null, null];
     if (this.expectedFrom !== "you") this.expected = this.expectedFrom = this.expectedWhere = null;
     const ticker = setInterval(() => this.#tick(), 1000);
     try {
@@ -969,6 +976,8 @@ export class Download extends EventEmitter {
       try {
         this.received = 0;
         await fh.truncate(0).catch((err) => { throw Object.assign(err, { retryable: false, storage: true }); });
+        // One connection writes the file from its first byte to its last, in order: it is hashed on the way.
+        const hashers = this.#wanted().map((algorithm) => [algorithm, createHash(algorithm)]);
         const res = await request(this.url, { headers: this.headers, signal });
         try {
           if ((res.statusCode ?? 0) >= 400) throw new HttpError(res.statusCode, res.finalUrl);
@@ -979,6 +988,7 @@ export class Download extends EventEmitter {
             await this.limiter.take(chunk.length, signal);
             if (this.globalThrottle) await this.globalThrottle.take(chunk.length, signal);
             await this.#write(fh, chunk, this.received);
+            for (const [, hasher] of hashers) hasher.update(chunk);
             this.received += chunk.length;
             this.#windowBytes += chunk.length;
           }
@@ -987,6 +997,7 @@ export class Download extends EventEmitter {
         }
         if (this.size !== null && this.received < this.size) throw fail("Connection closed before the file finished", true);
         this.size = this.received;
+        this.#inline = Object.fromEntries(hashers.map(([algorithm, hasher]) => [algorithm, hasher.digest("hex")]));
         return;
       } catch (err) {
         if (signal.aborted || !isRetryable(err)) throw err;

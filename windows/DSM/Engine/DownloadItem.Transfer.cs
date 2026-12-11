@@ -41,7 +41,9 @@ public sealed partial class DownloadItem
         try
         {
             SetStatus(DownloadStatus.Connecting);
-            var saved = FileName is null ? null : ReadSaved();
+            bool startOver;
+            lock (_sync) startOver = _startOver;
+            var saved = FileName is null || startOver ? null : ReadSaved();
             var info = await ProbeWithPatienceAsync(saved, ct);
             FinalUrl = info.FinalUri;
             Size = info.Size;
@@ -60,7 +62,7 @@ public sealed partial class DownloadItem
 
             List<Segment>? segments = null;
             var fresh = FileName is null;
-            if (!fresh && Resumable) segments = LoadSegments();
+            if (!fresh && Resumable && !startOver) segments = LoadSegments();
             // Before a name is claimed or a byte of the body is requested: will it fit?
             var onDisk = segments is null ? 0 : Segments.ReceivedBytes(segments);
             var needed = Size is not long size ? 0
@@ -72,7 +74,18 @@ public sealed partial class DownloadItem
             // Released when the run ends, whatever its result.
             using var promise = DiskSpace.Admit(Folder, Size, needed, this, () => _thin && Size is long s ? Math.Max(0, s - Received) : 0);
             if (fresh) FileName = ClaimName(Folder, Http.FitToFolder(Folder, name));
-            if (segments is null) PreparePartFile(PartPath, Resumable ? Size : null, Folder);
+            if (segments is null)
+            {
+                if (!fresh)
+                {
+                    // The old progress must never describe the new part file. The sidecar goes first, then what this object remembers.
+                    TryDelete(MetaPath);
+                    TryDelete(MetaPath + ".tmp");
+                    lock (_sync) _segments.Clear();
+                }
+                PreparePartFile(PartPath, Resumable ? Size : null, Folder);
+            }
+            lock (_sync) _startOver = false; // consumed once the old progress is really gone
             _thin = !Resumable || IsThin(PartPath);
 
             using (var file = File.OpenHandle(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous))
@@ -129,7 +142,11 @@ public sealed partial class DownloadItem
         {
             Checking = false;
             var stopped = ct.IsCancellationRequested;
-            if (!stopped) Error = Http.Describe(ex);
+            if (!stopped)
+            {
+                Error = Http.Describe(ex);
+                LinkExpired = IsLinkTrouble(ex);
+            }
             if (!stopped && SecretsUnreadable && ex is HttpStatusError { Status: 401 or 403 })
                 Error += ". The sign-in saved with this download can't be read on this PC or Windows account. Start it again from the browser.";
             // Discard before the status event, so every listener and the saved list see the reset values.

@@ -54,7 +54,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("adapts when the server caps connections (HTTP 429)", ConnectionCap),
     ("range replies are checked against the expected file", RangeChecks),
     ("a reply for a different file is never written", WrongTotalNeverWritten),
-    ("a file that changes on the server stops the download; resume starts over", FileChangesMidDownload),
+    ("a file that changes on the server stops the download; a restart downloads it as it is now", FileChangesMidDownload),
     ("one odd reply doesn't fail a download whose file is unchanged", OneOddReply),
     ("a server without ranges that changes its file is downloaded as it is now", NoRangesSizeChange),
     ("a connection that keeps failing doesn't fail the file while others work", FailingConnection),
@@ -114,6 +114,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("keep-awake rules", KeepAwakeRules),
     ("keep-awake follows the downloads", KeepAwakeFollowsDownloads),
     ("keep-awake with the real Windows request", KeepAwakeWithWindows),
+    ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
@@ -477,6 +478,7 @@ static async Task FileChangesMidDownload()
             Check(!File.Exists(Path.Combine(dir, "test file.bin")), $"{newLength}: no finished file");
 
             var again = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName));
+            again.StartOver();
             await again.StartAsync();
             Check(again.Status == DownloadStatus.Completed, $"{newLength}: resume: {again.Error}");
             Check(Same(bodyB, again.TargetPath!), $"{newLength}: resume must give the new file");
@@ -2583,6 +2585,60 @@ static async Task KeepAwakeWithWindows()
         KeepAwake.Set(false);
         KeepAwake.Apply = apply;
         KeepAwake.Reset();
+    }
+}
+
+// ---- 1.6.0: a new address for a download ------------------------------------------------------------
+
+/// <summary>8 MiB at 4 connections, paused with at least 2 MiB on disk.</summary>
+static async Task<DownloadItem> PausedWithProgress(RangeServer server, string dir, string path = "/file", Dictionary<string, string>? headers = null)
+{
+    var d = Tuned(new DownloadItem(new DownloadRecord { Url = server.BaseUrl + path, Folder = dir, Connections = 4, Headers = headers ?? [] }));
+    var run = d.StartAsync();
+    await WaitUntil(() => d.Received >= 2 * MB, "the first 2 MB");
+    await d.PauseAsync();
+    await run;
+    Check(d.Status == DownloadStatus.Paused && d.Received < 8 * MB, $"paused with progress: {d.Status}, {d.Received}");
+    return d;
+}
+
+static async Task ResumeAsksFirst()
+{
+    foreach (var variant in new[] { "another size", "another version", "no ranges any more" })
+    {
+        var bodyA = RandomNumberGenerator.GetBytes(8 * MB);
+        var bodyB = RandomNumberGenerator.GetBytes(variant == "another size" ? 6 * MB : 8 * MB);
+        var noRanges = false;
+        using var server = new RangeServer(bodyA)
+        {
+            DelayFor = _ => 25,
+            FaultFor = _ => noRanges ? RangeServer.Fault.IgnoreRange : RangeServer.Fault.None,
+        };
+        await WithTemp(async dir =>
+        {
+            var d = await PausedWithProgress(server, dir);
+            var segments = d.SnapshotSegments();
+            var part = Path.Combine(dir, "test file.bin.part");
+            if (variant == "no ranges any more") noRanges = true;
+            else server.ReplaceAfter(server.Requests, bodyB, "\"v2\"");
+
+            var again = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName));
+            await again.StartAsync();
+            var expect = variant == "no ranges any more" ? DownloadItem.NoResume : DownloadItem.AddressChanged;
+            Check(again.Status == DownloadStatus.Error && again.Error == expect && again.LinkExpired, $"{variant}: {again.Status}: {again.Error}");
+            CheckPart(bodyA, part, segments, variant + ": the part after the refused resume");
+
+            Check(again.StartOver(), variant + ": restart refused");
+            server.Down = true;
+            again.StartRetries = 0;
+            await again.StartAsync();
+            Check(again.Status == DownloadStatus.Error, $"{variant}: a restart with the server away: {again.Status}");
+            CheckPart(bodyA, part, segments, variant + ": the part after a restart that never began");
+            server.Down = false;
+            await again.StartAsync();
+            Check(again.Status == DownloadStatus.Completed, $"{variant}: after the restart: {again.Error}");
+            Check(Same(variant == "no ranges any more" ? bodyA : bodyB, again.TargetPath!), variant + ": the restart gives the file as it is now");
+        });
     }
 }
 

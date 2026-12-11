@@ -764,6 +764,9 @@ internal sealed class Shell : ApplicationContext
         var speed = new ToolStripMenuItem("Speed limit", Glyphs.Render(Glyphs.Speed, 16));
         speed.DropDownOpening += (_, _) => Dsm.Ui.MainForm.FillSpeedMenu(speed.DropDownItems, this);
         Dsm.Ui.MainForm.FillSpeedMenu(speed.DropDownItems, this);
+        var whenDone = new ToolStripMenuItem("When downloads finish", Glyphs.Render(Glyphs.Clock, 16));
+        whenDone.DropDownOpening += (_, _) => Dsm.Ui.MainForm.FillWhenDoneMenu(whenDone.DropDownItems, this);
+        Dsm.Ui.MainForm.FillWhenDoneMenu(whenDone.DropDownItems, this);
         menu.Items.AddRange(
         [
             open,
@@ -772,6 +775,7 @@ internal sealed class Shell : ApplicationContext
             new ToolStripMenuItem("Resume all", Glyphs.Render(Glyphs.Play, 16, Theme.Success), (_, _) => Queue.ResumeAll()),
             new ToolStripMenuItem("Pause all", Glyphs.Render(Glyphs.Pause, 16, Theme.Warning), async (_, _) => await Queue.PauseAllAsync()),
             speed,
+            whenDone,
             new ToolStripSeparator(),
             _trayInstall,
             new ToolStripMenuItem("Check for updates…", null, async (_, _) => await CheckForUpdatesNowAsync()),
@@ -794,8 +798,10 @@ internal sealed class Shell : ApplicationContext
         var active = items.Count(d => d.IsActive);
         var waiting = items.Count(d => d.IsActive && d.Waiting != WaitReason.None);
         var speed = items.Where(d => d.Status == DownloadStatus.Downloading).Sum(d => d.Speed);
+        var schedule = _scheduler.Status(); // "Next start tomorrow 01:00", when nothing is running
         var text = active > 0 && waiting == active ? $"{AppPaths.AppName}\n{Format.Waiting(items)}"
             : active > 0 ? $"{AppPaths.AppName}\n{active} active, {Format.Speed(speed, "0 B/s")}"
+            : schedule.Length > 0 ? $"{AppPaths.AppName}\n{schedule}"
             : AppPaths.AppName;
         if (_tray.Text != text) _tray.Text = text.Length > 127 ? text[..127] : text;
     }

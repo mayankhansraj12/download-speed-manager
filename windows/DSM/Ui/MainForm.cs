@@ -21,6 +21,8 @@ internal sealed partial class MainForm : Form
     private readonly SplitContainer _split = new();
     private readonly StatusStrip _status = new();
     private readonly ToolStripStatusLabel _countLabel = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+    private readonly ToolStripStatusLabel _scheduleLabel = new() { Visible = false };
+    private readonly ToolStripSeparator _scheduleSeparator = new() { Visible = false };
     private readonly ToolStripStatusLabel _speedLabel = new();
     private readonly ToolStripStatusLabel _limitLabel = new();
     private readonly ContextMenuStrip _rowMenu = new();
@@ -354,7 +356,8 @@ internal sealed partial class MainForm : Form
         _status.SizingGrip = true;
         _speedLabel.Image = Glyphs.Render(Glyphs.Download, 16, Glyphs.Accent);
         _limitLabel.Image = Glyphs.Render(Glyphs.Speed, 16);
-        _status.Items.AddRange([_countLabel, _speedLabel, new ToolStripSeparator(), _limitLabel]);
+        _scheduleLabel.Image = Glyphs.Render(Glyphs.Clock, 16);
+        _status.Items.AddRange([_countLabel, _scheduleLabel, _scheduleSeparator, _speedLabel, new ToolStripSeparator(), _limitLabel]);
     }
 
     /// <summary>
@@ -570,8 +573,13 @@ internal sealed partial class MainForm : Form
         var speedName = $"Download speed {_speedLabel.Text}";
         if (_speedLabel.AccessibleName != speedName) _speedLabel.AccessibleName = speedName;
         Tint(_speedLabel, Glyphs.Download, speed > 0 ? Theme.Success : null, speed > 0 ? Theme.SuccessText : null);
-        var limit = _shell.Settings.GlobalSpeedLimit;
-        _limitLabel.Text = limit > 0 ? $"Limit {Format.Limit(limit)}" : "No speed limit";
+        // What the schedule does next ("Next start tomorrow 01:00", "Scheduled downloads run until 07:00, then hibernate").
+        var schedule = _shell.Scheduler.Status();
+        if (_scheduleLabel.Text != schedule) _scheduleLabel.Text = schedule;
+        _scheduleLabel.Visible = _scheduleSeparator.Visible = schedule.Length > 0;
+        var limit = _shell.Queue.SpeedLimit;
+        var limitText = _shell.Queue.LimitIsScheduled ? Format.ScheduledLimit(_shell.Queue) : limit > 0 ? $"Limit {Format.Limit(limit)}" : "No speed limit";
+        if (_limitLabel.Text != limitText) _limitLabel.Text = limitText;
         Tint(_limitLabel, Glyphs.Speed, limit > 0 ? Theme.Warning : null, limit > 0 ? Theme.WarningText : null);
         var title = active > 0 && waiting == active ? $"{Format.Waiting(items)} – Download Speed Manager"
             : active > 0 ? $"{Format.Speed(speed, "0 B/s")} – Download Speed Manager"

@@ -78,10 +78,9 @@ async function main() {
   });
   download.on("progress", (d) => {
     const pct = d.size ? ((d.received / d.size) * 100).toFixed(1).padStart(5) : "  ?  ";
-    const { activeConnections, eta } = d.toJSON();
-    process.stdout.write(
-      `\r${pct}%  ${formatBytes(d.received)} / ${formatBytes(d.size)}  ${formatBytes(d.speed)}/s  ETA ${formatEta(eta)}  [${activeConnections} conn]   `,
-    );
+    const { activeConnections, eta, waiting } = d.toJSON();
+    const rate = waiting ? `Waiting for the ${waiting}…` : `${formatBytes(d.speed)}/s  ETA ${formatEta(eta)}  [${activeConnections} conn]`;
+    process.stdout.write(`\r${pct}%  ${formatBytes(d.received)} / ${formatBytes(d.size)}  ${rate}   `);
   });
 
   let interrupted = false;

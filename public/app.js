@@ -207,7 +207,7 @@ function renderRow(d) {
     rows.set(d.id, row);
   }
   row.downloadData = d;
-  row.dataset.tone = TONE[d.status] ?? "";
+  row.dataset.tone = d.waiting ? "warn" : TONE[d.status] ?? ""; // waiting for the network looks like paused
 
   const label = displayName(d);
   const name = row.querySelector(".name");
@@ -221,8 +221,9 @@ function renderRow(d) {
   const title = label === d.url ? d.url : `${label}\n${d.url}`;
   name.title = risk ? `${risk[0].toUpperCase()}${risk.slice(1)}\n${title}` : title;
   const status = row.querySelector(".status");
-  setText(status, d.status);
+  setText(status, d.waiting ? `waiting for the ${d.waiting}` : d.status);
   status.dataset.status = d.status;
+  status.title = d.waiting ? "The download continues by itself when the connection is back." : "";
 
   const cancelled = d.status === "cancelled"; // no progress to show: the size alone, or nothing
   const pct = d.size && !cancelled ? Math.floor((d.received / d.size) * 100) : null;
@@ -236,7 +237,7 @@ function renderRow(d) {
   else map.setAttribute("aria-valuenow", String(value));
   map.setAttribute("aria-valuetext", sizes);
 
-  const active = d.status === "downloading";
+  const active = d.status === "downloading" && !d.waiting;
   setText(row.querySelector(".speed"), active ? `${formatBytes(d.speed)}/s` : "");
   setText(row.querySelector(".eta"), active ? formatEta(d.eta) : "");
   setText(
@@ -271,7 +272,7 @@ function drawMap(canvas, d, css) {
   const ctx = canvas.getContext("2d");
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = css.getPropertyValue(`--${TONE[d.status] ?? "muted"}`).trim();
+  ctx.fillStyle = css.getPropertyValue(`--${(d.waiting ? "warn" : TONE[d.status]) ?? "muted"}`).trim();
   if (d.status === "completed") return ctx.fillRect(0, 0, width, height);
   if (!d.size) return;
   if (!d.segments.length) return ctx.fillRect(0, 0, (d.received / d.size) * width, height);

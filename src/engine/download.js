@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  HttpError, RangeReplyError, checkRange, fitToDir, isRetryable, nameRisk, probe, request, sameValidators, sanitizeFileName,
+  HttpError, RangeReplyError, checkRange, describe, fitToDir, isNoRoute, isRetryable, isTransport, nameRisk, probe, request,
+  sameValidators, sanitizeFileName,
 } from "./http-client.js";
 import { Throttle, sleep } from "./throttle.js";
 import {
@@ -20,14 +21,36 @@ const TUNING = {
   retryCapMs: 30_000, // longest wait between attempts
   recoverMs: 10_000, // after a server refused extra connections, try one more this often
   quietLimitMs: 120_000, // a connection out of options fails the file once nothing was written this long
+  netQuietMs: 3000, // a failure that says "no route" parks the download once nothing was written this long
+  waitProbeBaseMs: 2000, // first look after the download started waiting, doubled each time
+  waitProbeCapMs: 30_000, // longest time between looks
+  waitProbeTimeoutMs: 20_000, // one look may take this long
+  networkWaitMs: 24 * 3_600_000, // give up when the network stayed away this long (time awake)
+  serverWaitMs: 600_000, // give up on a server that can't be reached
+  startRetries: 4, // extra tries of the first request before a new download fails
+  wakeGapMs: 20_000, // the one-second timer was silent this long: the machine slept
 };
 export const FILE_CHANGED =
   "The file on the server changed while it was downloading. Resume to download it again from the beginning.";
+export const WEB_PAGE_INSTEAD =
+  "The server answered with a web page instead of the file. The link may have expired, or the network needs a sign-in. The part already downloaded was kept.";
 const MIN_HELPER_SPEED = 32 * 1024;
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 const exists = (path) => stat(path).then(() => true, () => false);
 const fail = (message, retryable) => Object.assign(new Error(message), { retryable });
 const SECRET_HEADERS = ["cookie", "authorization"];
+/** The rule Resume uses (#loadSegments), plus "ranges are still supported". */
+const continues = (expect, info) =>
+  info.resumable && info.size === expect.size && sameValidators(expect.etag, expect.lastModified, info.etag, info.lastModified);
+/** A name a web page is saved under: .htm, .html, .xhtml, .php, .asp, .aspx, or none. */
+const isWebPageName = (name) => /\.(x?html?|php|aspx?)$/i.test(name ?? "") || !/\.[^.]*$/.test(name ?? "");
+/** "24 hours", "10 minutes", or "the time allowed" below a minute (tests). */
+const span = (ms) =>
+  ms >= 3_600_000 && ms % 3_600_000 === 0 ? `${ms / 3_600_000} hours` : ms >= 60_000 ? `${Math.floor(ms / 60_000)} minutes` : "the time allowed";
+const gaveUp = (reason, last, tuning) =>
+  reason === "network"
+    ? fail(`The network didn't come back within ${span(tuning.networkWaitMs)}. Resume to continue the download.`, false)
+    : fail(`The server can't be reached. ${describe(last)} Resume to try again.`, false);
 
 /** The headers without cookie and Authorization: what a finished download keeps. */
 export const withoutSecrets = (headers) =>
@@ -49,6 +72,10 @@ export class Download extends EventEmitter {
   #lastProgressAt = 0;
   #changeCheck = null;
   #changeCheckAt = 0;
+  #gate = null; // truthy while the segmented transfer waits for the network or the server
+  #park = null; // set while the segmented transfer runs
+  #poke = null; // ends the current sleep of a wait
+  #poked = false; // a nudge arrived while no wait was sleeping
 
   constructor(options = {}, { globalThrottle = null, tuning = {} } = {}) {
     super();
@@ -75,6 +102,7 @@ export class Download extends EventEmitter {
     this.validator = null;
     this.segments = [];
     this.speed = 0;
+    this.waiting = null; // "network" | "server" while a running download waits; not saved
   }
 
   get targetPath() { return join(this.dir, this.fileName); }
@@ -155,6 +183,7 @@ export class Download extends EventEmitter {
       eta: eta === null ? null : Math.round(eta),
       connections: this.connections,
       activeConnections: this.#active.size,
+      waiting: this.waiting,
       speedLimit: this.limiter.rate,
       resumable: this.resumable,
       error: this.error,
@@ -167,16 +196,18 @@ export class Download extends EventEmitter {
 
   /** What the manager persists to recreate this download after a restart. */
   toRecord() {
-    const { segments, speed, eta, activeConnections, risk, ...rest } = this.toJSON();
+    const { segments, speed, eta, activeConnections, risk, waiting, ...rest } = this.toJSON();
     return { ...rest, fileName: this.fileName, suggestedName: this.suggestedName, headers: this.headers };
   }
 
   async #run(signal) {
     this.#lastTick = Date.now();
+    this.#poked = false;
     const ticker = setInterval(() => this.#tick(), 1000);
     try {
       this.#setStatus("connecting");
-      const info = await probe(this.url, { headers: this.headers, signal });
+      const saved = this.fileName ? await this.#readSaved() : null;
+      const info = await this.#probeWithPatience(saved, signal);
       this.finalUrl = info.finalUrl;
       this.size = info.size;
       this.resumable = info.resumable && info.size !== null;
@@ -221,7 +252,7 @@ export class Download extends EventEmitter {
       this.completedAt = Date.now();
       this.#setStatus("completed");
     } catch (err) {
-      if (!signal.aborted) this.error = err?.message ?? String(err);
+      if (!signal.aborted) this.error = describe(err);
       // Discard before the status event, so listeners and the saved list see the reset values.
       if (signal.aborted && this.#cancelRequested) await this.#discard();
       else await this.#saveState(true);
@@ -266,7 +297,7 @@ export class Download extends EventEmitter {
             });
         };
         const schedule = () => {
-          if (!signal.aborted) {
+          if (!signal.aborted && !this.#gate) { // nothing starts while the download waits
             for (const seg of this.segments) {
               if (this.#active.size >= this.#limit) break;
               if (!isDone(seg) && !this.#active.has(seg)) launch(seg);
@@ -282,13 +313,45 @@ export class Download extends EventEmitter {
               }
             }
           }
-          if (this.#active.size === 0) resolve();
+          if (this.#active.size === 0 && !this.#gate) resolve(); // a waiting download has not finished
+        };
+        // Stop every connection and wait for the network or the server, without spending anyone's retry budget.
+        const park = (reason, cause) => {
+          if (this.#gate || signal.aborted || this.#active.size === 0) return;
+          this.#gate = true; // before anything else can run
+          for (const seg of this.#active) {
+            seg.attempt?.abort();
+            seg.wake?.abort();
+          }
+          const expect = { size: this.size, etag: this.etag, lastModified: this.lastModified };
+          this.#gate = this.#waitUntilReachable(reason, cause, expect, signal)
+            .then(
+              (info) => {
+                if (info) this.finalUrl = info.finalUrl; // a redirect target may have expired while waiting
+                for (const seg of this.segments) seg.failures = 0; // a network that is back is a new start
+                this.#limit = this.connections;
+                this.#lastCappedAt = this.#lastProgressAt = Date.now();
+                this.#changeCheck = null;
+              },
+              (err) => {
+                if (!signal.aborted) {
+                  fatal = err;
+                  workers.abort(err); // first: the schedule() below must not start workers
+                }
+              },
+            )
+            .finally(() => {
+              this.#gate = null;
+              schedule();
+            });
         };
         this.#reschedule = schedule;
+        this.#park = park;
         schedule();
       });
     } finally {
       this.#reschedule = null;
+      this.#park = null;
       outerSignal.removeEventListener("abort", onAbort);
     }
 
@@ -304,13 +367,21 @@ export class Download extends EventEmitter {
    */
   async #worker(seg, fh, signal) {
     while (!isDone(seg)) {
+      if (this.#gate) return; // the download waits: the range goes back to the pool
       const before = seg.received;
       try {
         await this.#fetchRange(seg, fh, signal);
         if (seg.received === before && !isDone(seg)) throw fail("Server closed the connection without data", true);
       } catch (err) {
         if (signal.aborted) throw err;
+        if (err?.storage) throw err; // the disk, not the network: fatal for the whole download at once
         if (isDone(seg)) return; // another connection took over the rest of this segment
+        if (this.#gate) return; // the download waits: nothing is counted
+        if (seg.recycled) {
+          seg.recycled = false; // replaced after a wake: reconnect at once, nothing is counted
+          seg.stalled = false;
+          continue;
+        }
         if (seg.stalled) {
           seg.stalled = false; // recycled by the stall detector: reconnect right away
           continue;
@@ -324,6 +395,12 @@ export class Download extends EventEmitter {
           this.#handBack(); // the server caps connections per client; not a failure of this range
           return;
         }
+        const transport = isTransport(err);
+        const reason = !transport ? null : isNoRoute(err) ? "network" : "server";
+        if (reason === "network" && Date.now() - this.#lastProgressAt > this.tuning.netQuietMs) {
+          this.#park?.(reason, err); // no way out: stop every connection and wait, without spending the retry budget
+          return;
+        }
         seg.failures = (seg.failures ?? 0) + 1; // stays with the range when it goes back to the pool
         const refused = !range && !isRetryable(err);
         const spent = seg.failures > MAX_RETRIES;
@@ -331,8 +408,13 @@ export class Download extends EventEmitter {
           this.#handBack(); // the others carry on; this range is tried again when a connection is free
           return;
         }
+        if (spent && transport) {
+          this.#park?.(reason, err); // where 1.2.1 failed the download: wait, for a bounded time, and continue by itself
+          return;
+        }
         if (refused || spent) throw err; // alone, or nothing written for quietLimitMs: the download fails
-        const wake = new AbortController(); // lets a takeover end the back-off early
+        if (this.#gate) return; // parked while this connection was deciding
+        const wake = new AbortController(); // lets a takeover or a wake end the back-off early
         seg.wake = wake;
         try {
           await sleep(this.#backoff(seg.failures), AbortSignal.any([signal, wake.signal]));
@@ -349,6 +431,7 @@ export class Download extends EventEmitter {
     const attempt = new AbortController(); // aborted by the stall detector or a full takeover
     seg.attempt = attempt;
     seg.attemptStart = Date.now();
+    if (this.#gate) attempt.abort(); // parked after the worker looked
     const signal = AbortSignal.any([downloadSignal, attempt.signal]);
     const from = seg.start + seg.received;
     const headers = { ...this.headers, range: `bytes=${from}-${seg.end}` };
@@ -420,10 +503,144 @@ export class Download extends EventEmitter {
         this.size = this.received;
         return;
       } catch (err) {
-        if (signal.aborted || !isRetryable(err) || ++failures > MAX_RETRIES) throw err;
+        if (signal.aborted || !isRetryable(err)) throw err;
+        const transport = isTransport(err);
+        const offline = transport && isNoRoute(err);
+        if (offline || (transport && failures + 1 > MAX_RETRIES)) {
+          // Wait for the network or the server, then start again from zero. Null: the server answers with an
+          // HTTP error, which the next attempt reports.
+          await this.#waitUntilReachable(offline ? "network" : "server", err, null, signal);
+          failures = 0;
+          continue;
+        }
+        if (++failures > MAX_RETRIES) throw err;
         await sleep(this.#backoff(failures), signal);
       }
     }
+  }
+
+  /** What the progress on disk belongs to, or null when there is none worth keeping. */
+  async #readSaved() {
+    try {
+      await stat(this.partPath);
+      const saved = JSON.parse(await readFile(this.metaPath, "utf8"));
+      const received = (saved.segments ?? []).reduce((sum, s) => sum + (Number(s.received) || 0), 0);
+      return saved.size > 0 && received > 0 ? { size: saved.size, etag: saved.etag ?? null, lastModified: saved.lastModified ?? null } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The first request of a run. A hiccup (a busy server, a name that doesn't resolve for a moment) is tried again a
+   * few times; with progress on disk the download waits instead of failing. Progress is never traded for a web page.
+   */
+  async #probeWithPatience(saved, signal) {
+    let failures = 0;
+    for (;;) {
+      try {
+        const info = await probe(this.url, { headers: this.headers, signal });
+        if (!saved || continues(saved, info)) return info;
+        // There is progress on disk and this reply can't continue it.
+        if (/^text\/html\b/i.test(info.contentType ?? "") && !isWebPageName(this.fileName)) throw fail(WEB_PAGE_INSTEAD, false);
+        return info; // the file changed on the server: start over, as before
+      } catch (err) {
+        if (signal.aborted) throw err;
+        const transport = isTransport(err);
+        if (!transport && !(err instanceof HttpError && err.retryable)) throw err;
+        const reason = !transport ? null : saved && isNoRoute(err) ? "network" : "server";
+        if (reason !== "network" && ++failures <= this.tuning.startRetries) {
+          await sleep(this.#backoff(failures), signal); // a DNS hiccup, a 502, a busy server: try again shortly
+          continue;
+        }
+        if (!reason || (reason === "server" && !saved)) throw err; // a new download that can't reach its server fails
+        const info = await this.#waitUntilReachable(reason, err, saved, signal);
+        if (info) return info;
+        failures = 0; // the server answers again, with an HTTP error: ask it the normal way
+      }
+    }
+  }
+
+  /**
+   * Wait until the server answers again. Resolves with its answer, or null when it answers with an HTTP error (the
+   * usual rules then deal with that). Rejects when the limit is reached or the download is paused or cancelled.
+   */
+  async #waitUntilReachable(reason, cause, expect, signal) {
+    let last = cause;
+    let delay = this.tuning.waitProbeBaseMs;
+    let waited = 0;
+    let sinceReason = 0;
+    let mismatches = 0;
+    try {
+      this.waiting = reason;
+      this.speed = 0;
+      await this.#saveState(true);
+      for (;;) {
+        const planned = delay * (0.8 + Math.random() * 0.4); // many downloads must not all look in the same instant
+        const started = Date.now();
+        await this.#pokeOrSleep(planned, signal);
+        const took = Math.max(0, Math.min(Date.now() - started, planned)); // time asleep is not time waited
+        waited += took;
+        sinceReason += took;
+        let now = reason;
+        try {
+          const info = await probe(this.url, { headers: this.headers, signal, timeoutMs: this.tuning.waitProbeTimeoutMs });
+          if (!expect || continues(expect, info)) return info;
+          if (++mismatches >= 2) throw fail(FILE_CHANGED, false);
+        } catch (err) {
+          if (signal.aborted) throw err;
+          if (err instanceof HttpError) return null; // the server answers again
+          if (!isTransport(err)) throw err;
+          last = err;
+          now = isNoRoute(err) ? "network" : "server";
+        }
+        if (now !== reason) {
+          reason = now;
+          sinceReason = 0;
+          this.waiting = reason;
+        }
+        const limit = reason === "network" ? this.tuning.networkWaitMs : this.tuning.serverWaitMs;
+        if (sinceReason >= limit || waited >= this.tuning.networkWaitMs) throw gaveUp(reason, last, this.tuning);
+        delay = Math.min(this.tuning.waitProbeCapMs, delay * 2);
+      }
+    } finally {
+      this.waiting = null;
+    }
+  }
+
+  /** Sleep `ms`, or less when nudged. A nudge that came while nothing slept ends the next sleep at once. */
+  #pokeOrSleep(ms, signal) {
+    if (this.#poked) {
+      this.#poked = false;
+      return signal.aborted ? Promise.reject(signal.reason) : Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const finish = (settle, value) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        this.#poke = null;
+        settle(value);
+      };
+      const onAbort = () => finish(reject, signal.reason);
+      const timer = setTimeout(() => finish(resolve), ms);
+      this.#poke = () => finish(resolve);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /** After a wake (the tick saw a gap): replace every connection, end every back-off wait, and a wait looks now. */
+  nudge() {
+    this.#lastProgressAt = Date.now(); // what was silent before says nothing about now
+    for (const seg of this.#active) {
+      seg.wake?.abort();
+      if (seg.attempt) {
+        seg.recycled = true;
+        seg.attempt.abort();
+      }
+    }
+    if (this.#poke) this.#poke();
+    else this.#poked = true;
   }
 
   async #loadSegments() {
@@ -461,7 +678,8 @@ export class Download extends EventEmitter {
   }
 
   #tick() {
-    const now = Date.now();
+    const now = Date.now(); // the wall clock: a gap means the machine slept
+    if (this.#lastTick && now - this.#lastTick > this.tuning.wakeGapMs) this.nudge();
     const seconds = (now - this.#lastTick) / 1000;
     if (seconds <= 0) return;
     const flowing = this.#windowBytes > 0;
@@ -470,7 +688,7 @@ export class Download extends EventEmitter {
     this.#windowBytes = 0;
     this.#lastTick = now;
     if (this.#reschedule) this.#watchConnections(now, seconds, flowing);
-    if (this.status === "downloading") this.#saveState();
+    if (this.status === "downloading" && !this.waiting) this.#saveState(); // nothing changes while waiting
     this.emit("progress", this);
   }
 

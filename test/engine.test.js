@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Download, FILE_CHANGED } from "../src/engine/download.js";
+import { Download, FILE_CHANGED, WEB_PAGE_INSTEAD } from "../src/engine/download.js";
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
 import {
@@ -17,8 +17,15 @@ import {
 const MB = 1024 * 1024;
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-// Short retry waits and connection recovery, so failure tests take seconds instead of minutes.
-const TUNED = { tuning: { retryBaseMs: 5, retryCapMs: 40, recoverMs: 100 } };
+// Short retry waits, connection recovery and looks while waiting, so failure tests take seconds instead of minutes.
+const TUNED = { tuning: { retryBaseMs: 5, retryCapMs: 40, recoverMs: 100, waitProbeBaseMs: 30, waitProbeCapMs: 100, netQuietMs: 150 } };
+const waitFor = async (condition, what, ms = 15_000) => {
+  const started = Date.now();
+  while (!condition()) {
+    if (Date.now() - started > ms) throw new Error(`timed out waiting for ${what}`);
+    await wait(20);
+  }
+};
 
 /**
  * Local file server. /file (and any other path) honours Range and If-Range, /norange ignores both,
@@ -708,4 +715,146 @@ test("network failures are told from every other failure", () => {
   assert.ok(!isTransport({ code: "ERR_INVALID_URL" }), "a bad link is not the network");
   assert.ok(isNoRoute({ code: "ENOTFOUND" }) && isNoRoute({ code: "ENETUNREACH" }), "no route");
   assert.ok(!isNoRoute({ code: "ECONNRESET" }) && !isNoRoute(null), "a reset has a route");
+});
+
+test("a download waits while the server can't be reached and continues when it is back", async () => {
+  const body = randomBytes(16 * MB);
+  const srv = await serve(body, { delayFor: () => 25 });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, TUNED);
+      const statuses = [];
+      d.on("status", (status) => statuses.push(status));
+      const run = d.start();
+      await waitFor(() => d.received >= 2 * MB, "the first 2 MB");
+      srv.setDown(true);
+      await waitFor(() => d.toJSON().waiting === "server" && d.toJSON().activeConnections === 0, "waiting for the server", 10_000);
+      await wait(1000);
+      assert.equal(d.status, "downloading");
+      assert.equal(d.toJSON().waiting, "server");
+      srv.setDown(false);
+      await run;
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(d.toJSON().waiting, null);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+      assert.ok(srv.stats.bytes < body.length + 2 * MB, `${srv.stats.bytes} bytes served`);
+      assert.ok(!statuses.includes("error"), "the download went through error");
+      assert.ok(!("waiting" in d.toRecord()), "waiting is not saved");
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("waiting is bounded, and the partial file is kept", async () => {
+  const body = randomBytes(16 * MB);
+  const srv = await serve(body, { delayFor: () => 25 });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, { tuning: { ...TUNED.tuning, serverWaitMs: 400 } });
+      const run = d.start();
+      await waitFor(() => d.received >= 2 * MB, "the first 2 MB");
+      srv.setDown(true);
+      await run;
+      assert.equal(d.status, "error");
+      assert.ok(d.error.startsWith("The server can't be reached"), d.error);
+      assert.ok((await readdir(dir)).includes("test file.bin.part.dsm"), "the progress file is kept");
+
+      srv.setDown(false);
+      const servedBefore = srv.stats.bytes;
+      const again = new Download({ url: `${srv.base}/file`, dir, connections: 4, fileName: d.fileName }, TUNED);
+      await again.start();
+      assert.equal(again.status, "completed", again.error);
+      assert.ok(srv.stats.bytes - servedBefore < body.length, "resume downloaded everything again");
+      assert.equal(sha(await readFile(again.targetPath)), sha(body));
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("pause and cancel end a wait at once", async () => {
+  const body = randomBytes(16 * MB);
+  const srv = await serve(body, { delayFor: () => 25 });
+  try {
+    for (const stop of ["pause", "cancel"]) {
+      await withTemp(async (dir) => {
+        srv.setDown(false);
+        const d = new Download({ url: `${srv.base}/file?${stop}`, dir, connections: 4 }, TUNED);
+        const run = d.start();
+        await waitFor(() => d.received >= 2 * MB, "the first 2 MB");
+        srv.setDown(true);
+        await waitFor(() => d.toJSON().waiting === "server", "waiting for the server", 10_000);
+        const started = Date.now();
+        await d[stop]();
+        await run;
+        assert.ok(Date.now() - started < 1000, `${stop} took ${Date.now() - started} ms`);
+        assert.equal(d.toJSON().waiting, null);
+        if (stop === "pause") {
+          assert.equal(d.status, "paused");
+          assert.ok((await readdir(dir)).includes("test file.bin.part.dsm"), "the progress file is kept");
+        } else {
+          assert.equal(d.status, "cancelled");
+          assert.deepEqual(await readdir(dir), []);
+        }
+      });
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("the first request is tried again after a hiccup", async () => {
+  const body = randomBytes(1 * MB);
+  const srv = await serve(body, { faultFor: (r) => (r.number === 1 ? "unavailable" : "none") });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 2 }, TUNED);
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.ok(srv.stats.requests >= 2, `${srv.stats.requests} requests`);
+    });
+  } finally {
+    await srv.close();
+  }
+  await withTemp(async (dir) => {
+    const d = new Download({ url: "http://dsm-nonexistent.invalid/file.bin", dir, connections: 2 }, TUNED);
+    const started = Date.now();
+    await d.start();
+    assert.equal(d.status, "error");
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+    assert.deepEqual(await readdir(dir), []);
+  });
+});
+
+test("a resume that gets a web page keeps the partial file", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body, { delayFor: () => 25 });
+  try {
+    await withTemp(async (dir) => {
+      const first = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, TUNED);
+      const run = first.start();
+      await waitFor(() => first.received >= 4 * MB, "about half");
+      await first.pause();
+      await run;
+      const part = join(dir, "test file.bin.part");
+      const before = [sha(await readFile(part)), sha(await readFile(`${part}.dsm`))];
+
+      srv.setPortal(true);
+      const resumed = new Download({ url: `${srv.base}/file`, dir, connections: 4, fileName: first.fileName }, TUNED);
+      await resumed.start();
+      assert.equal(resumed.status, "error");
+      assert.equal(resumed.error, WEB_PAGE_INSTEAD);
+      assert.deepEqual([sha(await readFile(part)), sha(await readFile(`${part}.dsm`))], before, "the partial files changed");
+      assert.ok(!(await readdir(dir)).includes("test file.bin"), "a finished file was made from the page");
+
+      srv.setPortal(false);
+      const again = new Download({ url: `${srv.base}/file`, dir, connections: 4, fileName: first.fileName }, TUNED);
+      await again.start();
+      assert.equal(again.status, "completed", again.error);
+      assert.equal(sha(await readFile(again.targetPath)), sha(body));
+    });
+  } finally {
+    await srv.close();
+  }
 });

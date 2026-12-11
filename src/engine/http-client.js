@@ -94,6 +94,31 @@ export function isTransport(err) {
 /** The failure itself says this machine has no way out: no route, or names can't be resolved. */
 export const isNoRoute = (err) => NO_ROUTE.has(err?.code);
 
+/** A short, plain reason for an error. Network failures get words; everything else keeps its message. */
+export function describe(err) {
+  if (err instanceof HttpError || err instanceof RangeReplyError) return err.message;
+  switch (err?.code) {
+    case "ENOTFOUND":
+    case "EAI_AGAIN":
+      return "The server's name couldn't be found. Check the link and the internet connection.";
+    case "ENETDOWN":
+    case "ENETUNREACH":
+    case "EHOSTUNREACH":
+    case "EADDRNOTAVAIL":
+      return "There is no network connection.";
+    case "ECONNREFUSED":
+      return "The server refused the connection.";
+    case "ETIMEDOUT":
+      return "The server didn't answer in time.";
+    case "ECONNRESET":
+    case "ECONNABORTED":
+    case "EPIPE":
+      return "The connection was closed before the download finished.";
+    default:
+      return err?.message ?? String(err);
+  }
+}
+
 const lowerKeys = (headers) =>
   Object.fromEntries(
     Object.entries(headers ?? {})

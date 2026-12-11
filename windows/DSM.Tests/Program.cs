@@ -132,6 +132,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Properties opens a window for each selected download, at most five", PropertiesCommand),
     ("Refresh address and Restart need a download that isn't complete", UnfinishedCommands),
     ("a download whose link stopped working says so, and offers Refresh address", ExpiredLinkShown),
+    ("New download offers to continue a download whose link stopped working", NewDownloadOffersMatch),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
@@ -2787,6 +2788,70 @@ static Task ExpiredLinkShown() => OnUi(async (shell, queue, _) =>
     Status = DownloadStatus.Error, Size = 8 * MB, Received = 2 * MB, Resumable = true, Error = "HTTP 403 from cdn.example.com", LinkExpired = true,
     CreatedAt = new DateTime(2026, 12, 11, 5, 0, 0),
 }]);
+
+static Task NewDownloadOffersMatch()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    var other = body.ToArray();
+    for (var i = 0; i < other.Length; i += 4096) other[i] ^= 0xFF; // the same size and version tag, other bytes
+    var refuse = false;
+    var a = new RangeServer(body) { DelayFor = _ => 25, Accepts = _ => !refuse };
+    var b = new RangeServer(body) { DelayFor = _ => 2 };
+    var c = new RangeServer(other);
+    return OnUi(async (shell, queue, _) =>
+    {
+        try
+        {
+            async Task<DownloadItem> Expired()
+            {
+                refuse = false;
+                var item = queue.Add(new AddRequest(a.BaseUrl + "/file?sig=old", Connections: 4));
+                await WaitUntil(() => item.Received >= 2 * MB, "the first 2 MB");
+                await item.PauseAsync();
+                refuse = true;
+                queue.Resume(item);
+                await WaitUntil(() => item.Status == DownloadStatus.Error, "the expired link to fail");
+                Check(item.LinkExpired, item.Error);
+                return item;
+            }
+            AddDownloadForm Dialog(RangeServer server)
+            {
+                var form = new AddDownloadForm(shell.Settings, new AddRequest(server.BaseUrl + "/file"), shell.AppIcon, shell);
+                ShowOffScreen(form);
+                return form;
+            }
+            Button UseMatch(Form form) => AllControls(form).OfType<Button>().Single(x => x.Text == "Contin&ue that download");
+
+            var first = await Expired();
+            var dialog = Dialog(b);
+            await dialog.CheckLinkAsync();
+            var note = AllControls(dialog).OfType<Label>().Single(l => l.Text.StartsWith("This looks like the rest of", StringComparison.Ordinal));
+            Check(note.Visible && UseMatch(dialog).Visible && note.Text.Contains("\"test file.bin\"", StringComparison.Ordinal), note.Text);
+            Check(Only<TextBox>(dialog).AccessibleDescription?.Contains("This looks like the rest of", StringComparison.Ordinal) == true, "the offer is not read with the field");
+            UseMatch(dialog).PerformClick();
+            await WaitUntil(() => dialog.IsDisposed, "the dialog to close");
+            await WaitUntil(() => first.Status is DownloadStatus.Completed or DownloadStatus.Error, "the download to finish", 30);
+            Check(first.Status == DownloadStatus.Completed && first.Url == b.BaseUrl + "/file" && Same(body, first.TargetPath!), $"{first.Status}: {first.Error}");
+            Check(queue.Items.Count == 1, $"{queue.Items.Count} downloads: one was added");
+
+            var second = await Expired();
+            dialog = Dialog(c);
+            await dialog.CheckLinkAsync();
+            UseMatch(dialog).PerformClick();
+            await WaitUntil(() => !UseMatch(dialog).Visible, "the check to refuse");
+            note = AllControls(dialog).OfType<Label>().Single(l => l.Text.StartsWith("It is not the same file", StringComparison.Ordinal));
+            Check(note.Text.Contains("other bytes", StringComparison.Ordinal) && second.Url.Contains("sig=old", StringComparison.Ordinal), note.Text);
+            AllControls(dialog).OfType<Button>().Single(x => x.Text == "&Start download").PerformClick();
+            Check(dialog.Result is { } added && added.Url == c.BaseUrl + "/file", "Start download doesn't add it");
+        }
+        finally
+        {
+            a.Dispose();
+            b.Dispose();
+            c.Dispose();
+        }
+    });
+}
 
 /// <summary>A paused download of the sample kind, for lists that need more rows.</summary>
 static DownloadRecord Paused(string id, string name) => new()

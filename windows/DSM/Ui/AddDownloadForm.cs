@@ -7,6 +7,8 @@ namespace Dsm.Ui;
 internal sealed class AddDownloadForm : Form
 {
     private readonly AppSettings _settings;
+    private readonly Shell? _shell;          // finds a download this link could be the rest of; none in some tests
+    private readonly long? _prefillSize;     // what the browser said the file's size is
     private readonly IReadOnlyDictionary<string, string> _headers;
     private readonly TextBox _url = new();
     private readonly TextBox _name = new();
@@ -16,6 +18,8 @@ internal sealed class AddDownloadForm : Form
     private readonly Label _info = UiKit.Caption("", muted: true, data: true);
     private readonly Label _space = UiKit.Caption("", muted: true, data: true);    // "Not enough free space" under the link's details
     private readonly Label _nameNote = UiKit.Caption("", muted: true, data: true); // "This file is a program" under the name
+    private readonly Label _matchNote = UiKit.Caption("", data: true);              // "This looks like the rest of…" under the link's details
+    private readonly Button _useMatch;
     private readonly PictureBox _icon = new() { SizeMode = PictureBoxSizeMode.CenterImage };
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 600 };
     private readonly System.Windows.Forms.Timer _folderDebounce = new() { Interval = 600 };
@@ -26,10 +30,14 @@ internal sealed class AddDownloadForm : Form
     private bool _nameEdited;
     private bool _folderEdited;
     private bool _updating;
+    private DownloadItem? _match;  // a download whose link stopped working, that this link looks like the rest of
+    private bool _matchShown;      // the note under the link's details is there (Visible reads false until the window is shown)
 
-    public AddDownloadForm(AppSettings settings, AddRequest prefill, Icon icon)
+    public AddDownloadForm(AppSettings settings, AddRequest prefill, Icon icon, Shell? shell = null)
     {
         _settings = settings;
+        _shell = shell;
+        _prefillSize = prefill.Size;
         _headers = prefill.Headers ?? new Dictionary<string, string>();
         UiKit.Dialog(this, "New download");
         Icon = icon;
@@ -43,6 +51,10 @@ internal sealed class AddDownloadForm : Form
         _space.Visible = false;
         _nameNote.MaximumSize = new Size(width, 0);
         _nameNote.Visible = false;
+        _matchNote.MaximumSize = new Size(width, 0);
+        _useMatch = UiKit.Button("Contin&ue that download", async (_, _) => await ContinueMatchAsync());
+        _useMatch.Margin = new Padding(0, 2, 0, 6);
+        _matchNote.Visible = _useMatch.Visible = false;
         _folder.Width = width - this.Em(100);
         _category.Items.AddRange(Categories.All);
         if (UiKit.TextScale > 1) _category.Width = this.Em(121); // its usual width, grown with the text so "Documents" still fits
@@ -58,7 +70,7 @@ internal sealed class AddDownloadForm : Form
         grid.Controls.Add(_url, 1, 0);
         grid.SetColumnSpan(_url, 2);
         var details = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty, AccessibleName = "" };
-        details.Controls.AddRange([_info, _space]);
+        details.Controls.AddRange([_info, _space, _matchNote, _useMatch]);
         grid.Controls.Add(details, 1, 1);
         grid.SetColumnSpan(details, 2);
         grid.Controls.Add(UiKit.Caption("File &name"), 0, 2);
@@ -129,6 +141,7 @@ internal sealed class AddDownloadForm : Form
         _probe?.Cancel();
         _checked = null;
         _space.Visible = false;
+        ShowMatch(null);
         if (Shell.AsHttpUrl(_url.Text) is not { } url)
         {
             if (_url.Text.Trim().Length == 0) ShowInfo("Paste a download link (http or https).", Theme.Muted);
@@ -147,6 +160,7 @@ internal sealed class AddDownloadForm : Form
             _checked = result.Resumable
                 ? ($"{size}  ·  resume supported", Theme.SuccessText, result.Size)
                 : ($"{size}  ·  this server can't resume (one connection)", Theme.WarningText, result.Size);
+            ShowMatch(_shell?.FindRefreshTarget(url, _name.Text, result.Size ?? _prefillSize));
             ShowInfo(_checked.Value.Text, _checked.Value.Color);
             await ShowSpaceAsync();
         }
@@ -208,12 +222,53 @@ internal sealed class AddDownloadForm : Form
         _tell.Stop();
         if (!Visible || _info.ForeColor == Theme.Muted) return;
         var text = _info.Text.Replace("  ·  ", ", ");
-        Announcer.Say(_space.Visible ? $"{text}. {_space.Text}" : text, important: _space.Visible || _info.ForeColor == Theme.DangerText);
+        if (_space.Visible) text = $"{text}. {_space.Text}";
+        if (_matchShown) text = $"{text}. {_matchNote.Text}"; // the offer is heard without looking for it
+        Announcer.Say(text, important: _space.Visible || _matchShown || _info.ForeColor == Theme.DangerText);
     }
 
     /// <summary>What a screen reader reads with the address field: the lines under it.</summary>
-    private void Describe() =>
-        _url.AccessibleDescription = _space.Visible ? $"{_info.Text}. {_space.Text}" : _info.Text;
+    private void Describe()
+    {
+        var text = _space.Visible ? $"{_info.Text}. {_space.Text}" : _info.Text;
+        _url.AccessibleDescription = _matchShown ? $"{text}. {_matchNote.Text}" : text;
+    }
+
+    /// <summary>Offer to continue a download whose link stopped working, when this link can hardly be anything else.</summary>
+    private void ShowMatch(DownloadItem? match)
+    {
+        _match = match;
+        _matchShown = match is not null;
+        _matchNote.Visible = _useMatch.Visible = _matchShown;
+        if (match is null) return;
+        var done = match.Size is long size ? $"{Format.Bytes(match.Received)} of {Format.Bytes(size)}" : Format.Bytes(match.Received);
+        _matchNote.Text = $"This looks like the rest of \"{match.DisplayName}\" ({done} downloaded), whose link stopped working.";
+        _matchNote.ForeColor = Theme.Text;
+        _useMatch.Enabled = true;
+        Describe();
+    }
+
+    /// <summary>Give the waiting download this link instead of adding a new one. Refused: the dialog is an ordinary New download again.</summary>
+    private async Task ContinueMatchAsync()
+    {
+        if (_match is not { } item || _shell is null || Shell.AsHttpUrl(_url.Text) is not { } url) return;
+        _useMatch.Enabled = false;
+        _matchNote.Text = "Checking that it is the same file…"; // its end is said; this is not
+        _matchNote.ForeColor = Theme.Muted;
+        var result = await _shell.RefreshAsync(item, new NewAddress(url, _headers));
+        if (IsDisposed) return;
+        if (result.Ok)
+        {
+            Close(); // nothing is added: the waiting download continues, and the shell has said so
+            return;
+        }
+        _match = null;
+        _useMatch.Visible = false;
+        _matchNote.Text = $"It is not the same file: {result.Message} You can still add it as a new download.";
+        _matchNote.ForeColor = Theme.WarningText;
+        Describe();
+        Announcer.Say(_matchNote.Text, important: true);
+    }
 
     /// <summary>Say plainly when the file is a program, and warn when its name poses as another type.</summary>
     private void ShowNameNote()

@@ -101,6 +101,54 @@ public static class Segments
         else segments.Insert(index, piece);
     }
 
+    /// <summary>A piece of the part on disk to compare with another address.</summary>
+    public readonly record struct Sample(long Start, int Length);
+
+    /// <summary>Which bytes of the part on disk to compare with a new address: the head of the file, the ends of the three
+    /// longest downloaded runs (where new data will be appended), then random places. Every sample lies inside downloaded bytes.</summary>
+    public static List<Sample> SamplePlan(IEnumerable<SegmentState> segments, int count, int length = 16 * 1024, Func<long, long>? random = null)
+    {
+        random ??= Random.Shared.NextInt64;
+        // Runs of downloaded bytes, [Start, End): a finished segment joins the run of the one after it.
+        var runs = new List<(long Start, long End)>();
+        foreach (var s in segments.OrderBy(s => s.Start))
+        {
+            var got = Math.Clamp(s.Received, 0, s.End - s.Start + 1);
+            if (got == 0) continue;
+            if (runs.Count > 0 && runs[^1].End == s.Start) runs[^1] = (runs[^1].Start, s.Start + got);
+            else runs.Add((s.Start, s.Start + got));
+        }
+        var total = runs.Sum(r => r.End - r.Start);
+        var picks = new List<Sample>();
+        if (total == 0 || count <= 0) return picks;
+        bool Overlaps(long start, int len) => picks.Any(p => start < p.Start + p.Length && p.Start < start + len);
+        void Add(long start, int len)
+        {
+            if (picks.Count < count && !picks.Contains(new Sample(start, len))) picks.Add(new Sample(start, len));
+        }
+        if (runs[0].Start == 0) Add(0, (int)Math.Min(length, runs[0].End));
+        foreach (var r in runs.OrderByDescending(r => r.End - r.Start).Take(3))
+        {
+            var len = (int)Math.Min(length, r.End - r.Start);
+            Add(r.End - len, len);
+        }
+        for (var tries = 0; picks.Count < count && tries < count * 8; tries++)
+        {
+            var at = random(total); // the at-th downloaded byte…
+            var run = runs[0];
+            foreach (var r in runs)
+            {
+                run = r;
+                if (at < r.End - r.Start) break; // …is in this run
+                at -= r.End - r.Start;
+            }
+            var len = (int)Math.Min(length, run.End - run.Start);
+            var start = Math.Min(run.Start + at, run.End - len); // clamped inside its run
+            if (!Overlaps(start, len)) Add(start, len); // a byte compared twice says nothing new
+        }
+        return picks;
+    }
+
     public static long ReceivedBytes(IEnumerable<Segment> segments) =>
         segments.Sum(s => Math.Min(s.Received, s.Length));
 

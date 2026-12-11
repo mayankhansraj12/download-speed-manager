@@ -52,7 +52,8 @@
 - **Keeps the PC awake** while downloads run (the screen can still turn off)
 - **Checks free disk space** before a download starts
 - **Queue** with a limit on simultaneous downloads
-- **Speed limits** for everything at once or for each download
+- **Speed limits** for everything at once, for each download, and by time of day
+- **Scheduler**: start the downloads at a time and pause them at another, every day or on chosen days; give one download a start time; and have the PC hibernate, sleep or shut down when they have finished, after a countdown you can cancel
 
 </td>
 </tr>
@@ -197,6 +198,8 @@ flowchart LR
 
 **Waiting for the network.** When every connection fails because the network is gone, or the server can't be reached for about two minutes, the download closes its connections and waits instead of failing. It asks its own server again after 2, 4, 8 and 16 seconds, then every 30 seconds, and at once when Windows reports a change of network or the PC wakes from sleep. It continues only when the reply is the same file, so a Wi-Fi sign-in page never replaces what was downloaded. It gives up after 24 hours without a network (time asleep doesn't count) or 10 minutes without the server, and keeps the partial file for Resume.
 
+**Scheduler.** **Options → Scheduler** starts the downloads at a time and pauses them at another, every day, on chosen days, or once. A start does what **Resume all** does: everything paused or failed is queued, so downloads added with **Download later** wait for it. A pause does what **Pause all** does. If the PC was asleep or the app wasn't running at the start time, the start runs when they are back, as long as the pause time hasn't passed (or within an hour when there is none); otherwise it is skipped and said so. A night's run that a restart of Windows interrupts continues when the app is back. One download can also have a start time of its own (**Downloads → Start at…**, or **Start at** in **New download**): it waits, shows "Starts 01:00", and starts by itself. Speed limits by time of day (**Options → Connection**) replace the overall limit during their hours; a limit you choose in the speed menu holds until the schedule's limit changes. **Tools → When downloads finish** exits the app, or sleeps, hibernates or shuts down the PC, once the last download has finished or failed; **Options → Scheduler** does the same after runs the schedule started. A 60-second countdown comes first, and Cancel, Esc or Enter stops it. Nothing happens after a pause by hand, while someone else is signed in to the PC, or by force: a program with unsaved work makes Windows ask. **Wake the PC from sleep for a start** asks Windows to wake it half a minute early; Windows decides, and the line under the box says what your power plan allows. The app must be running: turn on **Start Download Speed Manager when Windows starts**.
+
 **Speed-aware takeover.** Every connection's speed is measured. When a connection finishes its part, it takes over the end of whichever part will finish last, split so that both finish at the same time. That removes the long tail where one slow connection holds up the whole download.
 
 **Signed updates.** Each release publishes a small `latest.json` with the new version and its installer's SHA-256, signed with the project's private key. The app checks it automatically (every hour, 6 hours or day; you choose in **Options → Updates**), or right away from **Help → Check for updates**, the notification-area menu or the extension's popup. It verifies the signature with the public key built into it, downloads the installer, checks its checksum, then installs silently and restarts. Downloads that were running carry on. The extension's files ship inside the app, so they update in the same step, and the extension reloads itself within about a minute, also when the browser was closed during the update.
@@ -228,7 +231,7 @@ Every run produced a file with the same SHA-256. Results depend on the server an
 
 ```text
 DownloadSpeedManager.exe /d <url> [/p <folder>] [/f <file name>] [/n] [/a]
-DownloadSpeedManager.exe /s        start everything waiting in the queue
+DownloadSpeedManager.exe /s        start everything waiting in the queue, except downloads with a start time still ahead
 DownloadSpeedManager.exe --tray    start hidden in the notification area
 DownloadSpeedManager.exe --update  check for a new version now and install it
 ```
@@ -248,6 +251,8 @@ node src/cli.js <url> [-c 16] [-o ~/Downloads] [-n name.zip] [-l 2m] [--continue
 ```
 
 `--continue` gives an unfinished download of the same name a new link, if it gives the same file; `--restart` downloads from the beginning, discarding what is on disk. The API takes a new address with `POST /api/downloads/<id>/address` (`{ "url": "…" }`) and restarts a download with `POST /api/downloads/<id>/restart`.
+
+The Node.js engine has a daily start and stop and speed limits by time of day, set in the web page or with `schedule` in `PUT /api/settings`: `{ "schedule": { "start": "01:00", "stop": "07:00", "limits": [{ "from": "09:00", "to": "18:00", "bytesPerSecond": 1048576 }] } }`. A schedule that can't be read is refused whole. Days of the week, a start time for one download, and sleeping or shutting down afterwards are in the Windows app only; on a server, cron or Task Scheduler with `dsm <url>` does the same.
 
 | Environment variable | Default | Purpose |
 |---|---|---|
@@ -288,7 +293,8 @@ Copies you build yourself have no update source, so they never replace themselve
 ```text
 windows/
   DSM/                  the Windows app
-    Engine/             HTTP, segments and takeover, speed limits, queue
+    Engine/             HTTP, segments and takeover, speed limits, queue, scheduler
+    Platform/           folders, keep awake, sleep and shut down, wake timer, network, disk space, Mark of the Web
     Ui/                 main window, dialogs, progress window, notification-area icon
     Integration/        native-messaging host, browser registration, clipboard, command line
     Updates/            update check, signature and checksum verification
@@ -321,7 +327,7 @@ Found a problem? Please report it privately as described in [SECURITY.md](SECURI
 - [ ] Code-signed releases
 - [ ] WinGet package
 - [ ] Extension listings on the Chrome Web Store, Edge Add-ons and Firefox Add-ons
-- [ ] Download scheduler
+- [x] Download scheduler
 - [ ] Streaming video (HLS/DASH) and FTP
 
 Have an idea? [Suggest a feature](https://github.com/mayankhansraj12/download-speed-manager/issues/new?template=feature_request.yml).

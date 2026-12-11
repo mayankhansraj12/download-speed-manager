@@ -135,6 +135,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
     ("a connection pinned to a network leaves from its address, and never borrows another network's", PinnedConnections),
+    ("which networks may be used: the rules", NetworkRules),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
@@ -3371,6 +3372,38 @@ static async Task PinnedConnections()
         Http.Retire(a);
         Http.Retire(b);
     }
+}
+
+static Task NetworkRules()
+{
+    static Adapter A(string id, string name, string description = "Adapter", NetworkInterfaceType type = NetworkInterfaceType.Ethernet, bool up = true,
+        string? v4 = null, string? gateway = null, int? connectivity = 0x40, uint? cost = 1, string? mac = null, int index = 5) =>
+        new(id, name, description, type, up, index, v4 is null ? null : IPAddress.Parse(v4), gateway is null ? null : IPAddress.Parse(gateway), connectivity, cost, mac);
+    var wifi = A("w", "Wi-Fi", "Intel Wi-Fi 6", NetworkInterfaceType.Wireless80211, v4: "192.168.1.20", gateway: "192.168.1.1", mac: "AA");
+    var dock = A("e", "Ethernet", "USB Ethernet", v4: "192.168.1.30", gateway: "192.168.1.1", mac: "AA");
+    var second = A("e2", "Ethernet 2", "Realtek", v4: "192.168.1.40", gateway: "192.168.1.1", mac: "BB"); // another router with the same address
+    var phone = A("p", "Ethernet 3", "Remote NDIS based Internet Sharing Device", v4: "192.168.42.10", gateway: "192.168.42.129");
+    var paid = A("m", "Wi-Fi 2", "TP-Link Wireless", NetworkInterfaceType.Wireless80211, v4: "10.0.0.5", gateway: "10.0.0.1", cost: 2);
+    var portal = A("h", "Wi-Fi 3", "Hotel", NetworkInterfaceType.Wireless80211, v4: "10.1.0.5", gateway: "10.1.0.1", connectivity: 0x20);
+    var wsl = A("v", "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", v4: "172.20.0.1");
+    var bare = A("n", "Ethernet 4", "Intel", v4: "10.9.0.5");
+    var vpn = A("t", "Office", "WireGuard Tunnel", NetworkInterfaceType.Tunnel, v4: "10.8.0.2", connectivity: null, cost: null);
+    var unplugged = A("u", "Ethernet 5", "Intel", up: false);
+    var unknown = A("k", "Ethernet 6", "Intel", v4: "10.3.0.5", gateway: "10.3.0.1", connectivity: null, cost: null); // Windows couldn't be asked
+    Adapter[] all = [wifi, dock, second, phone, paid, portal, wsl, bare, vpn, unplugged, unknown];
+
+    var views = NetLinks.Describe(all, IPAddress.Parse("192.168.1.20"));
+    LinkUse Use(string id) => views.Single(v => v.Adapter.Id == id).Use;
+    Check(Use("w") == LinkUse.OwnRoute && Use("e") == LinkUse.SameRouter && Use("e2") == LinkUse.Usable, $"{Use("w")}, {Use("e")}, {Use("e2")}");
+    Check(Use("p") == LinkUse.Metered && Use("m") == LinkUse.Metered, "a phone and a network Windows calls metered are metered");
+    Check(Use("h") == LinkUse.NoInternet && Use("v") == LinkUse.Virtual && Use("n") == LinkUse.NoGateway, $"{Use("h")}, {Use("v")}, {Use("n")}");
+    Check(Use("t") == LinkUse.Vpn && Use("u") == LinkUse.Down && Use("k") == LinkUse.Usable, $"{Use("t")}, {Use("u")}, {Use("k")}");
+    Check(views.All(v => v.Reason.Length > 0 && !v.Reason.EndsWith('.')), "every network has a reason, written to follow its name");
+
+    // The link a network gives: its adapter's index and address, and a new address is a new key.
+    var link = views.Single(v => v.Adapter.Id == "e2").Link!;
+    Check(link.Index == 5 && link.V4.ToString() == "192.168.1.40" && link.Key != (link with { V4 = IPAddress.Parse("192.168.1.41") }).Key, link.Key);
+    return Task.CompletedTask;
 }
 
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>

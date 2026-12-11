@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using Dsm.Platform;
 using Microsoft.Win32.SafeHandles;
 
@@ -29,9 +31,18 @@ internal sealed class Lane(NetLink link, int cap)
 
 public sealed partial class DownloadItem
 {
+    /// <summary>All the connections of one download, over every network together.</summary>
+    internal const int MaxConnectionsInAll = 64;
+
+    /// <summary>Extra networks are used when at least this much is still to come: below it the check costs more than it saves.</summary>
+    internal static long LaneMinBytes = 16 * 1024 * 1024;
+
     /// <summary>Bytes written over metered networks since the app started, by every download together.</summary>
     public static long MeteredBytes => Interlocked.Read(ref _meteredBytes);
     private static long _meteredBytes;
+
+    /// <summary>Tests: something went wrong in the code that looks after extra networks. Never set in a healthy run.</summary>
+    internal static Exception? LaneFault;
 
     /// <summary>An extra network is used when the own route alone would still need at least this long. A slow network is
     /// found out by the takeover of slow tails, which needs two or three seconds to notice it: on a download that is nearly
@@ -49,7 +60,10 @@ public sealed partial class DownloadItem
     internal long LaneSampleWaitMs = 10_000;     // how long a check waits for the own route to put its first bytes on disk
 
     private readonly List<Lane> _lanes = [];     // guarded by _sync: the extra networks of this run, in the order they came
+    private Action<Lane>? _join;                 // guarded by _sync: set while the segmented transfer runs
+    private Action? _replan;                     // guarded by _sync: set while the segmented transfer runs
     private long _ownBytes;                      // guarded by _sync: written over the own route in this run
+    private string? _lanesWhy;                   // guarded by _sync: why no extra network is used, when one was wanted
 
     /// <summary>Connections working over <paramref name="lane"/> (null: the own route). Caller holds _sync.</summary>
     private int ActiveOn(Lane? lane)
@@ -82,6 +96,71 @@ public sealed partial class DownloadItem
 
     /// <summary>The speed a new connection on this lane can expect: what its own connections manage, when that is known.</summary>
     private double HelperSpeed(Lane? lane) => lane is { ConnSpeed: > 0 } ? Math.Max(lane.ConnSpeed, MinHelperSpeed) : HelperSpeed();
+
+    /// <summary>Look at the networks: check the new ones. Runs on a pool thread; the transfer never waits for it.</summary>
+    private void PlanLanes(CancellationToken token) => _ = Task.Run(async () =>
+    {
+        try
+        {
+            long left;
+            bool any;
+            Uri url;
+            Action<Lane>? join;
+            lock (_sync)
+            {
+                left = (Size ?? 0) - Received;
+                url = FinalUrl ?? new Uri(Url);
+                join = _join;
+                any = _lanes.Exists(l => l.State != LaneState.Gone);
+            }
+            if (join is null) return; // the transfer ended meanwhile
+            // With little left a new network is not worth its check. One that is in use already stays in use.
+            var add = left >= LaneMinBytes;
+            IReadOnlyList<NetLink> links = [];
+            string? why = null;
+            if ((add || any) && (NetLinks.Enabled || NetLinks.Override is not null))
+            {
+                IPAddress? server = null;
+                if (NetLinks.Override is null)
+                {
+                    try
+                    {
+                        var all = IPAddress.TryParse(url.Host, out var literal) ? [literal] : await Dns.GetHostAddressesAsync(url.Host, token);
+                        server = all.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
+                    }
+                    catch (SocketException) { /* no name, no extra network: the own route reports it */ }
+                }
+                (links, why, _) = NetLinks.ExtraFor(url, server, _limiter.Rate > 0 || _global is { Rate: > 0 });
+            }
+            var start = new List<Lane>();
+            lock (_sync)
+            {
+                _lanesWhy = why;
+                var cap = Math.Max(1, Math.Min(Connections, (MaxConnectionsInAll - Connections) / Math.Max(1, links.Count)));
+                foreach (var link in links)
+                {
+                    if (_lanes.Find(l => l.Link.Key == link.Key && l.State != LaneState.Gone) is { } known)
+                    {
+                        known.Cap = cap; // one network more or fewer: the 64 are shared out again
+                        known.Limit = Math.Min(known.Limit, cap);
+                        continue;
+                    }
+                    if (!add) continue;
+                    var lane = new Lane(link, cap) { Held = true };
+                    Http.Hold(link); // here, under the lock: the end of the run lets go of exactly the lanes it finds
+                    _lanes.Add(lane);
+                    start.Add(lane);
+                }
+            }
+            foreach (var lane in start) join(lane);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { /* paused or cancelled */ }
+        catch (Exception ex)
+        {
+            LaneFault ??= ex;
+            ErrorLog.Write(ex, "Networks of a download"); // the download itself is not touched
+        }
+    });
 
     /// <summary>The check before an extra network carries a byte of this file: the same address, asked over that network,
     /// must give the same file by the rules a new address has to pass (size, ranges, validators, bytes already on disk).</summary>
@@ -189,6 +268,7 @@ public sealed partial class DownloadItem
         }
         catch (Exception ex)
         {
+            LaneFault ??= ex;
             ErrorLog.Write(ex, "Checking a network");
             Close(lane, LaneState.Refused, "it couldn't be checked");
         }
@@ -254,6 +334,22 @@ public sealed partial class DownloadItem
         }
         foreach (var cts in release) TryCancel(cts);
         reschedule?.Invoke();
+    }
+
+    /// <summary>These lanes no longer need their networks' clients. Also called for every lane when the transfer ends.</summary>
+    private void LetGo(IReadOnlyList<Lane> lanes)
+    {
+        var free = new List<NetLink>();
+        lock (_sync)
+        {
+            foreach (var lane in lanes)
+            {
+                if (!lane.Held) continue;
+                lane.Held = false;
+                free.Add(lane.Link);
+            }
+        }
+        foreach (var link in free) Http.Release(link);
     }
 
     /// <summary>Count bytes written over an extra network. Caller holds _sync.</summary>

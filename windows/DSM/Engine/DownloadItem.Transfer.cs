@@ -183,6 +183,9 @@ public sealed partial class DownloadItem
             _receivedAtGateEnd = -1;
             _fruitlessWaits = 0;
             _lastProgressAt = Environment.TickCount64; // the quiet-limit clock starts with the transfer
+            _lanes.Clear(); // every run finds its networks again: they may be others, and so may their redirect targets
+            _ownBytes = 0;
+            _lanesWhy = null;
         }
 
         void Activate(Segment seg, Lane? lane) // caller holds _sync
@@ -329,10 +332,14 @@ public sealed partial class DownloadItem
                 Interlocked.CompareExchange(ref _fatal, ex, null);
                 TryCancel(workers);
             };
+            var token = workers.Token; // read here: the source is disposed when the run ends
+            _join = lane => _ = Task.Run(() => JoinAsync(lane, file, Schedule, token));
+            _replan = () => PlanLanes(token);
         }
         try
         {
             Schedule();
+            PlanLanes(workers.Token); // the extra networks join while the own route is already downloading
             await finished.Task;
         }
         finally
@@ -342,7 +349,13 @@ public sealed partial class DownloadItem
                 _reschedule = null;
                 _park = null;
                 _abort = null;
+                _join = null;
+                _replan = null;
             }
+            TryCancel(workers); // ends a check of a network that is still running; the part file closes after this
+            Lane[] used;
+            lock (_sync) used = [.. _lanes];
+            LetGo(used);
         }
 
         if (_fatal is { } fatal) ExceptionDispatchInfo.Throw(fatal);

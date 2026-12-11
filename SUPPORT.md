@@ -63,6 +63,26 @@ the power button and **Start → Sleep** still put the PC to sleep, and a laptop
 minutes after its usual time. It also lets the PC sleep while battery saver is on, and after a download
 has waited 5 minutes for the network. Downloads continue when the PC wakes up.
 
+**A scheduled start didn't happen.**
+The app must be running at that time: turn on **Options → General → Start Download Speed Manager when
+Windows starts**. If the PC was asleep, the start runs when it wakes, as long as the pause time has not
+passed (or within an hour, when there is no pause time). **Options → Scheduler** shows the next start.
+
+**The PC didn't wake up for a scheduled start.**
+**Wake the PC from sleep for a start** asks Windows; Windows decides. The line under the box says what
+your power plan allows. Wake timers are usually off on battery, a PC that is shut down is never woken,
+and some laptops (Modern Standby) don't wake for programs at all. The app must be running when the PC
+goes to sleep.
+
+**The PC didn't shut down after the downloads.**
+It doesn't when someone else is signed in, when a program had unsaved work (Windows then asks, and
+waits), when you paused the downloads yourself, or when a download is still waiting for the network.
+The choice in **Tools → When downloads finish** is for one time.
+
+**There is no "Sleep" in the list.**
+Your PC uses Modern Standby, which a program can't start. Choose **Hibernate**, or let the PC go to
+standby by itself: nothing keeps it awake once the downloads have ended.
+
 **"Not enough free space".**
 The file doesn't fit on the drive of the download folder. Free up space and press **Resume**, or remove
 the download and add it again with a folder on another drive. The app keeps 200 MB free on the drive

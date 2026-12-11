@@ -40,6 +40,9 @@ PowerActions.Apply = _ => true;
 // No test arms a timer that wakes the PC, and none depends on this PC's battery.
 WakeTimer.Apply = _ => true;
 WakeTimer.OnBattery = () => false;
+// No test download asks a server for checksum files unless the test is about that (WithLookup).
+ChecksumFiles.Enabled = false;
+ChecksumFiles.HeldOff = true;
 // A test that breaks inside a window must fail, not open Windows Forms' "unhandled exception" dialog and wait for a click.
 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
 
@@ -5933,6 +5936,7 @@ static async Task ChecksumsInTheList()
     {
         var settings = new AppSettings { DownloadFolder = dir, SortByCategory = false, MaxConcurrent = 1, DefaultConnections = 2 };
         var queue = new DownloadQueue(settings);
+        Check(!ChecksumFiles.Enabled, "the test runner holds the search off, whatever the settings say");
         try
         {
             queue.Add(new AddRequest(server.BaseUrl + "/file", Checksum: "sha256:abc"));
@@ -6075,14 +6079,95 @@ static async Task DigestHeaders()
     });
 }
 
-static Task ChecksumFileLookup()
+/// <summary>Run with the search for checksum files on, as the app has it; ordinary tests send no such requests.</summary>
+static async Task WithLookup(Func<Task> run)
 {
+    var (enabled, budget) = (ChecksumFiles.Enabled, ChecksumFiles.Budget);
+    ChecksumFiles.Enabled = true;
+    try { await run(); }
+    finally { (ChecksumFiles.Enabled, ChecksumFiles.Budget) = (enabled, budget); }
+}
+
+static async Task ChecksumFileLookup()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    var sha = Sha(body);
+    var other = Sha("another file"u8);
+    static (int, string, byte[])? Missing() => (404, "text/plain", []);
+    static (int, string, byte[])? Text(string text, string type = "text/plain") => (200, type, Encoding.UTF8.GetBytes(text));
+    async Task<(DownloadItem Item, List<RangeServer.Request> Asked)> Run(Func<string, (int, string, byte[])?> pages, string name = "tool.zip", string? own = null)
+    {
+        using var server = new RangeServer(body) { Disposition = $"attachment; filename=\"{name}\"", Pages = path => path.StartsWith($"/dir/{name}?", StringComparison.Ordinal) ? null : pages(path) };
+        DownloadItem? item = null;
+        await WithLookup(() => WithTemp(async dir =>
+        {
+            var record = new DownloadRecord
+            {
+                Url = $"{server.BaseUrl}/dir/{name}?token=SECRET", Folder = dir, Connections = 2,
+                Headers = new() { ["cookie"] = "session=SECRET", ["authorization"] = "Bearer SECRET", ["referer"] = "http://example.com/page", ["user-agent"] = "TestBrowser/1.0" },
+            };
+            if (own is not null) (record.Checksum, record.ChecksumFrom) = ("sha256:" + own, "You");
+            var d = item = new DownloadItem(record);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, d.Error);
+        }));
+        return (item!, [.. server.Log.Where(r => !r.Path.StartsWith($"/dir/{name}?", StringComparison.Ordinal))]);
+    }
+
+    var (mine, asked) = await Run(path => path == "/dir/tool.zip.sha256" ? Text(sha + "\n") : Missing());
+    Check(mine.Verify == VerifyState.Verified && mine.ExpectedFrom == ChecksumFrom.File && mine.ExpectedWhere!.EndsWith("/dir/tool.zip.sha256", StringComparison.Ordinal),
+        $"the file's own checksum file: {mine.Verify} from {mine.ExpectedFrom} ({mine.ExpectedWhere})");
+    Check(asked.Count is > 0 and <= 5, $"{asked.Count} extra requests");
+    Check(asked.All(r => !r.Head.Contains("SECRET") && !r.Head.Contains("example.com/page") && r.Head.Contains("TestBrowser/1.0")),
+        "the search carries the browser's name, and neither the sign-in, the link's token nor the page");
+
+    var (listed, _) = await Run(path => path == "/dir/SHA256SUMS" ? Text($"{other}  first.iso\n{sha} *tool.zip\n") : Missing());
+    Check(listed.Verify == VerifyState.Verified && listed.ExpectedWhere!.EndsWith("/dir/SHA256SUMS", StringComparison.Ordinal), $"a list in the same folder: {listed.Verify}");
+
+    var (wrong, _) = await Run(path => path == "/dir/checksums.txt" ? Text($"{other}  tool.zip\n") : Missing());
+    Check(wrong.Verify == VerifyState.Mismatch && wrong.Status == DownloadStatus.Completed, $"a file that isn't what the list says: {wrong.Verify}");
+
+    var (none, all) = await Run(_ => Missing());
+    Check(none.Expected is null && none.Verify == VerifyState.None && none.Sha256 is null, "nothing published: nothing to check, and the file isn't read again");
+    Check(all.Select(r => r.Path).Order().SequenceEqual(new[] { "/dir/SHA256SUMS", "/dir/SHA256SUMS.txt", "/dir/checksums.txt", "/dir/tool.zip.sha256", "/dir/tool.zip.sha512" }.Order()),
+        "asked: " + string.Join(", ", all.Select(r => r.Path)));
+
+    var (page, _) = await Run(_ => Text($"<html><body>Page not found. {sha}</body></html>", "text/html"));
+    Check(page.Expected is null, "a web page sent for every address is not a checksum file");
+    var (huge, _) = await Run(path => path == "/dir/SHA256SUMS" ? (200, "text/plain", Encoding.UTF8.GetBytes($"{sha}  tool.zip\n" + new string('#', 2 * MB))) : Missing());
+    Check(huge.Expected is null, "a list of more than a megabyte is left alone");
+
+    var (picture, extra) = await Run(_ => Text(sha), name: "photo.jpg");
+    Check(picture.Expected is null && extra.Count == 0, $"a picture: no search at all ({extra.Count} requests)");
+    var (own, quiet) = await Run(_ => Text(other), own: sha);
+    Check(own.Verify == VerifyState.Verified && own.ExpectedFrom == ChecksumFrom.You && quiet.Count == 0, "the user's own value: no search");
+
+    // A server that never answers those requests doesn't hold the download for longer than the search may take.
+    using var slow = new RangeServer(body)
+    {
+        Disposition = "attachment; filename=\"tool.zip\"",
+        Pages = path =>
+        {
+            if (path == "/dir/tool.zip") return null;
+            Thread.Sleep(3000);
+            return Missing();
+        },
+    };
+    await WithLookup(() => WithTemp(async dir =>
+    {
+        ChecksumFiles.Budget = TimeSpan.FromMilliseconds(300);
+        var d = New(slow.BaseUrl + "/dir/tool.zip", dir, 2);
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && d.Expected is null, $"{d.Status}: {d.Error}");
+        Check(watch.Elapsed.TotalSeconds < 2.5, $"the search held the download for {watch.Elapsed.TotalSeconds:F1} s");
+    }));
+
     var places = ChecksumFiles.Candidates(new Uri("https://example.com/a%20b/tool.zip?x=1#top")).Select(c => c.Address.AbsoluteUri).ToList();
     Check(places.SequenceEqual(["https://example.com/a%20b/tool.zip.sha256", "https://example.com/a%20b/SHA256SUMS", "https://example.com/a%20b/checksums.txt",
         "https://example.com/a%20b/SHA256SUMS.txt", "https://example.com/a%20b/tool.zip.sha512"]), string.Join(" ", places));
     Check(ChecksumFiles.Candidates(new Uri("https://example.com/")).Count == 0 && ChecksumFiles.Candidates(new Uri("https://example.com/folder/")).Count == 0, "an address that names no file");
     Check(ChecksumFiles.Worth("setup.exe") && ChecksumFiles.Worth("disc.iso") && !ChecksumFiles.Worth("film.mkv") && !ChecksumFiles.Worth("page"), "which files are worth a search");
-    return Task.CompletedTask;
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

@@ -157,6 +157,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a download that waits for the network stops its extra networks too", WaitingStopsExtraNetworks),
     ("small downloads and downloads told to use one network stay on one", OneNetworkOnly),
     ("which networks may be used: the rules", NetworkRules),
+    ("the Networks page lists what can be used, says why not, and saves what is ticked", NetworksPage),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
@@ -3926,6 +3927,89 @@ static Task NetworkRules()
     return Task.CompletedTask;
 }
 
+static Task NetworksPage() => OnUi(async (shell, queue, _) =>
+{
+    static Adapter A(string id, string name, string description, string v4, string? gateway, NetworkInterfaceType type = NetworkInterfaceType.Ethernet,
+        int? connectivity = 0x40, uint? cost = 1, string? mac = null) =>
+        new(id, name, description, type, true, 7, IPAddress.Parse(v4), gateway is null ? null : IPAddress.Parse(gateway), connectivity, cost, mac);
+    var (adapters, route) = (NetLinks.Adapters, NetLinks.Route);
+    NetLinks.Adapters = () =>
+    [
+        A("w", "Wi-Fi", "Intel Wi-Fi 6", "192.168.1.20", "192.168.1.1", NetworkInterfaceType.Wireless80211, mac: "AA"),
+        A("e", "Ethernet", "USB Ethernet", "192.168.1.30", "192.168.1.1", mac: "AA"),
+        A("e2", "Ethernet 2", "Realtek & Sons", "10.0.0.5", "10.0.0.1"),
+        A("p", "Ethernet 3", "Remote NDIS based Internet Sharing Device", "192.168.42.10", "192.168.42.129"),
+        A("v", "vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter", "172.20.0.1", null, connectivity: null, cost: null),
+    ];
+    NetLinks.Route = _ => IPAddress.Parse("192.168.1.20");
+    try
+    {
+        var options = new OptionsForm(shell, OptionsTab.Networks);
+        ShowOffScreen(options);
+        await options.NetworksShown;
+        var master = AllControls(options).OfType<CheckBox>().Single(c => c.Text.StartsWith("&Use other networks", StringComparison.Ordinal));
+        var metered = AllControls(options).OfType<CheckBox>().Single(c => c.Text.StartsWith("Use &metered", StringComparison.Ordinal));
+        var list = Only<CheckedListBox>(options);
+        var own = AllControls(options).OfType<Label>().Single(l => l.Text.StartsWith("Windows sends downloads over", StringComparison.Ordinal));
+        Check(own.Text == "Windows sends downloads over Wi-Fi. That stays as it is.", own.Text);
+        Check(!master.Checked && !list.Enabled && !metered.Enabled, "off by default, and the rest follows the box");
+        var items = list.Items.Cast<string>().ToArray();
+        Check(items.SequenceEqual([
+            "Ethernet: same router as Wi-Fi: no extra speed",
+            "Ethernet 2: internet access",
+            "Ethernet 3: metered (mobile data)",
+            "vEthernet (WSL): a virtual network of this PC",
+        ]), string.Join(" | ", items));
+        Check(list.CheckedIndices.Count == 0, "something is ticked before the user asked");
+        Check(list.AccessibilityObject.Name == "Other networks to use", list.AccessibilityObject.Name);
+        var second = list.AccessibilityObject.GetChild(1)!;
+        Check(second.Name == "Ethernet 2: internet access" && second.Role == AccessibleRole.CheckButton, $"{second.Name}, {second.Role}");
+
+        // Turned on: what can be used as it is gets its tick; the same router, the phone and the virtual adapter don't.
+        master.Checked = true;
+        Check(list.Enabled && metered.Enabled, "the list stayed unavailable");
+        Check(list.CheckedIndices.Cast<int>().SequenceEqual([1]), "ticked: " + string.Join(",", list.CheckedIndices.Cast<int>()));
+        Check(list.AccessibilityObject.GetChild(1)!.State.HasFlag(AccessibleStates.Checked), "the tick is not told to a screen reader");
+        list.SetItemChecked(2, true); // the phone, by hand
+        metered.Checked = true;
+        AllControls(options).OfType<Button>().Single(b => b.Text == "OK").PerformClick();
+        Check(shell.Settings.UseOtherNetworks && shell.Settings.UseMeteredNetworks, "the boxes were not saved");
+        Check(shell.Settings.OtherNetworks.SequenceEqual(["e2", "p"]), string.Join(",", shell.Settings.OtherNetworks));
+
+        // Opened again: the ticks are back. With a VPN as Windows' route, the page says so.
+        NetLinks.Adapters = () =>
+        [
+            A("t", "Office", "WireGuard Tunnel", "10.8.0.2", null, NetworkInterfaceType.Tunnel, connectivity: null, cost: null),
+            A("e2", "Ethernet 2", "Realtek & Sons", "10.0.0.5", "10.0.0.1"),
+        ];
+        NetLinks.Route = _ => IPAddress.Parse("10.8.0.2");
+        var again = new OptionsForm(shell, OptionsTab.Networks);
+        ShowOffScreen(again);
+        await again.NetworksShown;
+        var vpn = AllControls(again).OfType<Label>().Single(l => l.Text.StartsWith("Windows sends downloads over", StringComparison.Ordinal));
+        Check(vpn.Text.Contains("Office, a VPN") && vpn.Text.Contains("No other network is used"), vpn.Text);
+        var shown = Only<CheckedListBox>(again);
+        Check(shown.Items.Count == 1 && shown.GetItemChecked(0), "the saved tick is not shown");
+        again.Close();
+
+        // The settings file: off unless asked for, and an older version's file reads as off.
+        var fresh = new AppSettings();
+        Check(!fresh.UseOtherNetworks && !fresh.UseMeteredNetworks && fresh.OtherNetworks.Count == 0, "on by default");
+        var json = JsonSerializer.Serialize(shell.Settings, Json.Options);
+        Check(json.Contains("\"useOtherNetworks\": true") && json.Contains("\"otherNetworks\""), "names in the settings file");
+        var old = JsonSerializer.Deserialize<AppSettings>("{\"downloadFolder\":\"C:\\\\x\"}", Json.Options)!;
+        Check(!old.UseOtherNetworks && old.OtherNetworks.Count == 0, "a file from before 1.9.0 turned it on");
+    }
+    finally
+    {
+        (NetLinks.Adapters, NetLinks.Route) = (adapters, route);
+        // The queue of this test copied the settings into the engine's switches: put them back for the tests that follow.
+        NetLinks.Enabled = false;
+        NetLinks.Chosen = [];
+        NetLinks.UseMetered = false;
+    }
+}, SampleList());
+
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>
 static async Task WithNetwork(Func<Action<NetState>, Task> run)
 {
@@ -4138,7 +4222,7 @@ static Task AccessibleNames() => OnUi((shell, queue, _) =>
         {
             var where = $"{form.GetType().Name}: {control.GetType().Name} \"{control.Text}\"";
             var name = control.AccessibilityObject.Name;
-            if (control is ButtonBase or TextBoxBase or ComboBox or NumericUpDown or ListView or TreeView or PictureBox or ToolStrip or Meter or SegmentBar)
+            if (control is ButtonBase or TextBoxBase or ComboBox or NumericUpDown or ListView or ListBox or TreeView or PictureBox or ToolStrip or Meter or SegmentBar)
                 Check(!string.IsNullOrWhiteSpace(name), $"no name: {where}");
             // A panel has no text of its own; left alone it is named after the label before it.
             else if (control is Panel or SplitContainer or SearchBox)
@@ -4307,6 +4391,7 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
     Expect(new CompletedForm(shell, queue.Find("a1")!), "Don't show this again", "Open", "Open folder", "Close");
     Expect(new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), "Shut down now", "Cancel");
     Expect(new OptionsForm(shell, OptionsTab.Scheduler), "Scheduler", "Start downloads at", "Pause all downloads at", "OK", "Cancel");
+    Expect(new OptionsForm(shell, OptionsTab.Networks), "Networks", "Use other networks as well for large downloads", "OK", "Cancel");
     Expect(new LimitRuleForm(shell, null), "From", "To", "Days", "Limit (KB/s, 0 = no limit)", "OK", "Cancel");
     Expect(new StartAtForm(shell, [queue.Find("a2")!]), "Start at", "OK", "Cancel");
     Expect(new OptionsForm(shell, OptionsTab.Connection),

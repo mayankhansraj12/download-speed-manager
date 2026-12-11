@@ -48,7 +48,7 @@ public sealed class DownloadRecord
 /// <summary>The file a download expects: what a reply must match to continue the progress on disk.</summary>
 internal sealed record Expected(long Size, string? ETag, string? LastModified);
 
-public readonly record struct ConnectionInfo(int Number, long Start, long End, long Received, double Speed, string State);
+public readonly record struct ConnectionInfo(int Number, long Start, long End, long Received, double Speed, string State, string? Network = null);
 
 internal sealed class ResumeState
 {
@@ -386,7 +386,7 @@ public sealed partial class DownloadItem
             var number = 0;
             var now = Environment.TickCount64;
             return [.. _active.OrderBy(s => s.Start).Select(s => new ConnectionInfo(++number, s.Start, s.End, s.Received,
-                s.Speed ?? 0, State(s, now)))];
+                s.Speed ?? 0, State(s, now), s.Lane is { } lane ? lane.Link.Name : _ownName))];
         }
 
         static string State(Segment s, long now) =>

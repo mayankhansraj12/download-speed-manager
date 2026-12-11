@@ -186,6 +186,7 @@ public sealed partial class DownloadItem
             _lanes.Clear(); // every run finds its networks again: they may be others, and so may their redirect targets
             _ownBytes = 0;
             _lanesWhy = null;
+            _ownName = null;
         }
 
         void Activate(Segment seg, Lane? lane) // caller holds _sync

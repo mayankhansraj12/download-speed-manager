@@ -49,9 +49,15 @@ internal static class NativeHost
                 // Remember which browser's extension got through, for Options → Browser. File I/O only: stdout
                 // carries nothing but replies. An older extension sends no fields; Firefox is known from the arguments.
                 BrowserSeen.Record(Str(message, "browser") ?? (firefox ? "Firefox" : null), Bool(message, "enabled"),
-                    Str(message, "extension"), DateTime.UtcNow);
+                    Str(message, "extension"), DateTime.UtcNow, Str(message, "self"), Str(message, "code"));
+                // The extension this app ships, so a copy the browser loaded from another folder can tell, and say where to get it.
+                var bundled = BrowserIntegration.BundledExtension();
                 // appVersion repeats version for extensions from 1.2.0 and earlier; it can go after one release.
-                return new { ok = true, app = AppPaths.AppId, protocol = Protocol, version = AppPaths.VersionText, appVersion = AppPaths.VersionText };
+                return new
+                {
+                    ok = true, app = AppPaths.AppId, protocol = Protocol, version = AppPaths.VersionText, appVersion = AppPaths.VersionText,
+                    extensionVersion = bundled?.Version, extensionDir = bundled?.Folder,
+                };
 
             case "update-status":
             {

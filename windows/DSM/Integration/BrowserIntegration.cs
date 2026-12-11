@@ -103,6 +103,33 @@ internal static class BrowserIntegration
         _ => seen is null ? "extension seen earlier" : $"extension last seen {seen.At.ToLocalTime():g}",
     };
 
+    /// <summary>
+    /// A second line for a browser whose extension is older than the one this app ships, or null. Pure.
+    /// The extension updates itself from the app's folder; this says when that hasn't happened, and why if it said why.
+    /// </summary>
+    /// <param name="bundled">The version in the app's extension folder (<see cref="BundledExtension"/>).</param>
+    public static string? ExtensionNote(BrowserState state, BrowserSeenInfo? seen, string? bundled)
+    {
+        if (state is not (BrowserState.Connected or BrowserState.ExtensionPaused)) return null;
+        if (BrowserSeen.ParseVersion(seen?.Extension) is not { } running || BrowserSeen.ParseVersion(bundled) is not { } ships) return null;
+        if (running >= ships)
+        {
+            // The manifest is this app's, or newer, and every worker of such a version says which code it is. One that
+            // doesn't is an older worker the browser kept when it was restarted after the update; only a reload replaces it.
+            return seen!.Code is null
+                ? "The browser still runs the background part of an older version. Open the extension's menu in the browser once to finish the update."
+                : null;
+        }
+        return seen!.Self switch
+        {
+            "store" => null, // the browser's store updates that copy
+            "elsewhere" => $"Its extension is version {seen.Extension}, added from another folder, so it can't update itself. Remove it in the browser and add the folder below.",
+            "stuck" => $"Its extension is still version {seen.Extension}. Reload it on the browser's extensions page, or restart the browser.",
+            _ when seen.Code is null => $"Its extension is still version {seen.Extension}. That version looks for new files every 30 minutes; reloading it on the browser's extensions page does it at once.",
+            _ => $"Its extension is still version {seen.Extension}. It updates itself to {bundled} within a few minutes; opening its menu does it at once.",
+        };
+    }
+
     /// <summary>Read-only look at the registry and the native host's record for one browser.</summary>
     public static BrowserFacts Facts(string browser)
     {
@@ -161,6 +188,24 @@ internal static class BrowserIntegration
             if (File.Exists(Path.Combine(candidate, "manifest.json"))) return candidate;
         }
         return null;
+    }
+
+    /// <summary>The extension this copy of the app ships: its folder and the version in its manifest (null when unreadable).</summary>
+    public static (string Folder, string? Version)? BundledExtension() =>
+        ExtensionFolder() is { } folder ? (folder, ManifestVersion(Path.Combine(folder, "manifest.json"))) : null;
+
+    internal static string? ManifestVersion(string manifestPath)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(manifestPath));
+            var version = document.RootElement.TryGetProperty("version", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+            return BrowserSeen.ParseVersion(version) is not null ? version : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static void Write(string path, Dictionary<string, object> manifest) =>

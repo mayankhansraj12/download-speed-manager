@@ -857,6 +857,29 @@ static Task BrowserStatusRules()
         var text = BrowserIntegration.Text(state, fresh);
         Check(text.Contains("connected") == (state == BrowserState.Connected), $"{state}: '{text}'");
     }
+
+    // The second line: an extension that is not the one this app ships.
+    static string? Note(BrowserState state, BrowserSeenInfo? seen, string? bundled) => BrowserIntegration.ExtensionNote(state, seen, bundled);
+    var current = fresh with { Extension = "1.5.1", Code = "1.5.1", Self = "current" }; // what a 1.5.1 extension sends
+    Check(Note(BrowserState.Connected, current, "1.5.1") is null, "the same version: nothing to say");
+    Check(Note(BrowserState.Connected, current, "1.5") is null, "an extension newer than the app is left alone");
+    Check(Note(BrowserState.Connected, current with { Extension = "1.5.1.0" }, "1.5.1") is null, "1.5.1.0 is 1.5.1");
+    Check(Note(BrowserState.Connected, current with { Extension = "1.10.0", Code = "1.10.0" }, "1.9.0") is null, "by number: 1.10 is newer than 1.9");
+    Check(Note(BrowserState.Connected, current, "1.6.0") is { } behind && behind.Contains("still version 1.5.1") && behind.Contains("1.6.0") && behind.Contains("few minutes"), "older: it says both versions");
+    Check(Note(BrowserState.Connected, fresh, "1.5.1") is { } old && old.Contains("still version 1.2.1") && old.Contains("30 minutes"), "an extension from before 1.5.1 looks every 30 minutes");
+    Check(Note(BrowserState.ExtensionPaused, current with { Enabled = false }, "1.6.0") is not null, "also while its switch is off");
+    Check(Note(BrowserState.Connected, current with { Self = "elsewhere" }, "1.6.0") is { } other && other.Contains("another folder"), "added from another folder");
+    Check(Note(BrowserState.Connected, current with { Self = "stuck" }, "1.6.0") is { } stuck && stuck.Contains("Reload it"), "a reload that didn't help");
+    Check(Note(BrowserState.Connected, current with { Self = "store" }, "1.6.0") is null, "a store copy is the browser's to update");
+    // Seen in Chrome and Edge 158: after an update with the browser closed, the new manifest runs with the old worker.
+    Check(Note(BrowserState.Connected, fresh with { Extension = "1.5.1" }, "1.5.1") is { } stale && stale.Contains("background part of an older version"), "the new manifest with a worker that doesn't say its code");
+    Check(Note(BrowserState.Connected, current with { Code = "1.5.0" }, "1.5.1") is null, "a worker that knows it is older reloads by itself: nothing to say");
+    Check(Note(BrowserState.Connected, current with { Extension = null }, "1.6.0") is null, "an extension that didn't say its version");
+    Check(Note(BrowserState.Connected, current, null) is null && Note(BrowserState.Connected, null, "1.6.0") is null, "nothing known: nothing said");
+    foreach (var state in Enum.GetValues<BrowserState>().Where(s => s is not (BrowserState.Connected or BrowserState.ExtensionPaused)))
+        Check(Note(state, current, "1.6.0") is null, $"{state}: no note when the browser's extension isn't talking");
+    Check(BrowserSeen.ParseVersion("1.4") == new Version(1, 4, 0, 0) && BrowserSeen.ParseVersion("1.4.0.7") == new Version(1, 4, 0, 7), "versions are padded with zeros");
+    Check(BrowserSeen.ParseVersion("1.4.0-beta") is null && BrowserSeen.ParseVersion("") is null && BrowserSeen.ParseVersion(null) is null && BrowserSeen.ParseVersion("99999999999.0") is null, "not versions");
     return Task.CompletedTask;
 }
 
@@ -889,6 +912,14 @@ static async Task BrowserSeenRecords()
 
             Ping("""{"type":"ping","browser":"edge","extension":"<script>"}""");
             Check(BrowserSeen.Read("Edge") is { Extension: null }, "a version that isn't one is not stored");
+
+            Ping("""{"type":"ping","browser":"Chrome","enabled":true,"extension":"1.5.1","code":"1.5.1","self":"elsewhere"}""");
+            Check(BrowserSeen.Read("Chrome") is { Extension: "1.5.1", Code: "1.5.1", Self: "elsewhere" }, "what the extension says about its own version is kept");
+            Ping("""{"type":"ping","browser":"Chrome","enabled":true,"extension":"1.5.1","code":"1.5.1","self":"current"}""");
+            Check(BrowserSeen.Read("Chrome") is { Self: "current" }, "a new answer replaces the record within the minute");
+            Ping("""{"type":"ping","browser":"Chrome","enabled":true,"extension":"1.5.1","code":"../x","self":"<b>anything</b>"}""");
+            Check(BrowserSeen.Read("Chrome") is { Self: null, Code: null }, "only versions and the known answers are stored");
+            Check(BrowserSeen.Read("Brave") is { Self: null, Code: null }, "a record from an older extension has neither");
 
             var blocker = Path.Combine(dir, "a file");
             File.WriteAllText(blocker, "");
@@ -938,6 +969,19 @@ static Task VersionStrings()
         Check(reply.GetProperty("version").GetString() == AppPaths.VersionText, "ping version: " + reply.GetProperty("version"));
         Check(reply.GetProperty("appVersion").GetString() == AppPaths.VersionText, "ping appVersion");
         Check(reply.GetProperty("protocol").GetInt32() == NativeHost.Protocol && NativeHost.Protocol == 1, "ping protocol");
+        // The extension this copy ships: the folder next to the app (or the source tree), and the version in its manifest.
+        var bundled = BrowserIntegration.BundledExtension();
+        Check(bundled is { Version: not null } && File.Exists(Path.Combine(bundled.Value.Folder, "manifest.json")), $"bundled extension: {bundled}");
+        Check(reply.GetProperty("extensionVersion").GetString() == bundled!.Value.Version, "ping extensionVersion: " + reply.GetProperty("extensionVersion"));
+        Check(reply.GetProperty("extensionDir").GetString() == bundled.Value.Folder, "ping extensionDir");
+        var manifest = Path.Combine(BrowserSeen.FolderOverride, "manifest.json");
+        Directory.CreateDirectory(BrowserSeen.FolderOverride);
+        File.WriteAllText(manifest, """{ "version": "1.5.1" }""");
+        Check(BrowserIntegration.ManifestVersion(manifest) == "1.5.1", "a manifest's version is read");
+        File.WriteAllText(manifest, """{ "version": "1.5.1-beta" }""");
+        Check(BrowserIntegration.ManifestVersion(manifest) is null, "a version that isn't one is not passed on");
+        File.WriteAllText(manifest, "{ half a file");
+        Check(BrowserIntegration.ManifestVersion(manifest) is null && BrowserIntegration.ManifestVersion(manifest + ".missing") is null, "an unreadable manifest is no version");
     }
     finally
     {

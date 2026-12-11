@@ -577,6 +577,27 @@ internal sealed class Shell : ApplicationContext
         return form;
     }
 
+    private readonly Dictionary<string, ChecksumForm> _checksums = [];
+
+    /// <summary>Open, or bring forward, a download's Checksum window.</summary>
+    public ChecksumForm ShowChecksum(DownloadItem item)
+    {
+        if (!_checksums.TryGetValue(item.Id, out var form) || form.IsDisposed)
+        {
+            var created = new ChecksumForm(this, item);
+            created.FormClosed += (_, _) =>
+            {
+                if (_checksums.TryGetValue(item.Id, out var current) && current == created) _checksums.Remove(item.Id);
+            };
+            _checksums[item.Id] = form = created;
+        }
+        if (Headless) return form; // tests: no window appears on the desktop
+        form.Show();
+        if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal;
+        form.Activate();
+        return form;
+    }
+
     /// <summary>A download handed over while a Refresh address window waits: when it fits that download it goes to the
     /// window instead of becoming a new download. The window's user still has to press Continue.</summary>
     internal bool OfferToRefresh(AddRequest request)
@@ -601,12 +622,13 @@ internal sealed class Shell : ApplicationContext
         if (_progress.Remove(item.Id, out var form)) form.Close();
     }
 
-    /// <summary>Close every window of a download that is being deleted: its progress, Properties and Refresh address.</summary>
+    /// <summary>Close every window of a download that is being deleted: its progress, Properties, Refresh address and Checksum.</summary>
     public void CloseWindows(DownloadItem item)
     {
         CloseProgress(item);
         if (_properties.Remove(item.Id, out var properties)) properties.Close();
         if (_refresh.Remove(item.Id, out var refresh)) refresh.Close();
+        if (_checksums.Remove(item.Id, out var checksum)) checksum.Close();
     }
 
     public void ShowOptions(OptionsTab tab = OptionsTab.General)
@@ -668,6 +690,7 @@ internal sealed class Shell : ApplicationContext
         foreach (var form in _progress.Values.ToList()) form.Close();
         foreach (var form in _properties.Values.ToList()) form.Close();
         foreach (var form in _refresh.Values.ToList()) form.Close();
+        foreach (var form in _checksums.Values.ToList()) form.Close();
         _main.Hide();
         try
         {

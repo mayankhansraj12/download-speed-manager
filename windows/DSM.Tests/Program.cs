@@ -115,6 +115,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("keep-awake follows the downloads", KeepAwakeFollowsDownloads),
     ("keep-awake with the real Windows request", KeepAwakeWithWindows),
     ("a new address continues the download from the saved progress", RebindContinues),
+    ("a new address that gives another file is refused, and nothing changes", RebindRefuses),
+    ("with no validators in common, more of the part is compared", RebindWithoutValidators),
     ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
@@ -2636,6 +2638,86 @@ static async Task RebindContinues()
             Check(statuses.SequenceEqual([DownloadStatus.Paused, DownloadStatus.Connecting, DownloadStatus.Downloading, DownloadStatus.Completed]), string.Join(", ", statuses));
         var done = await d.RebindAsync(new NewAddress(b.BaseUrl + "/file"));
         Check(done.Outcome == RebindOutcome.Completed, $"a complete download takes no new address: {done.Outcome}");
+    });
+}
+
+static async Task RebindRefuses()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    var other = body.Select(b => (byte)(b ^ 0x5A)).ToArray(); // the same size, other bytes everywhere
+    var refuse = false;
+    using var a = new RangeServer(body) { DelayFor = _ => 25, Accepts = _ => !refuse };
+    using var good = new RangeServer(body) { DelayFor = _ => 25 };
+    using var smaller = new RangeServer(body[..(6 * MB)]);
+    using var otherTag = new RangeServer(body) { ETag = "\"v2\"" };
+    using var otherBytes = new RangeServer(other);
+    using var portal = new RangeServer(body) { Portal = true };
+    using var forbidden = new RangeServer(body) { Accepts = _ => false };
+    var fault = Http.ConnectFault;
+    Http.ConnectFault = host => host == "gone.invalid" ? SocketError.HostNotFound : null;
+    try
+    {
+        await WithTemp(async dir =>
+        {
+            var d = await PausedWithProgress(a, dir);
+            refuse = true;
+            await d.StartAsync();
+            var sidecar = Path.Combine(dir, "test file.bin.part.dsm");
+            string State() => $"{d.Url}|{string.Join(";", d.Headers.OrderBy(h => h.Key))}|{d.Status}|{d.Error}|{d.LinkExpired}|{d.FirstAddress}|{File.ReadAllText(sidecar)}";
+            var before = State();
+            var cases = new (string Url, RebindOutcome Expect)[]
+            {
+                (smaller.BaseUrl + "/file", RebindOutcome.DifferentSize),
+                (otherTag.BaseUrl + "/file", RebindOutcome.DifferentVersion),
+                (otherBytes.BaseUrl + "/file", RebindOutcome.DifferentContent),
+                (good.BaseUrl + "/norange", RebindOutcome.NotResumable),
+                (portal.BaseUrl + "/file", RebindOutcome.WebPage),
+                (forbidden.BaseUrl + "/file", RebindOutcome.Refused),
+                ("http://gone.invalid/file", RebindOutcome.Unreachable),
+                ("ftp://example.com/file", RebindOutcome.BadAddress),
+            };
+            foreach (var (url, expect) in cases)
+            {
+                var result = await d.RebindAsync(new NewAddress(url));
+                Console.WriteLine($"      {expect}: {result.Message}");
+                Check(result.Outcome == expect, $"{url}: {result.Outcome} ({result.Message}), expected {expect}");
+                Check(State() == before, $"{expect}: something changed");
+            }
+
+            var ok = await d.RebindAsync(new NewAddress(good.BaseUrl + "/file"));
+            Check(ok.Ok, $"a good address afterwards: {ok.Outcome}: {ok.Message}");
+            var run = d.StartAsync();
+            await WaitUntil(() => d.Status == DownloadStatus.Downloading, "the download to run");
+            var busy = await d.RebindAsync(new NewAddress(good.BaseUrl + "/file"));
+            Check(busy.Outcome == RebindOutcome.Busy, $"while it runs: {busy.Outcome}");
+            await run;
+            Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
+        });
+    }
+    finally
+    {
+        Http.ConnectFault = fault;
+    }
+}
+
+static async Task RebindWithoutValidators()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var a = new RangeServer(body) { DelayFor = _ => 25 };
+    using var bare = new RangeServer(body) { ETag = null };
+    using var dated = new RangeServer(body) { ETag = "W/\"v1\"", LastModified = "Tue, 01 Dec 2026 10:00:00 GMT" };
+    await WithTemp(async dir =>
+    {
+        var d = await PausedWithProgress(a, dir);
+        var result = await d.RebindAsync(new NewAddress(bare.BaseUrl + "/file"));
+        Check(result.Ok && result.Validators == ValidatorMatch.None && result.Samples is > 8 and <= 24, $"{result.Outcome}, {result.Validators}, {result.Samples} samples");
+        Check(bare.Log.Count(r => !r.Probe) == result.Samples, $"{bare.Log.Count(r => !r.Probe)} requests for {result.Samples} samples");
+        Check(result.SampledBytes <= 24 * 16 * KB, $"{result.SampledBytes} bytes compared");
+        // The sidecar keeps what was known ("v1") where the new address says nothing; a weak tag that agrees is no disagreement.
+        var weak = await d.RebindAsync(new NewAddress(dated.BaseUrl + "/file"));
+        Check(weak.Ok && weak.Validators == ValidatorMatch.None, $"a weak tag that agrees: {weak.Outcome}, {weak.Validators}: {weak.Message}");
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
     });
 }
 

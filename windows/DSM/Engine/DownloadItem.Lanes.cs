@@ -134,7 +134,7 @@ public sealed partial class DownloadItem
     /// <summary>The speed a new connection on this lane can expect: what its own connections manage, when that is known.</summary>
     private double HelperSpeed(Lane? lane) => lane is { ConnSpeed: > 0 } ? Math.Max(lane.ConnSpeed, MinHelperSpeed) : HelperSpeed();
 
-    /// <summary>Look at the networks: check the new ones. Runs on a pool thread; the transfer never waits for it.</summary>
+    /// <summary>Look at the networks: close the lanes whose network is no longer offered, and check the new ones. Runs on a pool thread; the transfer never waits for it.</summary>
     private void PlanLanes(CancellationToken token) => _ = Task.Run(async () =>
     {
         try
@@ -169,11 +169,14 @@ public sealed partial class DownloadItem
                 }
                 (links, why, _) = NetLinks.ExtraFor(url, server, _limiter.Rate > 0 || _global is { Rate: > 0 });
             }
+            var close = new List<Lane>();
             var start = new List<Lane>();
             lock (_sync)
             {
                 _lanesWhy = why;
                 WakeLanes(); // something about the networks changed: a lane that rests is worth another look
+                foreach (var lane in _lanes)
+                    if (lane.State != LaneState.Gone && !links.Any(l => l.Key == lane.Link.Key)) close.Add(lane);
                 var cap = Math.Max(1, Math.Min(Connections, (MaxConnectionsInAll - Connections) / Math.Max(1, links.Count)));
                 foreach (var link in links)
                 {
@@ -190,6 +193,7 @@ public sealed partial class DownloadItem
                     start.Add(lane);
                 }
             }
+            foreach (var lane in close) Close(lane, LaneState.Gone, why ?? "it is no longer available");
             foreach (var lane in start) join(lane);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { /* paused or cancelled */ }
@@ -384,6 +388,7 @@ public sealed partial class DownloadItem
             reschedule = _reschedule;
         }
         foreach (var cts in release) TryCancel(cts);
+        if (state == LaneState.Gone) LetGo([lane]);
         reschedule?.Invoke();
     }
 

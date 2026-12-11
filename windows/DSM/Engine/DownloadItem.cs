@@ -561,7 +561,13 @@ public sealed partial class DownloadItem
         else _diskError = error;
     }
 
-    private void OnNetworkChanged() => Nudge(everything: false);
+    private void OnNetworkChanged()
+    {
+        Nudge(everything: false);
+        Action? replan;
+        lock (_sync) replan = _replan;
+        replan?.Invoke(); // a network came or went: the lanes follow
+    }
 
     /// <summary>Called by <see cref="Tick"/> when it sees a gap; tests call it directly.</summary>
     internal void OnWake() => Nudge(everything: true);

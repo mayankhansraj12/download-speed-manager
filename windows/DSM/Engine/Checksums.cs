@@ -154,10 +154,10 @@ public static partial class Checksums
         var length = Bytes(algorithm) * 2;
         var named = new HashSet<string>();
         var all = new HashSet<string>();
-        foreach (var raw in text.Split('\n'))
+        // Not the empty lines, the comments, or a name written with escapes.
+        var lines = text.Split('\n').Select(raw => raw.Trim('\r', ' ', '\t', '﻿')).Where(line => line.Length > 0 && line[0] is not ('#' or '\\'));
+        foreach (var line in lines)
         {
-            var line = raw.Trim('\r', ' ', '\t', '﻿');
-            if (line.Length == 0 || line[0] is '#' or '\\') continue; // a comment, or a name written with escapes
             string hex, name;
             if (Tagged().Match(line) is { Success: true } tag)
             {

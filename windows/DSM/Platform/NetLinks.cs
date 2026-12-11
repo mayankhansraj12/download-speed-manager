@@ -112,9 +112,8 @@ public static class NetLinks
         if (own is null) return ([], "Windows' own route couldn't be told");
         if (own.Kind is LinkKind.Vpn or LinkKind.Virtual) return ([], $"{own.Adapter.Name} is a VPN: other networks would go around it");
         var links = new List<NetLink>();
-        foreach (var v in views)
+        foreach (var v in views.Where(v => chosen.Contains(v.Adapter.Id)))
         {
-            if (!chosen.Contains(v.Adapter.Id)) continue;
             var ok = v.Use is LinkUse.Usable or LinkUse.SameRouter                 // ticked by hand: the user decides about the same router
                 || (v.Use == LinkUse.Metered && useMetered && !limited);           // paid data is not spent on going faster than the limit
             if (ok && v.Link is { } link) links.Add(link);

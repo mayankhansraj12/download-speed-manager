@@ -139,6 +139,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
     ("a connection pinned to a network leaves from its address, and never borrows another network's", PinnedConnections),
     ("an extra network carries part of the file", ExtraNetworkCarriesBytes),
+    ("the server's connection cap is kept per network", CapPerNetwork),
     ("which networks may be used: the rules", NetworkRules),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
@@ -3435,6 +3436,27 @@ static async Task ExtraNetworkCarriesBytes()
         Check(Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
         Check(!Http.HasClient(Fake("A", NetA)) && !Http.HasClient(Fake("B", NetB)), "a network's client was kept after the last download let go of it");
         NeverFailed(statuses, "two extra networks");
+    }));
+}
+
+static async Task CapPerNetwork()
+{
+    var body = RandomNumberGenerator.GetBytes(12 * MB);
+    using var server = new RangeServer(body) { MaxConnectionsPerRemote = 2, DelayFor = _ => 20 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 6);
+        var statuses = Record(d);
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.MaxServingFrom(Own) <= 2 && server.MaxServingFrom(NetA) <= 2, $"{server.MaxServingFrom(Own)} and {server.MaxServingFrom(NetA)} at once");
+        Check(server.MaxServing > 2, $"{server.MaxServing} at once in all: the cap of one network held the other back");
+        Check(LaneOf(d, "A").State == LaneState.Active && LaneOf(d, "A").Bytes > 0, $"A is {LaneOf(d, "A").State}");
+        // Each network learns its own cap: four refusals take it from 6 connections to 2, and one more is tried now and then.
+        Check(server.RefusedFrom(Own) <= 8 && server.RefusedFrom(NetA) <= 8,
+            $"refused {server.RefusedFrom(Own)} times on the own route and {server.RefusedFrom(NetA)} times on the extra network");
+        NeverFailed(statuses, "a cap per address");
     }));
 }
 

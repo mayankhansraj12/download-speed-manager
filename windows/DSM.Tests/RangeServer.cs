@@ -39,6 +39,7 @@ internal sealed class RangeServer : IDisposable
     private readonly ConcurrentDictionary<string, long> _bytesFrom = new();
     private readonly ConcurrentDictionary<string, int> _servingFrom = new();
     private readonly ConcurrentDictionary<string, int> _maxServingFrom = new();
+    private readonly ConcurrentDictionary<string, int> _refusedFrom = new();
     private readonly ConcurrentDictionary<string, byte> _dropped = new();
     private readonly ConcurrentDictionary<string, byte> _silenced = new();
 
@@ -71,6 +72,9 @@ internal sealed class RangeServer : IDisposable
 
     /// <summary>The most transfers that ran at once for the client address <paramref name="remote"/>.</summary>
     public int MaxServingFrom(string remote) => _maxServingFrom.GetValueOrDefault(remote);
+
+    /// <summary>How often the client address <paramref name="remote"/> was answered 429 for having too many transfers.</summary>
+    public int RefusedFrom(string remote) => _refusedFrom.GetValueOrDefault(remote);
 
     /// <summary>One network of the client is gone: its connections are reset now, and new ones when they are accepted.</summary>
     public void Drop(string remote)
@@ -276,6 +280,7 @@ internal sealed class RangeServer : IDisposable
         {
             if (serving > MaxConnections || servingHere > MaxConnectionsPerRemote)
             {
+                _refusedFrom.AddOrUpdate(remote, 1, (_, n) => n + 1);
                 await WriteAsync(stream, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n");
                 return true;
             }

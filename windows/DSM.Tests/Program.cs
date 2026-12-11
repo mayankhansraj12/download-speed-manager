@@ -35,6 +35,8 @@ Func<string, long?> unknownSpace = _ => null;
 DiskSpace.FreeOverride = unknownSpace;
 // No test takes a real power request by accident; KeepAwakeWithWindows asks Windows on purpose and puts this back.
 KeepAwake.Apply = _ => true;
+// No test sleeps, hibernates or shuts down the PC. Tests that need to see the call put their own hook here and restore this one.
+PowerActions.Apply = _ => true;
 // A test that breaks inside a window must fail, not open Windows Forms' "unhandled exception" dialog and wait for a click.
 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
 
@@ -148,6 +150,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("no colour outside the palette", NoColourOutsideThePalette),
     ("a contrast switch builds the main window again", ContrastSwitchRebuilds),
     ("the queue reads the time from a clock tests can set", QueueClock),
+    ("a test copy never sleeps, hibernates or shuts down the PC", TestCopyLeavesPowerAlone),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -3963,6 +3966,29 @@ static Task QueueClock() => WithDataDir(_ =>
     Check(berlin.Local == new DateTime(2027, 3, 28, 3, 0, 0), $"the wall clock jumps: {berlin.Local}");
     return Task.CompletedTask;
 });
+
+static Task TestCopyLeavesPowerAlone()
+{
+    Check(!AppPaths.RealPower, "the tests must run as a test copy");
+    Check(PowerActions.Apply is not null && !PowerActions.Simulated, "the test runner must replace the power calls before the first test");
+    var apply = PowerActions.Apply;
+    try
+    {
+        var done = new List<WhenDone>();
+        PowerActions.Apply = action => { done.Add(action); return true; };
+        Check(PowerActions.Do(WhenDone.Hibernate) && done.SequenceEqual([WhenDone.Hibernate]), "the hook stands in for Windows");
+        // Without the hook, a copy with a test data folder only pretends. Nothing is "done" here: only the rule is read.
+        PowerActions.Apply = null;
+        var pretend = PowerActions.Simulated;
+        PowerActions.Apply = apply;
+        Check(pretend, "a test copy must only pretend");
+    }
+    finally
+    {
+        PowerActions.Apply = apply;
+    }
+    return Task.CompletedTask;
+}
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

@@ -18,6 +18,7 @@ internal sealed class Shell : ApplicationContext
     private readonly HashSet<string> _failedTold = [];
     private readonly Digest _finished;
     private readonly Digest _failed;
+    private readonly Digest _mismatched;
     private readonly System.Windows.Forms.Timer _trayTimer = new() { Interval = 1000 };
     private readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = 20_000 }; // first check 20 s after start
     private readonly ToolStripMenuItem _trayInstall = new() { Visible = false };
@@ -59,6 +60,7 @@ internal sealed class Shell : ApplicationContext
         // Downloads that end within a moment of each other make one notice ("3 downloads complete: …"), not one each.
         _finished = new Digest(items => Notice(Digest.Summary("Download complete", "downloads complete", items), ToolTipIcon.Info));
         _failed = new Digest(items => Notice(Digest.Summary("Download failed", "downloads failed", items), ToolTipIcon.Error));
+        _mismatched = new Digest(items => Notice(Digest.Summary("Checksum doesn't match", "downloads don't match their checksums", items), ToolTipIcon.Warning));
         BuildTray();
         if (_clipboard is not null)
         {
@@ -835,7 +837,8 @@ internal sealed class Shell : ApplicationContext
         if (_refresh.Remove(item.Id, out var refresh)) refresh.Close(); // a complete download needs no new address
         if (_quiet.Remove(item.Id)) return;
         if (Settings.ShowCompletionDialog) new CompletedForm(this, item).Show(); // the dialog says it
-        else _finished.Add(item.DisplayName);
+        else if (item.Verify == VerifyState.Mismatch) _mismatched.Add(item.DisplayName, Format.Checksum(item));
+        else _finished.Add(item.DisplayName, item.Verify == VerifyState.Verified ? Format.Checksum(item) : "");
     }
 
     /// <summary>
@@ -914,6 +917,7 @@ internal sealed class Shell : ApplicationContext
             _clipboard?.Dispose();
             _finished.Dispose();
             _failed.Dispose();
+            _mismatched.Dispose();
         }
         base.Dispose(disposing);
     }

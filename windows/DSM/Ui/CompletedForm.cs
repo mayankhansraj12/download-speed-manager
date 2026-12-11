@@ -7,17 +7,19 @@ internal sealed class CompletedForm : Form
 {
     public CompletedForm(Shell shell, DownloadItem item)
     {
-        UiKit.Dialog(this, "Download complete");
+        var mismatch = item.Verify == VerifyState.Mismatch;
+        var verdict = Format.Checksum(item);
+        UiKit.Dialog(this, mismatch ? "Download finished, checksum doesn't match" : "Download complete");
         Icon = shell.AppIcon;
 
         var grid = UiKit.Grid(0, 100);
         var icon = new PictureBox
         {
-            Image = Glyphs.Render(Glyphs.Check, LogicalToDeviceUnits(36), Theme.Success),
+            Image = Glyphs.Render(mismatch ? Glyphs.Info : Glyphs.Check, LogicalToDeviceUnits(36), mismatch ? Theme.Danger : Theme.Success),
             SizeMode = PictureBoxSizeMode.CenterImage,
             Size = new Size(LogicalToDeviceUnits(48), LogicalToDeviceUnits(48)),
             Margin = new Padding(0, 0, 12, 0),
-        }.Picture("Done");
+        }.Picture(mismatch ? "Warning" : "Done");
         var heading = new Label
         {
             Text = item.DisplayName,
@@ -31,7 +33,7 @@ internal sealed class CompletedForm : Form
         var dontShow = new CheckBox { Text = "&Don't show this again", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
         var risk = Http.RiskOf(item.DisplayName);
         grid.Controls.Add(icon, 0, 0);
-        grid.SetRowSpan(icon, 4);
+        grid.SetRowSpan(icon, 5);
         grid.Controls.Add(heading, 1, 0);
         grid.Controls.Add(details, 1, 1);
         if (Http.DescribeRisk(item.DisplayName) is { } warning)
@@ -42,12 +44,19 @@ internal sealed class CompletedForm : Form
             note.ForeColor = risk == NameRisk.Disguised ? Theme.DangerText : Theme.WarningText;
             grid.Controls.Add(note, 1, 2);
         }
-        grid.Controls.Add(dontShow, 1, 3);
+        if (verdict.Length > 0)
+        {
+            // Whose checksum, and what the comparison found: beside the buttons that open the file.
+            var line = UiKit.Caption(verdict, data: true);
+            line.MaximumSize = new Size(this.Em(420), 0);
+            line.ForeColor = item.Verify switch { VerifyState.Verified => Theme.SuccessText, VerifyState.Mismatch => Theme.DangerText, _ => Theme.WarningText };
+            grid.Controls.Add(line, 1, 3);
+        }
+        grid.Controls.Add(dontShow, 1, 4);
 
         var open = UiKit.Button("&Open", (_, _) =>
         {
-            if (item.TargetPath is { } path) Shell.Open(path);
-            Close();
+            if (shell.OpenFile(item, this)) Close();
         });
         var folder = UiKit.Button("Open &folder", (_, _) =>
         {
@@ -55,13 +64,16 @@ internal sealed class CompletedForm : Form
             Close();
         });
         var close = UiKit.Button("Close", (_, _) => Close());
-        var buttons = UiKit.ButtonRow(close, folder, open);
+        var again = UiKit.Button("Download &again…", (_, _) => { if (shell.DownloadAgain(item, this)) Close(); });
+        var delete = UiKit.Button("De&lete file…", (_, _) => { if (shell.DeleteFile(item, this)) Close(); });
+        var buttons = mismatch ? UiKit.ButtonRow(close, delete, again, folder, open) : UiKit.ButtonRow(close, folder, open);
         Controls.Add(grid);
         Controls.Add(buttons);
         // The dialog sizes itself to its text; with a short name and folder it must still fit the buttons.
         MinimumSize = SizeFromClientSize(new Size(buttons.GetPreferredSize(Size.Empty).Width, 0));
         // A name posing as another type: Enter opens the folder, so the program isn't started by reflex.
-        var main = risk == NameRisk.Disguised ? folder : open;
+        // A file that isn't what it should be is not opened by reflex either.
+        var main = risk == NameRisk.Disguised || mismatch ? folder : open;
         Theme.Tint(main, ButtonRole.Go);
         AcceptButton = main;
         CancelButton = close;
@@ -73,7 +85,7 @@ internal sealed class CompletedForm : Form
             Activate();
             TopMost = false;
             // A screen reader reads the title and the focused button; the name, size and any warning are plain text it would skip.
-            Announcer.Say(string.Join(" ", new[] { $"Download complete: {item.DisplayName}.", details.Text + ".", Http.DescribeRisk(item.DisplayName) }
+            Announcer.Say(string.Join(" ", new[] { $"{(mismatch ? "Download finished" : "Download complete")}: {item.DisplayName}.", verdict.Length > 0 ? verdict : null, details.Text + ".", Http.DescribeRisk(item.DisplayName) }
                 .Where(s => s is not null)), important: true);
         };
         FormClosed += (_, _) =>

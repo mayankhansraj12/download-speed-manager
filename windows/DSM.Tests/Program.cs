@@ -200,6 +200,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a checksum published next to the address is found, without the sign-in", ChecksumFileLookup),
     ("the list, Properties and the completion dialog say what the checksum found", ChecksumShown),
     ("the Checksum window checks, copies, pastes and offers what to do about a mismatch", ChecksumWindow),
+    ("one notice says a download is verified, or that it doesn't match", ChecksumNotices),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -3506,7 +3507,7 @@ static List<Form> AppWindows(Shell shell, DownloadQueue queue)
         new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.ExitApp, "All downloads have finished.", "A note.", 60),
         new CountdownForm(shell, WhenDone.Sleep, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.Hibernate, "All downloads have finished.", null, 60),
         new LimitRuleForm(shell, null), new StartAtForm(shell, [paused]),
-        new ChecksumForm(shell, paused), new ChecksumForm(shell, done), new ChecksumForm(shell, Unmatched()),
+        new ChecksumForm(shell, paused), new ChecksumForm(shell, done), new ChecksumForm(shell, Unmatched()), new CompletedForm(shell, Unmatched()),
         new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe", StartAt: DateTime.Today.AddDays(1).AddHours(1)), shell.AppIcon),
     };
     windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
@@ -3685,6 +3686,7 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
     Expect(new ChecksumForm(shell, queue.Find("a1")!), "Expected checksum", "Paste", "SHA-256 of the file", "Check now", "Close");
     Expect(new ChecksumForm(shell, queue.Find("a2")!), "Expected checksum", "Paste", "SHA-256 of the file", "Save", "Close");
     Expect(new ChecksumForm(shell, Unmatched()), "Expected checksum", "Paste", "SHA-256 of the file", "Copy", "Check now", "Download again…", "Delete file…", "Close");
+    Expect(new CompletedForm(shell, Unmatched()), "Don't show this again", "Open", "Open folder", "Download again…", "Delete file…", "Close");
     Expect(new ProgressForm(shell, queue.Find("a2")!),
         "Limit this download to", "Close this window when the download finishes", "Show connections", "Resume", "Stop");
     Expect(new ProgressForm(shell, queue.Find("a1")!),
@@ -6249,6 +6251,22 @@ static Task ChecksumShown()
         Check(!Fields("n1").Keys.Any(rows.Contains), "Properties shows empty checksum rows");
         Check(Fields("p1").Keys.Intersect(rows).SequenceEqual(["Checksum", "Expected checksum"]), "an unfinished download: what is expected, no hash yet");
 
+        // The completion dialog of a file that doesn't match: a warning, and Enter doesn't open the file.
+        var warning = new CompletedForm(shell, Item("m1"));
+        ShowOffScreen(warning);
+        var buttons = AllControls(warning).OfType<Button>().Where(b => b.Visible).Select(b => b.Text).ToList();
+        Check(warning.Text == "Download finished, checksum doesn't match" && buttons.Contains("Download &again…") && buttons.Contains("De&lete file…"), warning.Text + ": " + string.Join(", ", buttons));
+        Check(((Button)warning.AcceptButton!).Text == "Open &folder", "Enter opens a file that doesn't match its checksum");
+        Check(AllControls(warning).OfType<Label>().Any(l => l.Text == said[1] && l.ForeColor == Theme.DangerText), "the warning is in the dialog, in red");
+        Check(AllControls(warning).OfType<PictureBox>().Single().AccessibleName == "Warning", "the picture says Done");
+        warning.Close();
+        var fine = new CompletedForm(shell, Item("v1"));
+        ShowOffScreen(fine);
+        Check(fine.Text == "Download complete" && ((Button)fine.AcceptButton!).Text == "&Open", "a verified download is an ordinary finished one");
+        Check(AllControls(fine).OfType<Label>().Any(l => l.Text == said[0] && l.ForeColor == Theme.SuccessText), "and its dialog says so, in green");
+        Check(!AllControls(fine).OfType<Button>().Any(b => b.Text.Contains("again")), "no second download is offered for it");
+        fine.Close();
+
         // The list: the Status column and the row's tooltip.
         var main = shell.MainWindow;
         ShowOffScreen(main);
@@ -6360,6 +6378,39 @@ static Task ChecksumWindow() => WithTemp(async folder =>
         (Announcer.Heard, Shell.ClipboardOverride, Shell.CopyOverride, Shell.ConfirmOverride, FileHasher.AfterBlock) = (null, null, null, null, null);
     }
 });
+
+static async Task ChecksumNotices()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    var notices = new List<(string Title, string Text)>();
+    var quiet = Digest.QuietMs;
+    Digest.QuietMs = 150;
+    Shell.Noticed = (title, text) => { lock (notices) notices.Add((title, text)); };
+    try
+    {
+        await OnUi(async (shell, queue, _) =>
+        {
+            var good = shell.Add(new AddRequest(server.BaseUrl + "/file", "good.bin", Checksum: Sha(body)), quiet: false)!;
+            await WaitUntil(() => { lock (notices) return notices.Count == 1; }, "the first notice");
+            var bad = shell.Add(new AddRequest(server.BaseUrl + "/file", "bad.bin", Checksum: new string('0', 64)), quiet: false)!;
+            await WaitUntil(() => { lock (notices) return notices.Count == 2; }, "the second notice");
+            Check(good.Verify == VerifyState.Verified && bad.Verify == VerifyState.Mismatch, $"{good.Verify}, {bad.Verify}");
+            lock (notices)
+            {
+                Check(notices[0] == ("Download complete", "good.bin. Verified: the file matches the SHA-256 you gave."), $"{notices[0]}");
+                Check(notices[1].Title == "Checksum doesn't match" && notices[1].Text.StartsWith("bad.bin. The file does not match the SHA-256 you gave.", StringComparison.Ordinal), $"{notices[1]}");
+            }
+            await Task.Delay(400);
+            lock (notices) Check(notices.Count == 2, "a download that doesn't match is told once, and not also as a failure or a completion");
+        });
+    }
+    finally
+    {
+        Shell.Noticed = null;
+        Digest.QuietMs = quiet;
+    }
+}
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

@@ -25,6 +25,8 @@ internal sealed class AddDownloadForm : Form
     private readonly Label _matchNote = UiKit.Caption("", data: true);              // "This looks like the rest of…" under the link's details
     private readonly Button _useMatch;
     private readonly PictureBox _icon = new() { SizeMode = PictureBoxSizeMode.CenterImage };
+    private readonly TextBox _checksum = new();
+    private readonly Label _checksumNote = UiKit.Caption("", muted: true, data: true); // what the checksum was read as, or why it wasn't
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 600 };
     private readonly System.Windows.Forms.Timer _folderDebounce = new() { Interval = 600 };
     private readonly System.Windows.Forms.Timer _tell = new() { Interval = 700 }; // the result of a link check is said once it has settled
@@ -100,6 +102,18 @@ internal sealed class AddDownloadForm : Form
         grid.SetColumnSpan(timed, 2);
         _startTime.Value = prefill.StartAt is { } at ? TimeOnly.FromDateTime(at) : new TimeOnly(1, 0);
         _startAt.Checked = prefill.StartAt is not null;
+        grid.Controls.Add(UiKit.Caption("Chec&ksum"), 0, 7);
+        _checksum.Width = width - this.Em(100);
+        _checksum.PlaceholderText = "Optional: the SHA-256 the website shows for this file";
+        grid.Controls.Add(_checksum, 1, 7);
+        grid.Controls.Add(UiKit.Button("&Paste", (_, _) => PasteChecksum()), 2, 7);
+        _checksumNote.MaximumSize = new Size(width, 0);
+        _checksumNote.Visible = false;
+        grid.Controls.Add(_checksumNote, 1, 8);
+        grid.SetColumnSpan(_checksumNote, 2);
+        _checksum.Text = prefill.Checksum ?? "";
+        _checksum.TextChanged += (_, _) => ShowChecksumNote();
+        ShowChecksumNote();
 
         var start = _start = UiKit.Button("&Start download", (_, _) => Finish(startNow: true));
         Theme.Tint(start, ButtonRole.Go);
@@ -314,6 +328,31 @@ internal sealed class AddDownloadForm : Form
         if (Visible && _nameNote.Visible && said != _nameNote.Text) Announcer.Say(_nameNote.Text, important: true);
     }
 
+    /// <summary>Under the checksum field: what the text is read as, a word about old kinds, or why it can't be read.</summary>
+    private Checksum? ShowChecksumNote()
+    {
+        var sum = Checksums.Parse(_checksum.Text, out var problem);
+        var text = problem ?? (sum is null ? "" : sum.Legacy
+            ? $"Read as {sum.Label}, an old kind of checksum: a match shows the file arrived undamaged, not that nobody replaced it on purpose."
+            : $"Read as {sum.Label}. The file is checked when it has finished.");
+        _checksumNote.Text = text;
+        _checksumNote.ForeColor = problem is not null ? Theme.DangerText : sum is { Legacy: true } ? Theme.WarningText : Theme.Muted;
+        _checksumNote.Visible = text.Length > 0;
+        _checksum.AccessibleDescription = text.Length > 0 ? text : null; // read with the field
+        return problem is null ? sum : null;
+    }
+
+    private void PasteChecksum()
+    {
+        if (Checksums.Parse(Shell.ClipboardText(), out _) is not { } sum)
+        {
+            Announcer.Say("The clipboard doesn't hold a checksum.");
+            return;
+        }
+        _checksum.Text = sum.Algorithm == "sha256" ? sum.Hex : sum.ToString();
+        _checksum.Focus();
+    }
+
     private void SetName(string name)
     {
         _updating = true;
@@ -360,9 +399,16 @@ internal sealed class AddDownloadForm : Form
             }
             startAt = Schedule.NextTime(time, Now);
         }
+        if (Checksums.Parse(_checksum.Text, out var problem) is null && problem is not null)
+        {
+            ShowChecksumNote();
+            _checksum.Focus();
+            Announcer.Say(problem, important: true);
+            return;
+        }
         var name = _name.Text.Trim();
         Result = new AddRequest(url, name.Length > 0 ? Http.Sanitize(name) : null, _folder.Text.Trim(),
-            (int)_connections.Value, _headers, startNow, StartAt: startAt);
+            (int)_connections.Value, _headers, startNow, StartAt: startAt, Checksum: _checksum.Text.Trim().Length > 0 ? _checksum.Text : null);
         DialogResult = DialogResult.OK;
         Close();
     }

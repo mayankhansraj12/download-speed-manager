@@ -201,6 +201,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the list, Properties and the completion dialog say what the checksum found", ChecksumShown),
     ("the Checksum window checks, copies, pastes and offers what to do about a mismatch", ChecksumWindow),
     ("one notice says a download is verified, or that it doesn't match", ChecksumNotices),
+    ("New download takes a checksum, and refuses one it can't read", NewDownloadChecksum),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -3680,9 +3681,9 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
     }
     Expect(shell.MainWindow, "Categories", "Downloads");
     Expect(new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon),
-        "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Download later", "Start download", "Cancel");
+        "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Checksum", "Paste", "Download later", "Start download", "Cancel");
     Expect(new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe", StartAt: DateTime.Today.AddDays(1).AddHours(1)), shell.AppIcon),
-        "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Start time", "Download later", "Schedule download", "Cancel");
+        "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Start time", "Checksum", "Paste", "Download later", "Schedule download", "Cancel");
     Expect(new ChecksumForm(shell, queue.Find("a1")!), "Expected checksum", "Paste", "SHA-256 of the file", "Check now", "Close");
     Expect(new ChecksumForm(shell, queue.Find("a2")!), "Expected checksum", "Paste", "SHA-256 of the file", "Save", "Close");
     Expect(new ChecksumForm(shell, Unmatched()), "Expected checksum", "Paste", "SHA-256 of the file", "Copy", "Check now", "Download again…", "Delete file…", "Close");
@@ -6410,6 +6411,43 @@ static async Task ChecksumNotices()
         Shell.Noticed = null;
         Digest.QuietMs = quiet;
     }
+}
+
+static Task NewDownloadChecksum()
+{
+    var heard = new List<string>();
+    string? clipboard = null;
+    Announcer.Heard = (text, _) => heard.Add(text);
+    Shell.ClipboardOverride = () => clipboard;
+    var sha = Sha("the file"u8);
+    return OnUi((shell, _, _) =>
+    {
+        try
+        {
+            var form = new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon);
+            ShowOffScreen(form);
+            var box = AllControls(form).OfType<TextBox>().Single(b => b.AccessibilityObject.Name == "Checksum");
+            Button Press(string text) => AllControls(form).OfType<Button>().Single(b => b.Text == text);
+            box.Text = sha[..40] + "zz";
+            Press("&Start download").PerformClick();
+            Check(form.Result is null && !form.IsDisposed && heard.Last().Contains("isn't a checksum"), "a download was added with a checksum that can't be read");
+            clipboard = $"SHA256 ({"tool.exe"}) = {sha}";
+            Press("&Paste").PerformClick();
+            Check(box.Text == sha && box.AccessibleDescription == "Read as SHA-256. The file is checked when it has finished.", $"{box.Text} / {box.AccessibleDescription}");
+            Press("&Start download").PerformClick();
+            Check(form.Result is { Checksum: not null } result && Checksums.Parse(result.Checksum, out _) == new Checksum("sha256", sha), "the checksum goes with the request");
+
+            var none = new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe", Checksum: "md5:" + new string('a', 32)), shell.AppIcon);
+            ShowOffScreen(none);
+            var filled = AllControls(none).OfType<TextBox>().Single(b => b.AccessibilityObject.Name == "Checksum");
+            Check(filled.Text.StartsWith("md5:", StringComparison.Ordinal) && filled.AccessibleDescription!.Contains("old kind of checksum"), "a checksum handed over with the link is shown, with its caution");
+            filled.Text = "";
+            AllControls(none).OfType<Button>().Single(b => b.Text == "Download &later").PerformClick();
+            Check(none.Result is { Checksum: null, StartNow: false }, "an empty field asks for no check");
+        }
+        finally { (Announcer.Heard, Shell.ClipboardOverride) = (null, null); }
+        return Task.CompletedTask;
+    });
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

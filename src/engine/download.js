@@ -10,6 +10,7 @@ import {
   nameRisk, probe, request, sameValidators, sanitizeFileName,
 } from "./http-client.js";
 import { Throttle, sleep } from "./throttle.js";
+import { fileStamp, fromSaved } from "./checksum.js";
 import {
   insertSegment, isDone, planSegments, receivedBytes, serializeSegments, splitForHelper, validSegments,
 } from "./segments.js";
@@ -167,6 +168,8 @@ export class Download extends EventEmitter {
   #park = null; // set while the segmented transfer runs
   #poke = null; // ends the current sleep of a wait
   #poked = false; // a nudge arrived while no wait was sleeping
+  #verifyDone = 0;
+  #verifyTotal = 0;
   #epoch = 0; // counts start(), cancel() and startOver(): a check of a new address applies only if none came since
   #rebinding = false; // a new address is being checked
   #startOver = false; // the next run ignores the progress on disk
@@ -203,6 +206,17 @@ export class Download extends EventEmitter {
     this.segments = [];
     this.speed = 0;
     this.waiting = null; // "network" | "server" while a running download waits; not saved
+    // Checksum: what the file should hash to ("sha256:9f86…"), who said so, and what the last check found.
+    this.expected = fromSaved(options.checksum);
+    this.expectedFrom = !this.expected ? null : ["you", "site", "server"].includes(options.checksumFrom) ? options.checksumFrom : "server";
+    this.expectedWhere = this.expected ? options.checksumWhere ?? null : null;
+    const done = this.status === "completed";
+    this.hashes = {};
+    for (const [algorithm, hex] of Object.entries(done ? options.hashes ?? {} : {})) if (fromSaved(`${algorithm}:${hex}`)) this.hashes[algorithm] = hex;
+    this.checked = done ? options.checked ?? null : null; // the file's size and time when it was hashed
+    this.verify = done && options.verify === "unknown" && this.expected ? "unknown" : this.#compare(); // "verified" | "mismatch" | "unknown" | null
+    this.verifyNote = this.verify === "unknown" ? options.verifyNote ?? null : null;
+    this.verifying = false; // a pass over the file is running; not saved
   }
 
   get targetPath() { return join(this.dir, this.fileName); }
@@ -272,6 +286,48 @@ export class Download extends EventEmitter {
     this.#reschedule?.();
   }
 
+  /** "verified" or "mismatch" when the expected algorithm's hash is known; otherwise null. */
+  #compare() {
+    if (!this.expected) return null;
+    const [algorithm, hex] = this.expected.split(":");
+    return this.hashes[algorithm] === undefined ? null : this.hashes[algorithm] === hex ? "verified" : "mismatch";
+  }
+
+  /** SHA-256 always, for showing and copying, and the expected algorithm when it is another one. */
+  #wanted() {
+    const algorithm = this.expected?.split(":")[0];
+    return algorithm && algorithm !== "sha256" ? [algorithm, "sha256"] : ["sha256"];
+  }
+
+  #phase(verifying) {
+    if (this.verifying === verifying) return;
+    this.verifying = verifying;
+    this.#verifyDone = this.#verifyTotal = 0;
+    this.emit("details", this);
+  }
+
+  /** True when the finished file is still the one that was hashed: same size, same time of last change. */
+  async hashIsCurrent() {
+    if (this.status !== "completed" || !this.checked) return false;
+    const now = await fileStamp(this.targetPath);
+    return !!now && now.size === this.checked.size && now.mtimeMs === this.checked.mtimeMs;
+  }
+
+  /**
+   * Say what the file should hash to (the saved form, or null to take it back). The user's word: it replaces whatever the
+   * server said. A finished file whose hash is known, and that hasn't changed since, is compared at once.
+   */
+  async expect(checksum) {
+    const current = await this.hashIsCurrent();
+    this.expected = checksum;
+    this.expectedFrom = checksum ? "you" : null;
+    this.expectedWhere = null;
+    this.verifyNote = null;
+    if (!current) this.hashes = {};
+    this.verify = this.#compare();
+    this.emit("details", this);
+  }
+
   toJSON() {
     const eta = this.size !== null && this.speed > 1 ? (this.size - this.received) / this.speed : null;
     return {
@@ -296,14 +352,22 @@ export class Download extends EventEmitter {
       refreshedAt: this.refreshedAt,
       firstAddress: this.firstAddress,
       risk: nameRisk(this.fileName ?? this.suggestedName ?? ""), // "program" or "disguised": the web page says so
+      checksum: this.expected,
+      checksumFrom: this.expectedFrom,
+      checksumWhere: this.expectedWhere,
+      verify: this.verify,
+      verifyNote: this.verifyNote,
+      verifying: this.verifying,
+      verifyProgress: this.verifying && this.#verifyTotal > 0 ? this.#verifyDone / this.#verifyTotal : null,
+      sha256: this.hashes.sha256 ?? null,
       segments: this.resumable ? serializeSegments(this.segments) : [],
     };
   }
 
   /** What the manager persists to recreate this download after a restart. */
   toRecord() {
-    const { segments, speed, eta, activeConnections, risk, waiting, ...rest } = this.toJSON();
-    return { ...rest, fileName: this.fileName, suggestedName: this.suggestedName, headers: this.headers };
+    const { segments, speed, eta, activeConnections, risk, waiting, verifying, verifyProgress, sha256, ...rest } = this.toJSON();
+    return { ...rest, fileName: this.fileName, suggestedName: this.suggestedName, headers: this.headers, hashes: this.hashes, checked: this.checked };
   }
 
   /** The next run downloads from the beginning, under the same name, instead of continuing the part on disk. */
@@ -496,6 +560,9 @@ export class Download extends EventEmitter {
   async #run(signal) {
     this.#lastTick = Date.now();
     this.#poked = false;
+    // A new run makes a new file: what was found about the old one no longer applies, nor what a server said about it.
+    [this.hashes, this.checked, this.verify, this.verifyNote] = [{}, null, null, null];
+    if (this.expectedFrom !== "you") this.expected = this.expectedFrom = this.expectedWhere = null;
     const ticker = setInterval(() => this.#tick(), 1000);
     try {
       this.#setStatus("connecting");

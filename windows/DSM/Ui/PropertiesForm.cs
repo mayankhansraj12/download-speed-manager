@@ -9,6 +9,7 @@ internal sealed class PropertiesForm : Form
     private readonly DownloadItem _item;
     private readonly TableLayoutPanel _grid = UiKit.Grid(0, 100);
     private readonly Dictionary<string, (Label Caption, TextBox Value)> _rows = [];
+    private readonly HashSet<string> _hidden = []; // kept here: Visible reads false for every control until the window is shown
     private readonly Button _refresh;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 500 };
     private (string? ETag, string? LastModified)? _validators; // read once, off the UI thread
@@ -65,7 +66,12 @@ internal sealed class PropertiesForm : Form
     {
         var (label, value) = _rows[caption];
         var show = !string.IsNullOrEmpty(text);
-        if (label.Visible != show) label.Visible = value.Visible = show;
+        if (show == _hidden.Contains(caption))
+        {
+            label.Visible = value.Visible = show;
+            if (show) _hidden.Remove(caption);
+            else _hidden.Add(caption);
+        }
         if (show && value.Text != text) value.Text = text;
     }
 

@@ -161,6 +161,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a start that was missed runs late only while it still makes sense", SchedulerMissedStarts),
     ("an edited schedule and a changed clock run nothing twice", SchedulerEditsAndClockChanges),
     ("a time the clock skips runs once, and a time it shows twice runs once", ScheduleDaylightSaving),
+    ("a download starts at its own time", StartAtPerDownload),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4431,6 +4432,71 @@ static async Task ScheduleDaylightSaving()
         Check(said.Count == 2, "the next night it runs again");
         return Task.CompletedTask;
     }, zone);
+}
+
+static async Task StartAtPerDownload()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 20, Accepts = head => !head.Contains("/gone", StringComparison.Ordinal) };
+    await WithScheduler(new ScheduleSettings(), At(14, 22), async (queue, scheduler, clock, said, dir) =>
+    {
+        var timed = queue.Add(new AddRequest(server.BaseUrl + "/file?timed", FileName: "timed.bin", StartAt: At(15, 3)));
+        var later = queue.Add(new AddRequest(server.BaseUrl + "/file?later", FileName: "later.bin", StartNow: false));
+        Check(timed.Status == DownloadStatus.Paused && timed.StartAt == At(15, 3), "added paused, with its time");
+        scheduler.Tick();
+        Check(timed.Status == DownloadStatus.Paused && said.Count == 0, "not before its time");
+        Check(queue.ResumeAll() == 1, "Resume all leaves a download that waits for its time");
+        await WaitUntil(() => later.Status == DownloadStatus.Completed, "the other download");
+        Check(timed.Status == DownloadStatus.Paused && timed.StartAt == At(15, 3), "still waiting");
+
+        queue.Flush();
+        var saved = File.ReadAllText(Path.Combine(dir, "data", "downloads.json"));
+        Check(saved.Contains("\"startAt\": \"2026-12-15T03:00:00\"", StringComparison.Ordinal), saved);
+        var again = new DownloadQueue(queue.Settings, clock);
+        again.Load();
+        Check(again.Find(timed.Id) is { StartAt: { } read, Status: DownloadStatus.Paused } && read == At(15, 3) && read.Kind == DateTimeKind.Unspecified, "read back");
+        Check(again.Find(later.Id)!.StartAt is null, "a finished download has none");
+
+        clock.Set(At(15, 2, 59, 59));
+        scheduler.Tick();
+        Check(timed.Status == DownloadStatus.Paused, "a second early");
+        clock.Set(At(15, 3));
+        scheduler.Tick();
+        Check(timed.StartAt is null, "gone as soon as it starts");
+        await WaitUntil(() => timed.Status == DownloadStatus.Completed, "the timed download");
+        Check(said.SequenceEqual(["Started timed.bin at its start time."]), string.Join(" / ", said));
+        Check(Same(body, timed.TargetPath!), "content differs");
+
+        var early = queue.Add(new AddRequest(server.BaseUrl + "/file?early", FileName: "early.bin", StartAt: At(16, 3)));
+        queue.Resume(early); // Resume by hand, before its time
+        Check(early.StartAt is null, "Resume forgets the time");
+        await WaitUntil(() => early.Status == DownloadStatus.Completed, "the download resumed by hand");
+
+        var running = queue.Add(new AddRequest(server.BaseUrl + "/file?running", FileName: "running.bin"));
+        await WaitUntil(() => running.Received > 0, "the first bytes");
+        var changes = 0;
+        queue.ItemChanged += _ => Interlocked.Increment(ref changes);
+        await queue.SetStartAtAsync(running, At(16, 4));
+        Check(running.Status == DownloadStatus.Paused && running.StartAt == At(16, 4) && changes > 0, "a running download is paused and waits");
+        await queue.SetStartAtAsync(running, null);
+        Check(running.Status == DownloadStatus.Paused && running.StartAt is null, "taking the time away leaves it paused");
+        await queue.SetStartAtAsync(running, At(16, 4));
+        clock.Set(At(18, 9)); // found two days late: the PC was off
+        scheduler.Tick();
+        await WaitUntil(() => running.Status == DownloadStatus.Completed, "the download found late");
+        await queue.SetStartAtAsync(running, At(19, 1));
+        Check(running.StartAt is null, "a finished download takes no start time");
+        var two = Enumerable.Range(0, 2).Select(i => queue.Add(new AddRequest(server.BaseUrl + $"/file?two{i}", FileName: $"two{i}.bin", StartAt: At(18, 10)))).ToList();
+        clock.Set(At(18, 10));
+        scheduler.Tick();
+        Check(said[^1] == "Started 2 downloads at their start time.", said[^1]);
+        await WaitUntil(() => two.All(i => i.Status == DownloadStatus.Completed), "the two");
+
+        var failed = queue.Add(new AddRequest(server.BaseUrl + "/gone", FileName: "gone.bin"));
+        await WaitUntil(() => failed.Status == DownloadStatus.Error && !failed.IsRunning, "the failure");
+        await queue.SetStartAtAsync(failed, At(19, 1));
+        Check(failed.Status == DownloadStatus.Paused && failed.StartAt == At(19, 1), $"a failed download with a start time waits as a paused one: {failed.Status}");
+    });
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

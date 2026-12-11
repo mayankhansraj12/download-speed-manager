@@ -32,6 +32,7 @@ public sealed class DownloadRecord
     public string? FirstAddress { get; set; }   // the address the download was added with, without its query; set by the first refresh
     public DateTime? RefreshedAt { get; set; }  // when the address was last replaced
     public bool LinkExpired { get; set; }       // the last run ended because the address no longer gives this file
+    public DateTime? StartAt { get; set; }      // start by itself at this local time (wall clock, no offset)
     public string? Secrets { get; set; }                          // cookie and authorization, encrypted for this Windows account
 }
 
@@ -156,6 +157,8 @@ public sealed partial class DownloadItem
         FirstAddress = record.FirstAddress;
         RefreshedAt = record.RefreshedAt;
         LinkExpired = record.LinkExpired;
+        // Wall-clock time, whatever kind the list or the caller gave it. A finished or cancelled download has none.
+        StartAt = record.Status is DownloadStatus.Paused or DownloadStatus.Error && record.StartAt is { } at ? DateTime.SpecifyKind(at, DateTimeKind.Unspecified) : null;
         var headers = new Dictionary<string, string>(record.Headers ?? [], StringComparer.OrdinalIgnoreCase);
         if (record.Status == DownloadStatus.Completed)
         {
@@ -198,6 +201,9 @@ public sealed partial class DownloadItem
     public DateTime CreatedAt { get; }
     public DateTime? CompletedAt { get; private set; }
     public DateTime? LastTryAt { get; private set; }
+
+    /// <summary>The download starts by itself at this local time. Gone as soon as it starts, by itself or by hand.</summary>
+    public DateTime? StartAt { get; private set; }
     public IReadOnlyDictionary<string, string> Headers { get; private set; }
 
     /// <summary>What happened to the Mark of the Web on this run. Not saved in the list.</summary>
@@ -252,6 +258,7 @@ public sealed partial class DownloadItem
         {
             if (_running is { IsCompleted: false }) return _running;
             if (Status == DownloadStatus.Completed) return Task.CompletedTask;
+            StartAt = null;
             _cancelRequested = false;
             Error = null;
             _epoch++;
@@ -266,8 +273,13 @@ public sealed partial class DownloadItem
     /// <summary>Wait for a free slot; the queue starts queued downloads in order.</summary>
     public void Queue()
     {
-        if (!IsRunning && Status != DownloadStatus.Completed) SetStatus(DownloadStatus.Queued);
+        if (IsRunning || Status == DownloadStatus.Completed) return;
+        StartAt = null; // before the status event, so the saved list and every listener see it gone
+        SetStatus(DownloadStatus.Queued);
     }
+
+    /// <summary>Only through <see cref="DownloadQueue.SetStartAtAsync"/>, which saves the list and tells the windows.</summary>
+    internal void SetStartAt(DateTime? at) => StartAt = at is { } time ? DateTime.SpecifyKind(time, DateTimeKind.Unspecified) : null;
 
     public async Task PauseAsync()
     {
@@ -369,7 +381,7 @@ public sealed partial class DownloadItem
         Id = Id, Url = Url, FileName = FileName, SuggestedName = SuggestedName, Folder = Folder, Category = Category,
         Status = Status, Size = Size, Received = Received, Connections = Connections, SpeedLimit = SpeedLimit,
         Resumable = Resumable, Error = Error, CreatedAt = CreatedAt, CompletedAt = CompletedAt, LastTryAt = LastTryAt,
-        FirstAddress = FirstAddress, RefreshedAt = RefreshedAt, LinkExpired = LinkExpired,
+        FirstAddress = FirstAddress, RefreshedAt = RefreshedAt, LinkExpired = LinkExpired, StartAt = StartAt,
         Headers = Headers.Where(h => !Secrets.IsSecret(h.Key)).ToDictionary(h => h.Key, h => h.Value),
         Secrets = Status == DownloadStatus.Completed ? null : _sealed ??= Secrets.Protect(Headers, Url),
     };

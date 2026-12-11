@@ -3,7 +3,7 @@ using Dsm.Platform;
 namespace Dsm.Engine;
 
 /// <summary>
-/// Carries out the schedule: starts and pauses the queue at its times.
+/// Carries out the schedule: starts and pauses the queue at its times, and starts single downloads at theirs.
 /// It has no timer of its own. Call <see cref="Tick"/> about once a second, always from the same thread (the app: the UI
 /// thread, which also owns the settings). Each call reads the clock and compares it with what was already dealt with, so
 /// a PC that slept, a clock that was changed and a tick that came late are all the same case: "what is due now?".
@@ -60,6 +60,11 @@ public sealed class Scheduler
 
         var stop = Schedule.StopDue(s, now) is { } stopAt && !(s.LastStop >= stopAt) ? stopAt : (DateTime?)null;
         var start = Schedule.StartDue(s, now) is { } startAt && !(s.LastStart >= startAt) ? startAt : (DateTime?)null;
+
+        // Downloads with a start time of their own. "Not before": one found late (the PC slept, the app wasn't running) starts now.
+        var started = _queue.Items.Where(i => i.StartAt <= now).ToList();
+        foreach (var item in started) _queue.Resume(item);
+        if (started.Count > 0) Say(started.Count == 1 ? $"Started {started[0].DisplayName} at its start time." : $"Started {started.Count} downloads at their start time.", true);
 
         var starting = false;
         if (start is { } due)

@@ -94,6 +94,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a network change leaves healthy connections alone", ChangeLeavesHealthyConnectionsAlone),
     ("a sign-in page never costs the progress", SignInPageKeepsProgress),
     ("a download without ranges waits too", NoRangesWaits),
+    ("a server that answers but never delivers is given up on, not waited for", AnswersButNeverDelivers),
     ("pause while waiting ends the run at once", PauseWhileWaiting),
     ("cancel while waiting ends the run at once", CancelWhileWaiting),
     ("a download started offline waits for the network", StartsOffline),
@@ -1872,6 +1873,22 @@ static async Task NoRangesWaits()
         Check(!d.Resumable && Same(body, d.TargetPath!), "content differs");
         NeverFailed(statuses, "no ranges");
     }));
+}
+
+static async Task AnswersButNeverDelivers()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    foreach (var path in new[] { "/file", "/norange" })
+    {
+        using var server = new RangeServer(body) { FaultFor = r => r.Probe ? RangeServer.Fault.None : RangeServer.Fault.Cut };
+        await WithNetwork(_ => WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + path, dir, 4));
+            await d.StartAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            Check(d.Status == DownloadStatus.Error && d.Waiting == WaitReason.None, $"{path}: {d.Status}, {d.Waiting}: {d.Error}");
+            Check(d.Error?.Contains("closed before") == true, $"{path}: {d.Error}");
+        }));
+    }
 }
 
 /// <summary>A download parked by a network drop, for the pause and cancel tests.</summary>

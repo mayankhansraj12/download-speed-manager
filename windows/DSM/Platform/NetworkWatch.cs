@@ -29,6 +29,7 @@ public static class NetworkWatch
     private static System.Threading.Timer? _debounce;
     private static bool _started;
     private static int _readings;
+    private static int _generation;                     // raised by every network change: a reading from before it is not kept
 
     /// <summary>Tests: what Windows "reports".</summary>
     internal static Func<NetState>? Override;
@@ -47,23 +48,31 @@ public static class NetworkWatch
         {
             if (Override is { } fake) return fake();
             Task<int?> reading;
+            int generation;
             lock (Gate)
             {
                 if (_known && Environment.TickCount64 - _readAt < _keepMs) return _state;
-                if (_reading is null)
+                generation = _generation;
+                if (_reading is { } outstanding)
                 {
-                    var started = Task.Run(ReadConnectivity);
-                    _reading = started;
-                    // Cleared when it answers, however late: never two readings at once.
+                    reading = outstanding;
+                }
+                else
+                {
+                    reading = Task.Run(ReadConnectivity);
+                    _reading = reading;
+                    // Cleared when it answers, however late: never two readings at once. It may run right here, on
+                    // this thread, if the reading already finished: hence the local above, never _reading.
+                    var started = reading;
                     started.ContinueWith(_ => { lock (Gate) if (ReferenceEquals(_reading, started)) _reading = null; },
                         CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 }
-                reading = _reading;
             }
             var answered = reading.Wait(AnswerWaitMs); // outside the lock: other callers may read the cache meanwhile
             var state = Decide(answered ? reading.Result : null, ActiveProbing.Value, HasRoute);
             lock (Gate)
             {
+                if (generation != _generation) return state; // the network changed meanwhile: answer, but don't keep it
                 _state = state;
                 _readAt = Environment.TickCount64;
                 _keepMs = answered ? CacheMs : NoAnswerCacheMs;
@@ -126,7 +135,11 @@ public static class NetworkWatch
     /// <summary>Forget the cached state, then tell every listener. One that throws doesn't stop the rest.</summary>
     internal static void RaiseChanged()
     {
-        lock (Gate) _known = false;
+        lock (Gate)
+        {
+            _known = false;
+            _generation++;
+        }
         if (Changed is not { } handlers) return;
         foreach (var handler in handlers.GetInvocationList().Cast<Action>())
         {

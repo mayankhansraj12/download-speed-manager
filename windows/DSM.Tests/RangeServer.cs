@@ -16,7 +16,7 @@ internal sealed class RangeServer : IDisposable
 {
     public sealed record Request(int Number, string Path, long Start, long? End, bool Probe, string? IfRange);
 
-    public enum Fault { None, WrongTotal, WrongStart, NoContentRange, IgnoreRange, Forbidden, ServerError, HeadersOnly, Unavailable }
+    public enum Fault { None, WrongTotal, WrongStart, NoContentRange, IgnoreRange, Forbidden, ServerError, HeadersOnly, Unavailable, Cut }
 
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource _cts = new();
@@ -255,6 +255,7 @@ internal sealed class RangeServer : IDisposable
                 $"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n" +
                 $"Content-Disposition: {Disposition}\r\nETag: {etag}\r\n{extra}" +
                 (noLength ? "Connection: close\r\n\r\n" : $"Content-Length: {end - start + 1}\r\n\r\n"));
+            if (fault == Fault.Cut) return false; // the headers, then the connection closes: the reply ends early
             if (fault == Fault.HeadersOnly)
             {
                 _ = await stream.ReadAsync(new byte[1], _cts.Token); // silent until the client hangs up

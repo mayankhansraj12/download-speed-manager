@@ -75,5 +75,14 @@ internal static class Format
         },
     };
 
+    /// <summary>"Waiting for the network", "Waiting for the server", or both, for running downloads that all wait.</summary>
+    public static string Waiting(IEnumerable<DownloadItem> waiting)
+    {
+        var reasons = waiting.Select(d => d.Waiting).Where(w => w != WaitReason.None).Distinct().ToList();
+        return reasons.Count == 1 && reasons[0] == WaitReason.Server ? "Waiting for the server"
+            : reasons.Count == 1 ? "Waiting for the network"
+            : "Waiting for the network or the server";
+    }
+
     public static string Date(DateTime? date) => date?.ToString("g") ?? "";
 }

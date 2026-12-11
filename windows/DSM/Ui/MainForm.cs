@@ -472,7 +472,7 @@ internal sealed partial class MainForm : Form
         Set(row, 5, d.Status == DownloadStatus.Error ? $"Error: {d.Error}" : Format.Status(d));
         Set(row, 6, Format.Date(d.CreatedAt));
         var tip = d.Status == DownloadStatus.Error ? $"{d.Error}\n{d.Url}"
-            : d.Waiting != WaitReason.None ? $"{Format.Status(d)} Since {d.WaitingSince:t}. The download continues by itself.\n{d.Url}"
+            : d.Waiting != WaitReason.None && d.WaitingSince is { } since ? $"{Format.Status(d)} Since {since:t}. The download continues by itself.\n{d.Url}"
             : d.Url;
         if (Http.DescribeRisk(d.DisplayName) is { } warning) tip = $"{warning}\n{tip}";
         if (row.ToolTipText != tip) row.ToolTipText = tip;
@@ -510,7 +510,7 @@ internal sealed partial class MainForm : Form
         var limit = _shell.Settings.GlobalSpeedLimit;
         _limitLabel.Text = limit > 0 ? $"Limit {Format.Limit(limit)}" : "No speed limit";
         Tint(_limitLabel, Glyphs.Speed, limit > 0 ? Theme.Warning : null, limit > 0 ? Theme.WarningText : null);
-        var title = active > 0 && waiting == active ? "Waiting for the network – Download Speed Manager"
+        var title = active > 0 && waiting == active ? $"{Format.Waiting(items)} – Download Speed Manager"
             : active > 0 ? $"{Format.Speed(speed, "0 B/s")} – Download Speed Manager"
             : "Download Speed Manager";
         if (Text != title) Text = title;

@@ -31,7 +31,8 @@ const waitFor = async (condition, what, ms = 15_000) => {
  * Local file server. /file (and any other path) honours Range and If-Range, /norange ignores both,
  * /redirect points at /file. `delayFor(start)` returns a per-64KiB-chunk delay for a request starting
  * at byte `start`. `faultFor(request)` makes chosen replies misbehave: "wrong-total", "wrong-start",
- * "no-content-range", "ignore-range", "forbidden" (403), "server-error" (500), "unavailable" (503) or "headers-only"; and
+ * "no-content-range", "ignore-range", "forbidden" (403), "server-error" (500), "unavailable" (503), "headers-only" or
+ * "cut" (the headers, then the connection closes); and
  * `replaceAfter(requests, body, etag)` changes the file on the server: requests numbered above
  * `requests` see the new one, while transfers already running keep sending the old body.
  * `disposition` is the Content-Disposition sent with every file reply, and `accepts(req)` returning
@@ -107,6 +108,10 @@ async function serve(
     stats.open++;
     stats.maxOpen = Math.max(stats.maxOpen, stats.open);
     res.on("close", () => stats.open--);
+    if (fault === "cut") {
+      res.flushHeaders(); // the headers, then the connection closes: the reply ends early
+      return res.socket?.destroy();
+    }
     if (fault === "headers-only") {
       res.flushHeaders();
       await new Promise((resolve) => (res.socket?.destroyed ? resolve() : res.once("close", resolve)));
@@ -896,6 +901,25 @@ test("a full disk stops the download at once", async () => {
       assert.ok(srv.stats.requests <= 5, `${srv.stats.requests} requests`);
       assert.ok((await readdir(dir)).includes("test file.bin.part.dsm"), "the progress file is kept");
     });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a server that answers but never delivers is given up on, not waited for", async () => {
+  const body = randomBytes(4 * MB);
+  const srv = await serve(body, { faultFor: (r) => (r.probe ? "none" : "cut") });
+  try {
+    for (const path of ["/file", "/norange"]) {
+      await withTemp(async (dir) => {
+        const d = new Download({ url: `${srv.base}${path}`, dir, connections: 4 }, TUNED);
+        const started = Date.now();
+        await d.start();
+        assert.equal(d.status, "error", path);
+        assert.equal(d.toJSON().waiting, null, path);
+        assert.ok(Date.now() - started < 30_000, `${path}: took ${Date.now() - started} ms`);
+      });
+    }
   } finally {
     await srv.close();
   }

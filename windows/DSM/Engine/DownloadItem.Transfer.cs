@@ -20,6 +20,7 @@ public sealed partial class DownloadItem
         {
             _finishing = false;
             _netChangedAt = 0;
+            _poke = new(TaskCreationOptions.RunContinuationsAsynchronously); // a nudge from an earlier run says nothing now
         }
         Mark = null;
         LastTryAt = DateTime.Now;
@@ -149,6 +150,9 @@ public sealed partial class DownloadItem
             _limit = Connections;
             _connSpeed = 0;
             _changeCheck = null;
+            _gate = null;
+            _receivedAtGateEnd = -1;
+            _fruitlessWaits = 0;
             _lastProgressAt = Environment.TickCount64; // the quiet-limit clock starts with the transfer
         }
 
@@ -223,24 +227,40 @@ public sealed partial class DownloadItem
         }
 
         // Stop every connection and wait for the network or the server, without spending anyone's retry budget.
+        Action<WaitReason, Exception>? self = null;
         void ParkAll(WaitReason reason, Exception cause)
         {
             var release = new List<CancellationTokenSource>();
+            CancellationToken token;
+            bool giveUp;
             lock (_sync)
             {
-                // Already waiting, the run is ending, or nothing is left running to stop.
-                if (_gate is not null || workers.IsCancellationRequested || _active.Count == 0) return;
-                _gate = new object();
-                foreach (var seg in _active)
+                // A call from an earlier run, already waiting, the run is ending, or nothing is left running to stop.
+                if (!ReferenceEquals(_park, self) || _gate is not null || workers.IsCancellationRequested || _active.Count == 0) return;
+                token = workers.Token; // the run can't end while _park is this one: workers is not disposed yet
+                // The server answered the last waits, yet nothing was written since: waiting again can't help.
+                _fruitlessWaits = Received == _receivedAtGateEnd ? _fruitlessWaits + 1 : 0;
+                giveUp = _fruitlessWaits >= FruitlessWaits;
+                if (!giveUp)
                 {
-                    if (seg.Attempt is { } attempt) release.Add(attempt);
-                    if (seg.Wake is { } wake) release.Add(wake);
+                    _gate = new object();
+                    foreach (var seg in _active)
+                    {
+                        if (seg.Attempt is { } attempt) release.Add(attempt);
+                        if (seg.Wake is { } wake) release.Add(wake);
+                    }
                 }
             }
+            if (giveUp)
+            {
+                Interlocked.CompareExchange(ref _fatal, cause, null);
+                TryCancel(workers);
+                return;
+            }
             foreach (var cts in release) TryCancel(cts);
-            var token = workers.Token; // read here: the run can't end while the gate is set
             _ = Task.Run(() => GateAsync(reason, cause, token));
         }
+        self = ParkAll;
 
         async Task GateAsync(WaitReason reason, Exception cause, CancellationToken token)
         {
@@ -256,6 +276,7 @@ public sealed partial class DownloadItem
                     _lastCappedAt = now;
                     _lastProgressAt = now;
                     _changeCheck = null;
+                    _receivedAtGateEnd = Received;
                     _gate = null;
                 }
             }
@@ -271,7 +292,7 @@ public sealed partial class DownloadItem
         lock (_sync)
         {
             _reschedule = Schedule;
-            _park = ParkAll;
+            _park = self;
             _abort = ex =>
             {
                 Interlocked.CompareExchange(ref _fatal, ex, null);
@@ -499,6 +520,8 @@ public sealed partial class DownloadItem
         try
         {
             var failures = 0;
+            var fruitless = 0;
+            long furthest = 0;
             while (true)
             {
                 using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -551,6 +574,7 @@ public sealed partial class DownloadItem
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
+                    if (ex is StorageError) throw; // the disk, not the network: never retried
                     bool recycled;
                     lock (_sync) recycled = seg.Recycled;
                     if (recycled) continue; // replaced after a wake or a network change: not a failure
@@ -559,6 +583,18 @@ public sealed partial class DownloadItem
                     var offline = transport && (NetworkWatch.State is NetState.Offline or NetState.NoInternet || Http.IsNoRoute(ex));
                     if (offline || (transport && failures + 1 > MaxRetries))
                     {
+                        // Waits that end with the server answering, after which no attempt got further than before: give up.
+                        long reached;
+                        lock (_sync) reached = seg.Received;
+                        if (reached > furthest)
+                        {
+                            furthest = reached;
+                            fruitless = 0;
+                        }
+                        else if (++fruitless >= FruitlessWaits)
+                        {
+                            throw;
+                        }
                         // Wait for the network or the server, then start again from zero. Null: the server answers
                         // with an HTTP error, which the next attempt reports.
                         lock (_sync)

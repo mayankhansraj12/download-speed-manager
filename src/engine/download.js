@@ -37,6 +37,7 @@ export const FILE_CHANGED =
 export const WEB_PAGE_INSTEAD =
   "The server answered with a web page instead of the file. The link may have expired, or the network needs a sign-in. The part already downloaded was kept.";
 const MIN_HELPER_SPEED = 32 * 1024;
+const FRUITLESS_WAITS = 3; // waits in a row after which nothing was written: the server answers, but the transfer can't work
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 const exists = (path) => stat(path).then(() => true, () => false);
 /** The space a file really holds on disk; `fallback` when the file system doesn't say. */
@@ -52,10 +53,13 @@ const isWebPageName = (name) => /\.(x?html?|php|aspx?)$/i.test(name ?? "") || !/
 /** "24 hours", "10 minutes", or "the time allowed" below a minute (tests). */
 const span = (ms) =>
   ms >= 3_600_000 && ms % 3_600_000 === 0 ? `${ms / 3_600_000} hours` : ms >= 60_000 ? `${Math.floor(ms / 60_000)} minutes` : "the time allowed";
+/** A reason as a sentence of its own: with a full stop. */
+const sentence = (text) => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
+const isWebPageReply = (info) => /^text\/html\b/i.test(info.contentType ?? "");
 const gaveUp = (reason, last, tuning) =>
   reason === "network"
     ? fail(`The network didn't come back within ${span(tuning.networkWaitMs)}. Resume to continue the download.`, false)
-    : fail(`The server can't be reached. ${describe(last)} Resume to try again.`, false);
+    : fail(`The server can't be reached. ${sentence(describe(last))} Resume to try again.`, false);
 
 /** The headers without cookie and Authorization: what a finished download keeps. */
 export const withoutSecrets = (headers) =>
@@ -289,7 +293,10 @@ export class Download extends EventEmitter {
     this.#connSpeed = 0;
     this.#changeCheck = null;
     this.#lastProgressAt = Date.now(); // the quiet-limit clock starts with the transfer
+    this.#gate = null;
     let fatal = null;
+    let receivedAtGateEnd = -1;
+    let fruitlessWaits = 0;
 
     try {
       await new Promise((resolve) => {
@@ -333,6 +340,13 @@ export class Download extends EventEmitter {
         // Stop every connection and wait for the network or the server, without spending anyone's retry budget.
         const park = (reason, cause) => {
           if (this.#gate || signal.aborted || this.#active.size === 0) return;
+          // The server answered the last waits, yet nothing was written since: waiting again can't help.
+          fruitlessWaits = this.received === receivedAtGateEnd ? fruitlessWaits + 1 : 0;
+          if (fruitlessWaits >= FRUITLESS_WAITS) {
+            fatal = cause;
+            workers.abort(cause);
+            return;
+          }
           this.#gate = true; // before anything else can run
           for (const seg of this.#active) {
             seg.attempt?.abort();
@@ -347,6 +361,7 @@ export class Download extends EventEmitter {
                 this.#limit = this.connections;
                 this.#lastCappedAt = this.#lastProgressAt = Date.now();
                 this.#changeCheck = null;
+                receivedAtGateEnd = this.received;
               },
               (err) => {
                 if (!signal.aborted) {
@@ -381,6 +396,8 @@ export class Download extends EventEmitter {
    * either alone or nothing has been written for `quietLimitMs`.
    */
   async #worker(seg, fh, signal) {
+    seg.recycled = false; // flags left from an earlier connection on this range say nothing about this one
+    seg.stalled = false;
     while (!isDone(seg)) {
       if (this.#gate) return; // the download waits: the range goes back to the pool
       const before = seg.received;
@@ -494,10 +511,12 @@ export class Download extends EventEmitter {
   /** Servers without range support: one connection, restarted from zero on failure. */
   async #runSingle(fh, signal) {
     let failures = 0;
+    let fruitless = 0;
+    let furthest = 0;
     for (;;) {
       try {
         this.received = 0;
-        await fh.truncate(0);
+        await fh.truncate(0).catch((err) => { throw Object.assign(err, { retryable: false, storage: true }); });
         const res = await request(this.url, { headers: this.headers, signal });
         try {
           if ((res.statusCode ?? 0) >= 400) throw new HttpError(res.statusCode, res.finalUrl);
@@ -522,6 +541,13 @@ export class Download extends EventEmitter {
         const transport = isTransport(err);
         const offline = transport && isNoRoute(err);
         if (offline || (transport && failures + 1 > MAX_RETRIES)) {
+          // Waits that end with the server answering, after which no attempt got further than before: give up.
+          if (this.received > furthest) {
+            furthest = this.received;
+            fruitless = 0;
+          } else if (++fruitless >= FRUITLESS_WAITS) {
+            throw err;
+          }
           // Wait for the network or the server, then start again from zero. Null: the server answers with an
           // HTTP error, which the next attempt reports.
           await this.#waitUntilReachable(offline ? "network" : "server", err, null, signal);
@@ -580,7 +606,7 @@ export class Download extends EventEmitter {
         const info = await probe(this.url, { headers: this.headers, signal });
         if (!saved || continues(saved, info)) return info;
         // There is progress on disk and this reply can't continue it.
-        if (/^text\/html\b/i.test(info.contentType ?? "") && !isWebPageName(this.fileName)) throw fail(WEB_PAGE_INSTEAD, false);
+        if (isWebPageReply(info) && !isWebPageName(this.fileName)) throw fail(WEB_PAGE_INSTEAD, false);
         return info; // the file changed on the server: start over, as before
       } catch (err) {
         if (signal.aborted) throw err;
@@ -624,7 +650,7 @@ export class Download extends EventEmitter {
         try {
           const info = await probe(this.url, { headers: this.headers, signal, timeoutMs: this.tuning.waitProbeTimeoutMs });
           if (!expect || continues(expect, info)) return info;
-          if (++mismatches >= 2) throw fail(FILE_CHANGED, false);
+          if (++mismatches >= 2) throw fail(isWebPageReply(info) && !isWebPageName(this.fileName) ? WEB_PAGE_INSTEAD : FILE_CHANGED, false);
         } catch (err) {
           if (signal.aborted) throw err;
           if (err instanceof HttpError) return null; // the server answers again

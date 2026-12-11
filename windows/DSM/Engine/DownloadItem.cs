@@ -52,6 +52,7 @@ public sealed partial class DownloadItem
     private const int MaxRetries = 8;
     private const long SaveIntervalMs = 2000;
     private const double MinHelperSpeed = 32 * 1024;
+    private const int FruitlessWaits = 3; // waits in a row after which nothing was written: the server answers, but the transfer can't work
 
     // Timing. Fields rather than constants so tests can shorten them; the app never changes them.
     internal TimeSpan RetryBase = TimeSpan.FromMilliseconds(500); // first wait after a failed attempt, doubled each time
@@ -116,6 +117,9 @@ public sealed partial class DownloadItem
     private TaskCompletionSource _poke = new(TaskCreationOptions.RunContinuationsAsynchronously); // guarded by _sync: "look now"
     private long _netChangedAt; // guarded by _sync
     private DateTime _lastTickUtc;
+    private DateTime _waitStartedUtc;   // guarded by _sync: the clock for AwakeGrace, unaffected by daylight saving
+    private long _receivedAtGateEnd;    // guarded by _sync: Received when the last wait ended, -1 before the first
+    private int _fruitlessWaits;        // guarded by _sync
     private volatile bool _thin;           // the .part takes no space until it is written (sparse, or growing)
     private long _lastDiskCheck;
     private int _diskChecking;             // 1 while a look at the free space runs
@@ -215,7 +219,7 @@ public sealed partial class DownloadItem
         get
         {
             if (!IsRunning || !(IsActive || Status == DownloadStatus.Queued)) return false;
-            lock (_sync) return Waiting == WaitReason.None || DateTime.Now - WaitingSince < AwakeGrace;
+            lock (_sync) return Waiting == WaitReason.None || DateTime.UtcNow - _waitStartedUtc < AwakeGrace;
         }
     }
     public double? EtaSeconds => Size is long size && Speed > 1 ? Math.Max(0, (size - Received) / Speed) : null;
@@ -531,6 +535,7 @@ public sealed partial class DownloadItem
             {
                 Waiting = reason;
                 WaitingSince = DateTime.Now;
+                _waitStartedUtc = DateTime.UtcNow;
                 Speed = 0;
             }
             await SaveStateAsync(force: true);
@@ -555,21 +560,23 @@ public sealed partial class DownloadItem
                 var net = NetworkWatch.State;
                 seen = net; // a change while the look runs is noticed at the next step, not lost
                 var now = reason;
+                var looking = Stopwatch.GetTimestamp();
                 try
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(WaitProbeTimeout);
                     var info = await Http.ProbeAsync(new Uri(Url), Headers, timeout.Token);
                     if (expect is null ? !LooksLikeSignIn(info, net) : Continues(expect, info)) return info;
-                    // The server answered, but not with this file.
-                    if (expect is null || net is NetState.Offline or NetState.NoInternet)
+                    // The server answered, but not with this file. A web page while Windows reports no internet is a
+                    // sign-in page, most likely: keep what is on disk and keep waiting. Anything else is believed.
+                    if (expect is null || (net is NetState.Offline or NetState.NoInternet && IsWebPageReply(info)))
                     {
-                        now = WaitReason.Network; // a sign-in page, most likely: keep what is on disk and keep waiting
+                        now = WaitReason.Network;
                         last = new DownloadError(SignInPage);
                     }
                     else if (++mismatches >= 2)
                     {
-                        throw new DownloadError(FileChanged);
+                        throw new DownloadError(IsWebPageReply(info) && !IsWebPageName(DisplayName) ? WebPageInstead : FileChanged);
                     }
                 }
                 catch (HttpStatusError) when (!ct.IsCancellationRequested)
@@ -581,6 +588,10 @@ public sealed partial class DownloadItem
                     last = ex;
                     now = net is NetState.Offline or NetState.NoInternet || Http.IsNoRoute(ex) ? WaitReason.Network : WaitReason.Server;
                 }
+                // The look counts too, at most its own limit: otherwise "10 minutes" could take 15.
+                var spent = (long)Math.Min(Stopwatch.GetElapsedTime(looking).TotalMilliseconds, WaitProbeTimeout.TotalMilliseconds);
+                waited += spent;
+                sinceReason += spent;
                 if (now != reason)
                 {
                     reason = now;
@@ -636,7 +647,14 @@ public sealed partial class DownloadItem
 
     private DownloadError GaveUp(WaitReason reason, Exception last) => reason == WaitReason.Network
         ? new DownloadError($"The network didn't come back within {Span(NetworkWaitLimitMs)}. Resume to continue the download.")
-        : new DownloadError($"The server can't be reached. {Http.Describe(last)} Resume to try again.");
+        : new DownloadError($"The server can't be reached. {Sentence(Http.Describe(last))} Resume to try again.");
+
+    /// <summary>A reason as a sentence of its own: with a full stop.</summary>
+    private static string Sentence(string text)
+    {
+        text = text.Trim();
+        return text.Length == 0 || text[^1] is '.' or '!' or '?' ? text : text + ".";
+    }
 
     /// <summary>"24 hours", "10 minutes", or "the time allowed" below a minute (tests).</summary>
     private static string Span(long ms) =>
@@ -745,8 +763,9 @@ public sealed partial class DownloadItem
             {
                 var info = await Http.ProbeAsync(new Uri(Url), Headers, ct);
                 if (saved is null || Continues(saved, info)) return info;
-                // There is progress on disk and this reply can't continue it.
-                if (NetworkWatch.State is NetState.Offline or NetState.NoInternet)
+                // There is progress on disk and this reply can't continue it. A web page while Windows reports no
+                // internet is a sign-in page, most likely: wait for the network instead.
+                if (IsWebPageReply(info) && NetworkWatch.State is NetState.Offline or NetState.NoInternet)
                 {
                     if (await WaitUntilReachableAsync(WaitReason.Network, new DownloadError(SignInPage), saved, ct) is { } back) return back;
                     continue; // the server answers with an HTTP error: ask it the normal way

@@ -296,9 +296,8 @@ internal sealed partial class MainForm
     {
         items.Clear();
         var (sleep, hibernate) = Dsm.Platform.PowerActions.Can();
-        foreach (var action in Enum.GetValues<WhenDone>())
+        foreach (var action in Enum.GetValues<WhenDone>().Where(a => !((a == WhenDone.Sleep && !sleep) || (a == WhenDone.Hibernate && !hibernate))))
         {
-            if ((action == WhenDone.Sleep && !sleep) || (action == WhenDone.Hibernate && !hibernate)) continue;
             items.Add(new ToolStripMenuItem(OptionsForm.WhenDoneText(action), null, (_, _) =>
             {
                 shell.Scheduler.Armed = action;
@@ -318,20 +317,11 @@ internal sealed partial class MainForm
     private void UpdateCommands()
     {
         var any = _list.SelectedItems.Count > 0;
-        foreach (var item in _needsSelection)
-        {
-            if (item.Enabled != any) item.Enabled = any;
-        }
+        foreach (var item in _needsSelection.Where(i => i.Enabled != any)) item.Enabled = any;
         var unfinished = Selected().Any(d => d.Status != DownloadStatus.Completed);
-        foreach (var item in _needsUnfinished)
-        {
-            if (item.Enabled != unfinished) item.Enabled = unfinished;
-        }
+        foreach (var item in _needsUnfinished.Where(i => i.Enabled != unfinished)) item.Enabled = unfinished;
         var one = unfinished && Selected().Where(d => d.Status != DownloadStatus.Completed).All(d => d.OneNetwork);
-        foreach (var item in _oneNetwork)
-        {
-            if (item.Checked != one) item.Checked = one;
-        }
+        foreach (var item in _oneNetwork.Where(i => i.Checked != one)) item.Checked = one;
     }
 
     private void ResumeSelected()

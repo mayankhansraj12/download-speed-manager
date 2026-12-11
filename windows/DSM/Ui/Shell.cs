@@ -75,7 +75,7 @@ internal sealed class Shell : ApplicationContext
         _trayTimer.Tick += (_, _) =>
         {
             UpdateTray();
-            foreach (var item in Queue.Items) if (item.Status == DownloadStatus.Downloading) SayNetworkChanges(item);
+            foreach (var item in Queue.Items.Where(i => i.Status == DownloadStatus.Downloading)) SayNetworkChanges(item);
             // Windows' time zone may have been changed, and .NET keeps the old one until it is told. Once a minute costs half a millisecond.
             if (++_ticks % 60 == 0) TimeZoneInfo.ClearCachedData();
             // Once a second, on this thread, which also owns the settings: the schedule needs no lock and no timer of its own.

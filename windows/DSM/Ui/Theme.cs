@@ -202,6 +202,11 @@ internal static partial class Theme
                     list.BackColor = Window;
                     list.ForeColor = Text;
                     break;
+                case ListBox box when IsDark:
+                    box.BorderStyle = BorderStyle.FixedSingle;
+                    box.BackColor = Input;
+                    box.ForeColor = Text;
+                    break;
             }
             ApplyToChildren(control);
         }

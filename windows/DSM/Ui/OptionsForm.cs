@@ -5,7 +5,7 @@ using Dsm.Updates;
 
 namespace Dsm.Ui;
 
-internal enum OptionsTab { General, Connection, Scheduler, Folders, Browser, Updates }
+internal enum OptionsTab { General, Connection, Networks, Scheduler, Folders, Browser, Updates }
 
 /// <summary>Options: a navigation pane on the left and one page per section.</summary>
 internal sealed class OptionsForm : Form
@@ -39,6 +39,20 @@ internal sealed class OptionsForm : Form
     private Action _limitsChanged = () => { };
     private readonly Func<DateTime> _now;
     private readonly int _schedulerSection;
+    private readonly CheckBox _networks = Check("&Use other networks as well for large downloads");
+    private readonly Label _ownRoute = Note("Looking for networks…");
+    private readonly CheckedListBox _networkList = new()
+    {
+        CheckOnClick = true, IntegralHeight = false, Width = UiKit.Em(470), Height = UiKit.Em(84), Margin = new Padding(0, 2, 0, 4),
+        AccessibleName = "Other networks to use",
+    };
+    private readonly CheckBox _metered = Check("Use &metered networks too (mobile data, hotspots)");
+    private readonly HashSet<string> _chosenNetworks = new(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlyList<LinkView> _networkViews = [];
+    private bool _fillingNetworks;
+
+    /// <summary>Done when the list of networks has been read and shown. Tests wait for it.</summary>
+    internal Task NetworksShown { get; private set; } = Task.CompletedTask;
     private readonly TextBox _folder = new();
     private readonly CheckBox _byCategory = Check("Save files into &category folders (Video, Audio, Documents, …)");
     private readonly CheckBox _mark = Check("&Mark downloaded files as coming from the internet (recommended)");
@@ -100,6 +114,34 @@ internal sealed class OptionsForm : Form
             _ipv4,
             Note("More connections help on slow or distant servers. Some servers refuse extra connections; the app then uses fewer automatically."),
             .. LimitControls(shell)]));
+        var networksCaption = UiKit.Caption("&Other networks to use");
+        var refreshNetworks = UiKit.Button("&Refresh", (_, _) => NetworksShown = LoadNetworksAsync());
+        AddSection(nav, "Networks", Glyphs.Globe, Page(_networks,
+            Note("A download normally uses one network: the one Windows chooses. With this on, a download of 16 MB or more also uses " +
+                 "the networks ticked here, each with its own connections, so their speeds add up. It helps with two separate internet " +
+                 "lines, such as broadband and a phone. Two connections to the same router share one line."),
+            _ownRoute, networksCaption, _networkList, refreshNetworks, _metered,
+            Note("A metered network is left alone while a speed limit is set. A VPN is never bypassed: while Windows sends downloads " +
+                 "through one, no other network is used. Some servers give a download to one network only; the app notices and carries on with that one.")));
+        void NetworksEnabled()
+        {
+            _networkList.Enabled = _metered.Enabled = refreshNetworks.Enabled = _networks.Checked;
+            networksCaption.ForeColor = _networks.Checked ? Theme.Text : Theme.Muted; // the caption dims with its list
+            // Turned on with nothing chosen yet: tick what can be used as it is. The user sees it before OK.
+            if (_networks.Checked && _chosenNetworks.Count == 0)
+            {
+                foreach (var view in _networkViews.Where(v => v.Use == LinkUse.Usable)) _chosenNetworks.Add(view.Adapter.Id);
+                ShowNetworks();
+            }
+        }
+        _networks.CheckedChanged += (_, _) => NetworksEnabled();
+        _networkList.ItemCheck += (_, e) =>
+        {
+            if (_fillingNetworks || e.Index >= _networkViews.Count) return;
+            var id = _networkViews[e.Index].Adapter.Id;
+            if (e.NewValue == CheckState.Checked) _chosenNetworks.Add(id);
+            else _chosenNetworks.Remove(id);
+        };
         _schedulerSection = _sections.Count;
         AddSection(nav, "Scheduler", Glyphs.Clock, SchedulerPage());
         AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download &folder"), folderRow, _byCategory, _mark,
@@ -141,6 +183,11 @@ internal sealed class OptionsForm : Form
         _concurrent.Value = Math.Clamp(_settings.MaxConcurrent, 1, 16);
         _limit.Value = Math.Clamp(_settings.GlobalSpeedLimit / 1024, 0, 1_000_000);
         _ipv4.Checked = _settings.PreferIPv4;
+        foreach (var id in _settings.OtherNetworks ?? []) _chosenNetworks.Add(id);
+        _metered.Checked = _settings.UseMeteredNetworks;
+        _networks.Checked = _settings.UseOtherNetworks;
+        NetworksEnabled();
+        NetworksShown = LoadNetworksAsync();
         var schedule = _settings.Schedule;
         _schedStart.Checked = schedule.StartEnabled;
         _schedStartTime.Value = schedule.StartTime;
@@ -365,6 +412,32 @@ internal sealed class OptionsForm : Form
         var wake = _wakeLine + (_wake.Checked && !_keepAwake.Checked
             ? " With \"Keep the PC awake while downloads are running\" off (General), it goes back to sleep after two minutes." : "");
         if (_wakeNote.Text != wake) _wakeNote.Text = wake;
+    }
+
+    /// <summary>Ask Windows for its networks on a pool thread (an adapter may take seconds to answer), then show them.</summary>
+    private async Task LoadNetworksAsync()
+    {
+        var keep = _chosenNetworks.ToArray();
+        var views = await Task.Run(() => NetLinks.Describe(NetLinks.Read(keep), NetLinks.RouteTo(NetLinks.Anywhere)));
+        if (IsDisposed) return;
+        _networkViews = [.. views.Where(v => v.Use != LinkUse.OwnRoute)];
+        var own = views.FirstOrDefault(v => v.Use == LinkUse.OwnRoute);
+        _ownRoute.Text = own is null ? "Windows has no route to the internet right now, or sends downloads through a network it doesn't list."
+            : own.Kind is LinkKind.Vpn or LinkKind.Virtual
+                ? $"Windows sends downloads over {own.Adapter.Name}, a VPN. No other network is used while it is on: that would go around it."
+            : $"Windows sends downloads over {own.Adapter.Name}. That stays as it is.";
+        ShowNetworks();
+    }
+
+    private void ShowNetworks()
+    {
+        _fillingNetworks = true;
+        _networkList.BeginUpdate();
+        _networkList.Items.Clear();
+        foreach (var view in _networkViews)
+            _networkList.Items.Add($"{view.Adapter.Name}: {view.Reason}", _chosenNetworks.Contains(view.Adapter.Id));
+        _networkList.EndUpdate();
+        _fillingNetworks = false;
     }
 
     /// <summary>Warn when the download folder is on a drive that can't keep the Mark of the Web (FAT32, exFAT).</summary>
@@ -618,6 +691,9 @@ internal sealed class OptionsForm : Form
         _settings.MaxConcurrent = (int)_concurrent.Value;
         _settings.GlobalSpeedLimit = (long)_limit.Value * 1024;
         _settings.PreferIPv4 = _ipv4.Checked;
+        _settings.UseOtherNetworks = _networks.Checked;
+        _settings.OtherNetworks = [.. _chosenNetworks.Order(StringComparer.OrdinalIgnoreCase)];
+        _settings.UseMeteredNetworks = _metered.Checked;
         if (_folder.Text.Trim().Length > 0) _settings.DownloadFolder = _folder.Text.Trim();
         _settings.SortByCategory = _byCategory.Checked;
         _settings.MarkDownloads = _mark.Checked;

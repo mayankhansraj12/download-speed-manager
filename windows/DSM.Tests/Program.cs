@@ -163,6 +163,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a time the clock skips runs once, and a time it shows twice runs once", ScheduleDaylightSaving),
     ("a download starts at its own time", StartAtPerDownload),
     ("the speed limit follows the time of day", ScheduledLimit),
+    ("the action after the last download: when it is due and when not", WhenDoneRules),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4145,7 +4146,7 @@ static Task WithScheduler(ScheduleSettings schedule, DateTime now, Func<Download
         var clock = new ManualClock(now, zone);
         var settings = new AppSettings { DownloadFolder = dir, SortByCategory = false, DefaultConnections = 2, Schedule = schedule };
         var queue = new DownloadQueue(settings, clock);
-        var scheduler = new Scheduler(queue);
+        using var scheduler = new Scheduler(queue);
         var said = new List<string>();
         scheduler.Said += (text, _) => { lock (said) said.Add(text); };
         try { await run(queue, scheduler, clock, said, dir); }
@@ -4350,7 +4351,7 @@ static async Task SchedulerEditsAndClockChanges()
     await WithScheduler(new ScheduleSettings(), At(14, 1, 30), (queue, _, clock, _, _) =>
     {
         var saves = 0;
-        var scheduler = new Scheduler(queue, () => saves++); // one of its own, to count what it saves
+        using var scheduler = new Scheduler(queue, () => saves++); // one of its own, to count what it saves
         var item = Add(queue);
         scheduler.Tick();
         Check(saves == 0, "nothing to save when nothing happened");
@@ -4566,6 +4567,171 @@ static async Task ScheduledLimit()
         Check(queue.LimitIsScheduled, "saving other settings leaves the scheduled limit alone");
         Check(said.Count == 4, string.Join(" / ", said));
     });
+}
+
+/// <summary>Tick for a moment, as the app's timer does, while downloads run in the background.</summary>
+static async Task Ticks(Scheduler scheduler, int ms = 400)
+{
+    for (var i = 0; i < ms / 20; i++)
+    {
+        scheduler.Tick();
+        await Task.Delay(20);
+    }
+}
+
+static async Task WhenDoneRules()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25, Accepts = head => !head.Contains("/gone", StringComparison.Ordinal) };
+    using var slow = new RangeServer(RandomNumberGenerator.GetBytes(8 * MB)) { DelayFor = _ => 80 };
+    var n = 0;
+    DownloadItem Add(DownloadQueue queue, bool start = true, string path = "/file", RangeServer? from = null) =>
+        queue.Add(new AddRequest((from ?? server).BaseUrl + $"{path}?w={++n}", FileName: $"w{n}.bin", StartNow: start));
+    async Task<List<string>> Scenario(ScheduleSettings schedule, DateTime now, Func<DownloadQueue, Scheduler, ManualClock, List<string>, Task> run)
+    {
+        var due = new List<string>();
+        await WithScheduler(schedule, now, async (queue, scheduler, clock, _, _) =>
+        {
+            scheduler.ActionDue += (action, why) => { lock (due) due.Add($"{action}: {why}"); };
+            await run(queue, scheduler, clock, due);
+        });
+        return due;
+    }
+    static bool Ended(DownloadItem d) => d.Status is DownloadStatus.Completed or DownloadStatus.Error && !d.IsRunning;
+    static ScheduleSettings Nightly(WhenDone then) => new() { StartEnabled = true, StartTime = new(1, 0), StopEnabled = true, StopTime = new(7, 0), WhenDone = then, LastStart = At(13, 1), LastStop = At(13, 7) };
+
+    // Chosen in the menu: due once, when the last download has ended.
+    var due = await Scenario(new(), At(14, 12), async (queue, scheduler, _, soFar) =>
+    {
+        scheduler.Armed = WhenDone.Sleep;
+        var (a, b) = (Add(queue), Add(queue));
+        Check(scheduler.Status() == "then sleep", scheduler.Status());
+        while (!(Ended(a) && Ended(b)))
+        {
+            scheduler.Tick();
+            lock (soFar) Check(soFar.Count == 0 || (a.Status == DownloadStatus.Completed && b.Status == DownloadStatus.Completed), "due while a download was still running");
+            await Task.Delay(20);
+        }
+        await Ticks(scheduler);
+        Check(scheduler.Armed == WhenDone.Nothing, "the choice is for one time");
+        var c = Add(queue);
+        while (!Ended(c)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+    });
+    Check(due.SequenceEqual(["Sleep: All downloads have finished."]), "chosen in the menu: " + string.Join(" / ", due));
+
+    // Pausing is not finishing, and neither is deleting.
+    due = await Scenario(new(), At(14, 12), async (queue, scheduler, _, soFar) =>
+    {
+        scheduler.Armed = WhenDone.ShutDown;
+        var a = Add(queue, from: slow);
+        await WaitUntil(() => a.Received > 0, "the first bytes");
+        await a.PauseAsync();
+        await Ticks(scheduler);
+        lock (soFar) Check(soFar.Count == 0 && scheduler.Armed == WhenDone.ShutDown, "a pause by hand: " + string.Join(" / ", soFar));
+        await queue.RemoveAsync(a, deleteFile: false);
+        await Ticks(scheduler);
+    });
+    Check(due.Count == 0, "paused and deleted: " + string.Join(" / ", due));
+
+    // One finishes while another stays paused by hand: nothing is left running, so it is due.
+    due = await Scenario(new(), At(14, 12), async (queue, scheduler, _, _) =>
+    {
+        scheduler.Armed = WhenDone.Hibernate;
+        var (kept, done) = (Add(queue, from: slow), Add(queue));
+        await WaitUntil(() => kept.Received > 0, "the first bytes");
+        await kept.PauseAsync();
+        while (!Ended(done)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+    });
+    Check(due.SequenceEqual(["Hibernate: All downloads have finished."]), "one paused, one finished: " + string.Join(" / ", due));
+
+    // A download that fails has ended too.
+    due = await Scenario(new(), At(14, 12), async (queue, scheduler, _, _) =>
+    {
+        scheduler.Armed = WhenDone.ExitApp;
+        var gone = Add(queue, path: "/gone");
+        while (!Ended(gone)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+    });
+    Check(due.SequenceEqual(["ExitApp: All downloads have finished."]), "a failure: " + string.Join(" / ", due));
+
+    // Chosen after everything had finished: nothing is due until something finishes again.
+    due = await Scenario(new(), At(14, 12), async (queue, scheduler, _, soFar) =>
+    {
+        var a = Add(queue);
+        while (!Ended(a)) await Ticks(scheduler, 100);
+        scheduler.Armed = WhenDone.ShutDown;
+        await Ticks(scheduler);
+    });
+    Check(due.Count == 0, "chosen afterwards: " + string.Join(" / ", due));
+
+    // The schedule's own choice applies to runs the schedule started, and to nothing else.
+    due = await Scenario(Nightly(WhenDone.Hibernate), At(14, 0, 30), async (queue, scheduler, clock, soFar) =>
+    {
+        var byHand = Add(queue);
+        while (!Ended(byHand)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+        lock (soFar) Check(soFar.Count == 0, "a download started by hand: " + string.Join(" / ", soFar));
+        var queued = Add(queue, start: false);
+        clock.Set(At(14, 1));
+        scheduler.Tick();
+        Check(scheduler.Status() == $"Scheduled downloads run until {At(14, 7):t}, then hibernate", scheduler.Status());
+        while (!Ended(queued)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+        Check(!scheduler.Running, "the run is over");
+        var after = Add(queue);
+        while (!Ended(after)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+    });
+    Check(due.SequenceEqual(["Hibernate: All downloads have finished."]), "a scheduled run: " + string.Join(" / ", due));
+
+    // The stop time ends a run too: the downloads are paused first, then the action is due.
+    due = await Scenario(Nightly(WhenDone.ShutDown), At(14, 1), async (queue, scheduler, clock, soFar) =>
+    {
+        var big = Add(queue, start: false, from: slow);
+        scheduler.Tick();
+        await WaitUntil(() => big.Received > 0, "the first bytes");
+        clock.Set(At(14, 7));
+        scheduler.Tick();
+        await WaitUntil(() => { lock (soFar) return soFar.Count > 0; }, "the action after the stop");
+        Check(big.Status == DownloadStatus.Paused && !big.IsRunning, "due before the download was paused");
+        await Ticks(scheduler);
+    });
+    Check(due.SequenceEqual(["ShutDown: The scheduled time is over and the downloads are paused."]), "the stop time: " + string.Join(" / ", due));
+
+    // A stop that finds nothing running (everything was paused by hand at 02:00) does nothing.
+    due = await Scenario(Nightly(WhenDone.ShutDown), At(14, 1), async (queue, scheduler, clock, _) =>
+    {
+        var big = Add(queue, start: false, from: slow);
+        scheduler.Tick();
+        await WaitUntil(() => big.Received > 0, "the first bytes");
+        await big.PauseAsync();
+        clock.Set(At(14, 7));
+        await Ticks(scheduler);
+    });
+    Check(due.Count == 0, "a stop with nothing to stop: " + string.Join(" / ", due));
+
+    // A scheduled start that found nothing to do is no run: a later download by hand ends without an action.
+    due = await Scenario(Nightly(WhenDone.ShutDown), At(14, 1), async (queue, scheduler, _, _) =>
+    {
+        scheduler.Tick();
+        var byHand = Add(queue);
+        while (!Ended(byHand)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+    });
+    Check(due.Count == 0, "an empty start: " + string.Join(" / ", due));
+
+    // The choice in the menu comes before the schedule's.
+    due = await Scenario(Nightly(WhenDone.Hibernate), At(14, 1), async (queue, scheduler, _, _) =>
+    {
+        var queued = Add(queue, start: false);
+        scheduler.Armed = WhenDone.ExitApp;
+        scheduler.Tick();
+        while (!Ended(queued)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+    });
+    Check(due.SequenceEqual(["ExitApp: All downloads have finished."]), "menu before schedule: " + string.Join(" / ", due));
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

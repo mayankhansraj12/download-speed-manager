@@ -139,7 +139,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
     ("a connection pinned to a network leaves from its address, and never borrows another network's", PinnedConnections),
     ("an extra network carries part of the file", ExtraNetworkCarriesBytes),
+    ("an extra network that drops never fails or parks the download", ExtraNetworkDrops),
+    ("an extra network that goes silent is rested", ExtraNetworkGoesSilent),
     ("the server's connection cap is kept per network", CapPerNetwork),
+    ("a download that waits for the network stops its extra networks too", WaitingStopsExtraNetworks),
     ("which networks may be used: the rules", NetworkRules),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
@@ -3439,6 +3442,50 @@ static async Task ExtraNetworkCarriesBytes()
     }));
 }
 
+static async Task ExtraNetworkDrops()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 40 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = Record(d);
+        var waited = false;
+        d.Progress += item => waited |= item.Waiting != WaitReason.None;
+        var run = d.StartAsync();
+        await WaitUntil(() => server.BytesFrom(NetA) >= 1 * MB, "the extra network's first megabyte");
+        server.Drop(NetA);
+        await WaitUntil(() => LaneOf(d, "A").State == LaneState.Resting, "the network to be rested", seconds: 5);
+        Check(LaneOf(d, "A").Connections == 0, $"{LaneOf(d, "A").Connections} connections still on the dropped network");
+        Check(!string.IsNullOrEmpty(LaneOf(d, "A").Reason), "no reason given");
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(!waited, "the download waited for the network although its own route was fine");
+        NeverFailed(statuses, "an extra network dropped");
+    }));
+}
+
+static async Task ExtraNetworkGoesSilent()
+{
+    var body = RandomNumberGenerator.GetBytes(48 * MB); // long enough for three silent connections in a row to be noticed
+    using var server = new RangeServer(body) { DelayFor = _ => 40 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        d.StallMs = 400;
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => server.BytesFrom(NetA) >= 1 * MB, "the extra network's first megabyte");
+        server.Silence(NetA);
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(LaneOf(d, "A").State == LaneState.Resting, $"the silent network is {LaneOf(d, "A").State}");
+        NeverFailed(statuses, "an extra network went silent");
+    }));
+}
+
 static async Task CapPerNetwork()
 {
     var body = RandomNumberGenerator.GetBytes(12 * MB);
@@ -3458,6 +3505,31 @@ static async Task CapPerNetwork()
             $"refused {server.RefusedFrom(Own)} times on the own route and {server.RefusedFrom(NetA)} times on the extra network");
         NeverFailed(statuses, "a cap per address");
     }));
+}
+
+static async Task WaitingStopsExtraNetworks()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 30 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithNetwork(set => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => server.BytesFrom(NetA) >= 1 * MB, "the extra network at work");
+        NetworkGone(server, set);
+        await WaitUntil(() => d.Waiting == WaitReason.Network && d.ActiveConnections == 0, "waiting for the network", seconds: 3);
+        var accepted = server.Accepted;
+        await Task.Delay(1000);
+        Check(server.Accepted == accepted, $"{server.Accepted - accepted} connections while the download waited");
+        var before = server.BytesFrom(NetA);
+        NetworkBack(server, set);
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.BytesFrom(NetA) > before, "the extra network was not used again after the wait");
+        NeverFailed(statuses, "a wait with two networks");
+    })));
 }
 
 static Task NetworkRules()

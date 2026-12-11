@@ -112,6 +112,17 @@ public sealed partial class DownloadItem
         return lane is not null;
     }
 
+    /// <summary>The network may be back: the lanes that rest are checked again now. Caller holds _sync.</summary>
+    private void WakeLanes()
+    {
+        foreach (var lane in _lanes)
+        {
+            if (lane.State != LaneState.Resting) continue;
+            lane.RestUntil = 0;
+            lane.Rests = 0;
+        }
+    }
+
     /// <summary>The speed a new connection on this lane can expect: what its own connections manage, when that is known.</summary>
     private double HelperSpeed(Lane? lane) => lane is { ConnSpeed: > 0 } ? Math.Max(lane.ConnSpeed, MinHelperSpeed) : HelperSpeed();
 
@@ -154,6 +165,7 @@ public sealed partial class DownloadItem
             lock (_sync)
             {
                 _lanesWhy = why;
+                WakeLanes(); // something about the networks changed: a lane that rests is worth another look
                 var cap = Math.Max(1, Math.Min(Connections, (MaxConnectionsInAll - Connections) / Math.Max(1, links.Count)));
                 foreach (var link in links)
                 {
@@ -342,6 +354,11 @@ public sealed partial class DownloadItem
             lane.Reason = reason;
             lane.Speed = 0;
             lane.ConnSpeed = 0;
+            if (state == LaneState.Resting)
+            {
+                lane.Rests++;
+                lane.RestUntil = Environment.TickCount64 + Math.Min(LaneRestCapMs, LaneRestMs << Math.Min(lane.Rests - 1, 10));
+            }
             foreach (var seg in _active)
             {
                 if (!ReferenceEquals(seg.Lane, lane)) continue;
@@ -379,11 +396,18 @@ public sealed partial class DownloadItem
         if (lane.Link.Metered) Interlocked.Add(ref _meteredBytes, bytes);
     }
 
-    /// <summary>Once a second, inside <see cref="Tick"/> and its lock: each lane's speeds and its limit after a 429.</summary>
-    private void TickLanes(long now, double seconds)
+    /// <summary>Once a second, inside <see cref="Tick"/> and its lock: each lane's speeds, its limit after a 429,
+    /// and the lanes whose rest is over.</summary>
+    private void TickLanes(long now, double seconds, List<Lane> rejoin)
     {
         foreach (var lane in _lanes)
         {
+            if (lane.State == LaneState.Resting && now >= lane.RestUntil)
+            {
+                lane.State = LaneState.Joining;
+                rejoin.Add(lane);
+                continue;
+            }
             if (lane.State != LaneState.Active) continue;
             var instant = lane.WindowBytes / seconds;
             lane.WindowBytes = 0;

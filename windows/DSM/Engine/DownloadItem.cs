@@ -463,9 +463,12 @@ public sealed partial class DownloadItem
             if (seconds <= 0) return;
             var reschedule = _reschedule;
             var stalled = new List<CancellationTokenSource>();
+            var rejoin = new List<Lane>();
+            Action<Lane>? join;
             bool park;
             lock (_sync)
             {
+                join = _join;
                 var flowing = _windowBytes > 0;
                 var instant = _windowBytes / seconds;
                 Speed = Speed > 0 ? Speed * 0.7 + instant * 0.3 : instant;
@@ -510,7 +513,7 @@ public sealed partial class DownloadItem
                     _limit++; // probe whether the server accepts one more connection now
                     _lastCappedAt = now;
                 }
-                if (_join is not null) TickLanes(now, seconds); // only while the segmented transfer runs
+                if (join is not null) TickLanes(now, seconds, rejoin); // only while the segmented transfer runs
                 // Every socket went silent while Windows says there is no network: wait for it instead of DeadMs.
                 var heard = _lastProgressAt;
                 foreach (var seg in _active) heard = Math.Max(heard, seg.LastReadAt);
@@ -518,6 +521,7 @@ public sealed partial class DownloadItem
                     && net is NetState.Offline or NetState.NoInternet;
             }
             foreach (var attempt in stalled) TryCancel(attempt);
+            foreach (var lane in rejoin) join!(lane);
             if (park) Park(WaitReason.Network, new DownloadError(NoNetwork, retryable: true));
             // The free space, as a task of its own: a network drive that doesn't answer must not hold this timer.
             if (_thin && Status == DownloadStatus.Downloading && now - _lastDiskCheck >= DiskCheckMs

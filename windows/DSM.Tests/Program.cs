@@ -155,6 +155,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the queue reads the time from a clock tests can set", QueueClock),
     ("a test copy never sleeps, hibernates or shuts down the PC", TestCopyLeavesPowerAlone),
     ("the wake timer: asked for only when it should be", WakeTimerRules),
+    ("the schedule is saved with the settings, and old settings still load", ScheduleSettingsFile),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4037,6 +4038,40 @@ static Task WakeTimerRules()
     }
     return Task.CompletedTask;
 }
+
+static Task ScheduleSettingsFile() => WithTemp(dir =>
+{
+    var file = Path.Combine(dir, "settings.json");
+    File.WriteAllText(file, """{ "theme": "Light", "globalSpeedLimit": 1024 }"""); // settings from before 1.7.0
+    var old = Json.Read<AppSettings>(file)!;
+    Check(old.Schedule is { StartEnabled: false, StopEnabled: false, Wake: false, WhenDone: WhenDone.Nothing, Days: Days.All, LateStartMinutes: 60 } && old.Schedule.Limits.Count == 0, "older settings: nothing scheduled");
+    File.WriteAllText(file, """{ "schedule": null }""");
+    Check(Json.Read<AppSettings>(file)!.Schedule is not null, "a null schedule");
+
+    var settings = new AppSettings
+    {
+        Schedule = new ScheduleSettings
+        {
+            StartEnabled = true, StartTime = new(23, 30), StopEnabled = true, StopTime = new(6, 15), Days = Days.Monday | Days.Friday,
+            OnceOn = new DateOnly(2026, 12, 15), WhenDone = WhenDone.Hibernate, Wake = true, LastStart = At(14, 23, 30),
+            Limits = [new() { Days = Days.Weekdays, From = new(9, 0), To = new(18, 0), BytesPerSecond = MB }],
+        },
+    };
+    Json.WriteAtomic(file, settings);
+    var text = File.ReadAllText(file);
+    foreach (var expected in new[] { "\"startTime\": \"23:30:00\"", "\"days\": \"Monday, Friday\"", "\"onceOn\": \"2026-12-15\"", "\"whenDone\": \"Hibernate\"", "\"days\": \"Weekdays\"", "\"lastStart\": \"2026-12-14T23:30:00\"" })
+        Check(text.Contains(expected, StringComparison.Ordinal), $"the file has no {expected}:\n{text}");
+    var read = Json.Read<AppSettings>(file)!.Schedule;
+    Check(read is { StartEnabled: true, StopEnabled: true, Days: Days.Monday | Days.Friday, WhenDone: WhenDone.Hibernate, Wake: true }
+        && read.StartTime == new TimeOnly(23, 30) && read.StopTime == new TimeOnly(6, 15) && read.OnceOn == new DateOnly(2026, 12, 15)
+        && read.LastStart == At(14, 23, 30) && read.LastStart!.Value.Kind == DateTimeKind.Unspecified, "read back as written");
+    Check(read.Limits is [{ Days: Days.Weekdays, BytesPerSecond: MB } rule] && rule.From == new TimeOnly(9, 0) && rule.To == new TimeOnly(18, 0), "the limit read back");
+    // Shorter forms a person might type are read too.
+    File.WriteAllText(file, """{ "schedule": { "startEnabled": true, "startTime": "01:00", "days": "Saturday,Sunday" } }""");
+    var typed = Json.Read<AppSettings>(file)?.Schedule;
+    Check(typed is { StartEnabled: true, Days: Days.Weekend } && typed.StartTime == new TimeOnly(1, 0), "typed by hand");
+    return Task.CompletedTask;
+});
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

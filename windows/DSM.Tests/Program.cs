@@ -162,6 +162,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("an edited schedule and a changed clock run nothing twice", SchedulerEditsAndClockChanges),
     ("a time the clock skips runs once, and a time it shows twice runs once", ScheduleDaylightSaving),
     ("a download starts at its own time", StartAtPerDownload),
+    ("the speed limit follows the time of day", ScheduledLimit),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4514,6 +4515,56 @@ static async Task StartAtPerDownload()
         await WaitUntil(() => failed.Status == DownloadStatus.Error && !failed.IsRunning, "the failure");
         await queue.SetStartAtAsync(failed, At(19, 1));
         Check(failed.Status == DownloadStatus.Paused && failed.StartAt == At(19, 1), $"a failed download with a start time waits as a paused one: {failed.Status}");
+    });
+}
+
+static async Task ScheduledLimit()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    var schedule = new ScheduleSettings
+    {
+        Limits = [new() { From = new(9, 0), To = new(18, 0), BytesPerSecond = 256 * KB }, new() { From = new(22, 0), To = new(23, 0), BytesPerSecond = 0 }],
+    };
+    await WithScheduler(schedule, At(14, 8, 59, 59), async (queue, scheduler, clock, said, _) =>
+    {
+        queue.Settings.GlobalSpeedLimit = 2 * MB;
+        queue.ApplySettings();
+        scheduler.Tick();
+        Check(queue.SpeedLimit == 2 * MB && !queue.LimitIsScheduled && said.Count == 0, "before its hours: the overall limit");
+        clock.Set(At(14, 9));
+        scheduler.Tick();
+        Check(queue.SpeedLimit == 256 * KB && queue.LimitIsScheduled, "during its hours: the schedule's");
+        Check(said.SequenceEqual(["Scheduled speed limit: 256 KB/s."]), string.Join(" / ", said));
+
+        var item = queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: "limited.bin"));
+        var watch = Stopwatch.StartNew();
+        while (item.Status != DownloadStatus.Completed && watch.Elapsed.TotalSeconds < 20)
+        {
+            scheduler.Tick(); // as the app does every second: the same limit again must not empty the bucket
+            await Task.Delay(50);
+        }
+        Check(item.Status == DownloadStatus.Completed, item.Error);
+        Check(watch.Elapsed.TotalSeconds >= 2.8, $"1 MiB at 256 KiB/s took {watch.Elapsed.TotalSeconds:F2}s");
+
+        queue.ChooseSpeedLimit(0); // "Unlimited" in the menu, during the hours
+        scheduler.Tick();
+        Check(queue.SpeedLimit == 0 && !queue.LimitIsScheduled && queue.Settings.GlobalSpeedLimit == 0, "a limit chosen by hand holds");
+        clock.Set(At(14, 18));
+        scheduler.Tick();
+        Check(queue.SpeedLimit == 0 && said[^1] == "The scheduled speed limit has ended.", said[^1]);
+        clock.Set(At(14, 22));
+        scheduler.Tick();
+        Check(queue.SpeedLimit == 0 && queue.LimitIsScheduled && said[^1] == "Scheduled: no speed limit now.", said[^1]);
+        queue.Settings.GlobalSpeedLimit = MB; // edited in Options during scheduled hours
+        queue.ApplySettings();
+        Check(queue.SpeedLimit == MB && !queue.LimitIsScheduled, "a limit typed in Options is a choice by hand too");
+        clock.Set(At(15, 9));
+        scheduler.Tick();
+        Check(queue.SpeedLimit == 256 * KB && queue.LimitIsScheduled, "the next day the schedule's limit applies again");
+        queue.ApplySettings(); // some other setting was saved
+        Check(queue.LimitIsScheduled, "saving other settings leaves the scheduled limit alone");
+        Check(said.Count == 4, string.Join(" / ", said));
     });
 }
 

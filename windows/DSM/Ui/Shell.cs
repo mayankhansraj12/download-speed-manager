@@ -519,7 +519,7 @@ internal sealed class Shell : ApplicationContext
 
     public void SetGlobalSpeedLimit(long bytesPerSecond)
     {
-        Settings.GlobalSpeedLimit = bytesPerSecond;
+        Queue.ChooseSpeedLimit(bytesPerSecond); // chosen by hand: it applies now, also during a scheduled limit's hours
         ApplySettings();
     }
 

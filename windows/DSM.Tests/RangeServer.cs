@@ -39,6 +39,8 @@ internal sealed class RangeServer : IDisposable
     private readonly ConcurrentDictionary<string, long> _bytesFrom = new();
     private readonly ConcurrentDictionary<string, int> _servingFrom = new();
     private readonly ConcurrentDictionary<string, int> _maxServingFrom = new();
+    private readonly ConcurrentDictionary<string, byte> _dropped = new();
+    private readonly ConcurrentDictionary<string, byte> _silenced = new();
 
     public RangeServer(byte[] body)
     {
@@ -59,12 +61,29 @@ internal sealed class RangeServer : IDisposable
     public Func<Request, Task>? HoldFor { get; init; }  // awaited before a reply's headers, so a test can act in the middle of a check
     public Func<Request, string>? Extra { get; init; }  // header lines ("Name: value\r\n") added to file replies and to /redirect's reply
     public Func<string, (int Status, string Type, byte[] Body)?>? Pages { get; init; } // other small files by path; null: the path is the file
+    public Func<Request, int>? DelayBy { get; init; }   // ms per 64 KiB chunk by request, for a network that is slow; instead of DelayFor
+    public int MaxConnectionsPerRemote { get; init; } = int.MaxValue; // answer 429 beyond this many transfers from one address
+    public Func<Request, byte[]?>? BodyBy { get; init; }   // another file for chosen requests (same length, or the total differs too)
+    public Func<Request, string?>? ETagBy { get; init; }   // another ETag for chosen requests
 
     /// <summary>Bytes of file replies sent to the client address <paramref name="remote"/>.</summary>
     public long BytesFrom(string remote) => _bytesFrom.GetValueOrDefault(remote);
 
     /// <summary>The most transfers that ran at once for the client address <paramref name="remote"/>.</summary>
     public int MaxServingFrom(string remote) => _maxServingFrom.GetValueOrDefault(remote);
+
+    /// <summary>One network of the client is gone: its connections are reset now, and new ones when they are accepted.</summary>
+    public void Drop(string remote)
+    {
+        _dropped[remote] = 0;
+        foreach (var client in _open.Keys)
+            if (RemoteOf(client) == remote) Reset(client);
+    }
+
+    public void Restore(string remote) => _dropped.TryRemove(remote, out _);
+
+    /// <summary>One network of the client goes quiet: replies to it stop sending, and new requests from it are never answered.</summary>
+    public void Silence(string remote) => _silenced[remote] = 0;
 
     private static string RemoteOf(TcpClient client)
     {
@@ -119,7 +138,7 @@ internal sealed class RangeServer : IDisposable
                 continue;
             }
             _open[client] = 0; // HandleAsync removes it
-            if (_down) Reset(client);
+            if (_down || _dropped.ContainsKey(RemoteOf(client))) Reset(client);
             _ = HandleAsync(client);
         }
     }
@@ -207,7 +226,12 @@ internal sealed class RangeServer : IDisposable
         var request = new Request(number, path, askedStart ?? 0, askedEnd, askedStart == 0 && askedEnd == 0, ifRange) { Head = head, Remote = remote };
         _log.Enqueue(request);
 
-        if (_down) return false;
+        if (_down || _dropped.ContainsKey(remote)) return false;
+        if (_silenced.ContainsKey(remote))
+        {
+            await SilentAsync(stream);
+            return false;
+        }
         var frozen = false;
         if (_frozen)
         {
@@ -242,13 +266,15 @@ internal sealed class RangeServer : IDisposable
         }
 
         var (body, etag) = _replacement is { } next && number > next.After ? (next.Body, next.ETag) : (_body, ETag);
+        if (BodyBy?.Invoke(request) is { } other) body = other;
+        if (ETagBy?.Invoke(request) is { } tag) etag = tag;
         if (HoldFor is { } hold) await hold(request);
 
         var serving = Interlocked.Increment(ref _serving);
         var servingHere = _servingFrom.AddOrUpdate(remote, 1, (_, n) => n + 1);
         try
         {
-            if (serving > MaxConnections)
+            if (serving > MaxConnections || servingHere > MaxConnectionsPerRemote)
             {
                 await WriteAsync(stream, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n");
                 return true;
@@ -298,7 +324,7 @@ internal sealed class RangeServer : IDisposable
             }
             if (fault == Fault.WrongTotal) body = Enumerable.Repeat((byte)0xEE, body.Length).ToArray();
 
-            var delay = DelayFor(start);
+            var delay = DelayBy?.Invoke(request) ?? DelayFor(start);
             var stall = StallFor(start);
             for (var i = start; i <= end; i += 64 * 1024)
             {
@@ -307,7 +333,12 @@ internal sealed class RangeServer : IDisposable
                     await SilentAsync(stream); // silent until the client hangs up
                     return false;
                 }
-                if (_down || _portal) return false;
+                if (_down || _portal || _dropped.ContainsKey(remote)) return false;
+                if (_silenced.ContainsKey(remote))
+                {
+                    await SilentAsync(stream);
+                    return false;
+                }
                 if (_frozen)
                 {
                     frozen = true;

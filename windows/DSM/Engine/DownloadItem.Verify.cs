@@ -7,6 +7,8 @@ public sealed partial class DownloadItem
     private static readonly SemaphoreSlim OnePass = new(1, 1);
 
     private readonly Dictionary<string, string> _hashes = []; // guarded by _sync: what the file hashed to, by algorithm
+    private Task<VerifyState>? _check;                         // guarded by _sync: a check of the finished file, asked for later
+    private CancellationTokenSource? _checkStop;               // guarded by _sync
     private long _verifyDone;
     private long _verifyTotal;
 
@@ -73,6 +75,78 @@ public sealed partial class DownloadItem
     /// <summary>True when the finished file is still the one that was hashed: same size, same time of last change.</summary>
     public bool HashIsCurrent() =>
         Status == DownloadStatus.Completed && TargetPath is { } path && CheckedStamp is { } stamp && FileHasher.Stamp(path) == stamp;
+
+    /// <summary>Forget what is known about a finished file that was changed since it was hashed. True when it was.</summary>
+    public bool ForgetIfChanged()
+    {
+        if (Status != DownloadStatus.Completed || CheckedStamp is null || HashIsCurrent()) return false;
+        lock (_sync)
+        {
+            _hashes.Clear();
+            Verify = VerifyState.None;
+            VerifyNote = Expected is null ? null : "The file was changed after it was checked.";
+        }
+        CheckedStamp = null;
+        Raise(DetailsChanged, "DetailsChanged handler");
+        return true;
+    }
+
+    /// <summary>Hash the finished file (again) and compare it with what is expected. With nothing expected it works out the
+    /// SHA-256, for showing and copying. One pass at a time: a second call joins the first.</summary>
+    public Task<VerifyState> CheckNowAsync()
+    {
+        lock (_sync)
+        {
+            if (Status != DownloadStatus.Completed || TargetPath is null) return Task.FromResult(Verify);
+            if (_check is { IsCompleted: false }) return _check;
+            var stop = _checkStop = new CancellationTokenSource();
+            return _check = Task.Run(() => CheckFileAsync(TargetPath!, stop.Token));
+        }
+    }
+
+    /// <summary>End a check that was asked for with <see cref="CheckNowAsync"/>. The file and the last result stay.</summary>
+    public void StopChecking()
+    {
+        lock (_sync) _checkStop?.Cancel();
+    }
+
+    private async Task<VerifyState> CheckFileAsync(string path, CancellationToken ct)
+    {
+        Phase(verifying: true, looking: false);
+        try
+        {
+            var before = FileHasher.Stamp(path) ?? throw new FileNotFoundException("The file is no longer where it was saved.");
+            var hashes = await HashAsync(path, Wanted(), ct);
+            if (FileHasher.Stamp(path) != before) throw new IOException("The file changed while it was being checked.");
+            lock (_sync)
+            {
+                _hashes.Clear();
+                foreach (var (algorithm, hex) in hashes) _hashes[algorithm] = hex;
+                CheckedStamp = before;
+                VerifyNote = null;
+                Verify = Compare();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopped by the user: the result from before stands.
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            lock (_sync)
+            {
+                _hashes.Clear();
+                CheckedStamp = null;
+                Verify = Expected is null ? VerifyState.None : VerifyState.Unknown;
+                VerifyNote = Unreadable(ex);
+            }
+        }
+        finally
+        {
+            Phase(verifying: false, looking: false);
+        }
+        return Verify;
+    }
 
     /// <summary>The transfer is done and the file still has its .part name. Find out what it should hash to, hash it, and
     /// note what was found. This never fails the download: a mismatch is a result the list shows, and a check that can't

@@ -1834,3 +1834,40 @@ test("a server's digest headers are used, and never against the user's own value
     await mirror.close();
   }
 });
+
+test("checksums are saved with the list; a download being checked gives up its place", async () => {
+  const body = randomBytes(2 * MB);
+  const srv = await serve(body);
+  try {
+    await withTemp(async (dir) => {
+      const options = { dataDir: join(dir, "data"), downloadDir: join(dir, "files"), settings: { maxConcurrent: 1, connections: 2 } };
+      const manager = new DownloadManager(options);
+      assert.throws(() => manager.add({ url: `${srv.base}/file`, checksum: "sha256:abc" }), (err) => err.status === 400 && /this has 3/.test(err.message));
+      assert.equal(manager.list().length, 0);
+      const first = manager.add({ url: `${srv.base}/file`, fileName: "one.bin", checksum: `${sha(body)} *one.bin` });
+      let held = true;
+      first.tuning.afterHashBlock = async () => { while (held) await wait(20); };
+      const second = manager.add({ url: `${srv.base}/file`, fileName: "two.bin", checksum: `SHA256: ${sha(Buffer.from("another file"))}` });
+      await waitFor(() => first.verifying, "the first download being checked");
+      await waitFor(() => second.status === "completed", "the second download, started while the first is checked");
+      assert.equal(first.status, "downloading");
+      held = false;
+      await waitFor(() => first.status === "completed", "the first check");
+      assert.deepEqual([first.verify, second.verify], ["verified", "mismatch"]);
+      await manager.configure(second.id, { checksum: sha(body) });
+      assert.equal(second.verify, "verified", "a corrected value, through the manager");
+      await assert.rejects(manager.configure(second.id, { checksum: "nonsense" }), (err) => err.status === 400);
+      await manager.shutdown();
+
+      const again = new DownloadManager(options);
+      await again.load();
+      const [a, b] = ["one.bin", "two.bin"].map((name) => again.list().find((d) => d.fileName === name));
+      assert.deepEqual([a.verify, a.sha256, a.checksumFrom], ["verified", sha(body), "you"]);
+      assert.equal(b.verify, "verified");
+      assert.throws(() => again.verify("missing"), (err) => err.status === 404);
+      await again.shutdown();
+    });
+  } finally {
+    await srv.close();
+  }
+});

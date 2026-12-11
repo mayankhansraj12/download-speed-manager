@@ -1081,6 +1081,123 @@ test("a new address continues the download from the saved progress", async (t) =
   }
 });
 
+test("a new address that gives another file is refused, and nothing changes", async () => {
+  const body = randomBytes(8 * MB);
+  let expired = false;
+  const a = await serve(body, { delayFor: () => 25, accepts: () => !expired });
+  const servers = [a];
+  const open = async (content, options) => {
+    const server = await serve(content, options);
+    servers.push(server);
+    return server;
+  };
+  try {
+    await withTemp(async (dir) => {
+      const headers = { cookie: "session=A", referer: "https://a.example/page" };
+      const d = await expiredDownload(dir, a, () => {
+        expired = true;
+      }, { headers });
+      const snapshot = async () => ({
+        url: d.url, headers: { ...d.headers }, status: d.status, error: d.error, linkExpired: d.linkExpired,
+        firstAddress: d.firstAddress, refreshedAt: d.refreshedAt,
+        sidecar: sha(await readFile(d.metaPath)), part: sha(await readFile(d.partPath)),
+      });
+      const before = await snapshot();
+
+      const portal = await open(body);
+      portal.setPortal(true);
+      const changed = Buffer.from(body);
+      for (let i = 0; i < changed.length; i++) changed[i] ^= 0xff; // every byte other, the same size and ETag
+      const cases = [
+        ["different-size", `${(await open(body.subarray(0, 6 * MB))).base}/file`],
+        ["different-version", `${(await open(body, { etag: '"v2"' })).base}/file`],
+        ["different-content", `${(await open(changed)).base}/file`],
+        ["not-resumable", `${(await open(body)).base}/norange`],
+        ["web-page", `${portal.base}/file`],
+        ["refused", `${(await open(body, { accepts: () => false })).base}/file`],
+        ["unreachable", "http://dsm-nonexistent.invalid/file.bin"],
+      ];
+      for (const [reason, url] of cases) {
+        const started = Date.now();
+        await assert.rejects(d.rebind({ url }), (err) => {
+          assert.equal(err.reason, reason, err.message);
+          assert.equal(err.status, 409);
+          return true;
+        });
+        assert.ok(Date.now() - started < 10_000, `${reason}: ${Date.now() - started} ms`);
+        assert.deepEqual(await snapshot(), before, reason);
+      }
+      for (const url of ["not a url", "ftp://example.com/file.bin", 42]) {
+        await assert.rejects(d.rebind({ url }), { status: 400, reason: "bad-url" });
+        assert.deepEqual(await snapshot(), before, String(url));
+      }
+
+      // Busy: running. The run fails at the old address again, as it would have.
+      const good = await open(body);
+      const run = d.start();
+      await assert.rejects(d.rebind({ url: `${good.base}/file` }), { status: 409, reason: "busy" });
+      await run;
+      assert.deepEqual(await snapshot(), before, "busy");
+      assert.equal(good.stats.requests, 0, "a busy download asks the new address nothing");
+
+      // A run that starts while the samples are compared: the check's answer no longer applies.
+      const slow = await open(body, { holdFor: (r) => (r.probe ? null : wait(150)) });
+      const checking = d.rebind({ url: `${slow.base}/file` });
+      await waitFor(() => slow.stats.log.some((r) => !r.probe), "the first sample");
+      const raced = d.start();
+      await assert.rejects(checking, { status: 409, reason: "busy" });
+      await raced;
+      assert.deepEqual(await snapshot(), before, "started while checking");
+
+      const check = await d.rebind({ url: `${good.base}/file` });
+      assert.equal(check.validators, "same");
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+    });
+  } finally {
+    for (const server of servers) await server.close();
+  }
+});
+
+test("with no validators in common, more of the part is compared", async (t) => {
+  const body = randomBytes(8 * MB);
+  const date = "Mon, 01 Jan 2024 00:00:00 GMT";
+  let expired = false;
+  const a = await serve(body, { delayFor: () => 25, accepts: () => !expired });
+  const b = await serve(body, { etag: null });
+  const c = await serve(body, { etag: 'W/"v1"', lastModified: date });
+  try {
+    await withTemp(async (dir) => {
+      const d = await expiredDownload(dir, a, () => {
+        expired = true;
+      });
+      const started = Date.now();
+      const check = await d.rebind({ url: `${b.base}/file` });
+      t.diagnostic(`check: ${Date.now() - started} ms, ${JSON.stringify(check)}`);
+      assert.equal(check.validators, "none");
+      assert.ok(check.samples > 8 && check.samples <= 24, `${check.samples} samples`);
+      assert.ok(check.sampledBytes <= 384 * 1024, `${check.sampledBytes} bytes compared`);
+      const samples = b.stats.log.filter((r) => !r.probe);
+      assert.equal(samples.length, check.samples, "one request per sample");
+      assert.ok(samples.every((r) => r.ifRange === null), "no If-Range without a validator");
+      assert.equal(d.etag, '"v1"', "the old ETag is kept when the new address has none");
+
+      // A weak tag that agrees is no disagreement, and no confirmation either.
+      const weak = await d.rebind({ url: `${c.base}/file` });
+      assert.deepEqual([weak.validators, weak.progress], ["none", true]);
+      assert.ok(weak.samples > 8, `${weak.samples} samples`);
+      assert.ok(c.stats.log.filter((r) => !r.probe).every((r) => r.ifRange === date), "If-Range with the date, not the weak tag");
+
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+    });
+  } finally {
+    for (const server of [a, b, c]) await server.close();
+  }
+});
+
 test("a resume that finds another file asks before starting over", async () => {
   for (const what of ["another size", "another version", "no more ranges"]) {
     const body = randomBytes(8 * MB);

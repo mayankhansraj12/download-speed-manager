@@ -131,6 +131,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Properties never shows a cookie", PropertiesKeepsSecrets),
     ("Properties opens a window for each selected download, at most five", PropertiesCommand),
     ("Refresh address and Restart need a download that isn't complete", UnfinishedCommands),
+    ("a download whose link stopped working says so, and offers Refresh address", ExpiredLinkShown),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
@@ -2755,6 +2756,37 @@ static Task UnfinishedCommands() => OnUi(async (shell, queue, _) =>
     Row("holiday.mp4").Selected = false;
     Check(!Enabled(), "nothing selected, and still enabled");
 }, SampleList());
+
+static Task ExpiredLinkShown() => OnUi(async (shell, queue, _) =>
+{
+    var expired = queue.Find("e1")!;
+    var progress = new ProgressForm(shell, expired);
+    ShowOffScreen(progress);
+    var status = AllControls(progress).OfType<Label>().Single(l => l.Text.StartsWith("Error:", StringComparison.Ordinal));
+    Check(status.Text == "Error: HTTP 403 from cdn.example.com The link may have expired. Refresh the address to carry on with a new one.", status.Text);
+    var stops = TabStops(progress);
+    Check(stops.SkipWhile(s => s != "Show connections").Take(3).SequenceEqual(["Show connections", "Refresh address…", "Resume"]), string.Join(" > ", stops));
+    var letters = AllControls(progress).Where(c => c.Visible && c is ButtonBase or Label).Select(c => c.Text)
+        .Select(t => t.IndexOf('&') is var at && at >= 0 && at + 1 < t.Length ? char.ToLowerInvariant(t[at + 1]) : '\0').Where(c => c != '\0').ToList();
+    Check(letters.Count(c => c == 'a') == 1, "the letter A is used twice: " + string.Join("", letters));
+    progress.Close();
+    var paused = new ProgressForm(shell, queue.Find("a2")!);
+    ShowOffScreen(paused);
+    Check(!AllControls(paused).Any(c => c.Visible && c.Text == "Refresh &address…"), "Refresh address is offered for a download whose link works");
+    paused.Close();
+
+    var main = shell.MainWindow;
+    ShowOffScreen(main);
+    await Task.Delay(700); // the window fills its list from a 500 ms timer
+    var row = Only<ListView>(main).Items.Cast<ListViewItem>().Single(r => r.Text == "movie.mkv");
+    Check(row.SubItems[5].Text == "Error: HTTP 403 from cdn.example.com", row.SubItems[5].Text);
+    Check(row.ToolTipText.Contains("The link may have expired", StringComparison.Ordinal), row.ToolTipText);
+}, [.. SampleList(), new DownloadRecord
+{
+    Id = "e1", Url = "http://cdn.example.com/f/movie.mkv?sig=OLD", FileName = "movie.mkv", Folder = @"C:\Downloads", Category = "Video",
+    Status = DownloadStatus.Error, Size = 8 * MB, Received = 2 * MB, Resumable = true, Error = "HTTP 403 from cdn.example.com", LinkExpired = true,
+    CreatedAt = new DateTime(2026, 12, 11, 5, 0, 0),
+}]);
 
 /// <summary>A paused download of the sample kind, for lists that need more rows.</summary>
 static DownloadRecord Paused(string id, string name) => new()

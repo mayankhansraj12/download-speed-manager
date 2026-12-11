@@ -26,6 +26,7 @@ internal sealed class ProgressForm : Form
     private readonly Button _openFolder;
     private readonly Button _close;
     private readonly Button _details;
+    private readonly Button _refresh; // shown when the link stopped working
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 500 };
 
     public ProgressForm(Shell shell, DownloadItem item)
@@ -117,6 +118,7 @@ internal sealed class ProgressForm : Form
 
         _pause = UiKit.Button("&Pause", (_, _) => TogglePause());
         _details = UiKit.Button("Show &connections", (_, _) => ToggleConnections());
+        _refresh = UiKit.Button("Refresh &address…", (_, _) => _shell.ShowRefresh(_item));
         _stop = UiKit.Button("&Stop", async (_, _) =>
         {
             await _item.PauseAsync();
@@ -129,7 +131,7 @@ internal sealed class ProgressForm : Form
         Theme.Tint(_close, ButtonRole.Primary);
         Controls.Add(grid);
         Controls.Add(header);
-        Controls.Add(UiKit.ButtonRow(_close, _openFolder, _stop, _pause, _details));
+        Controls.Add(UiKit.ButtonRow(_close, _openFolder, _stop, _pause, _refresh, _details));
         MinimumSize = new Size(this.Em(580), 0);
 
         _timer.Tick += (_, _) => ShowState(_item);
@@ -166,7 +168,7 @@ internal sealed class ProgressForm : Form
             _ => d.Status switch
             {
                 DownloadStatus.Downloading => d.Checking ? "Checking the file…" : $"Downloading with {d.ActiveConnections} of {d.Connections} connections",
-                DownloadStatus.Error => $"Error: {d.Error}",
+                DownloadStatus.Error => $"Error: {d.Error} {Format.Advice(d)}".TrimEnd(),
                 _ => Format.Status(d),
             },
         };
@@ -188,6 +190,7 @@ internal sealed class ProgressForm : Form
         var done = d.Status == DownloadStatus.Completed;
         _pause.Visible = _stop.Visible = !done;
         _openFolder.Visible = _close.Visible = done;
+        _refresh.Visible = d is { Status: DownloadStatus.Error, LinkExpired: true };
         if (_connections.Visible) RefreshConnections(d);
         if (IsHandleCreated) Taskbar.Set(this, TaskbarFor(d), d.Fraction ?? 0);
     }

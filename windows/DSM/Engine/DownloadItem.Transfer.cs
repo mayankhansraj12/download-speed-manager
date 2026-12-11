@@ -150,7 +150,7 @@ public sealed partial class DownloadItem
                 LinkExpired = IsLinkTrouble(ex);
             }
             if (!stopped && SecretsUnreadable && ex is HttpStatusError { Status: 401 or 403 })
-                Error += ". The sign-in saved with this download can't be read on this PC or Windows account. Start it again from the browser.";
+                Error += ". The sign-in saved with this download can't be read on this PC or Windows account. Refresh the address from the browser to sign in again.";
             // Discard before the status event, so every listener and the saved list see the reset values.
             if (stopped && _cancelRequested) await DiscardAsync();
             else await SaveStateAsync(force: true);

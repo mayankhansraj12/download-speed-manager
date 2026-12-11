@@ -6,12 +6,12 @@ import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Download, FILE_CHANGED, WEB_PAGE_INSTEAD } from "../src/engine/download.js";
+import { Download, FILE_CHANGED, WEB_PAGE_INSTEAD, samplePlan } from "../src/engine/download.js";
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
 import {
-  DECOYS, HttpError, PROGRAMS, RangeReplyError, checkRange, fileNameFrom, fitName, isNoRoute, isTransport, nameRisk, sameValidators,
-  sanitizeFileName,
+  DECOYS, HttpError, PROGRAMS, RangeReplyError, checkRange, compareValidators, fileNameFrom, fitName, isNoRoute, isTransport,
+  nameRisk, sameValidators, sanitizeFileName,
 } from "../src/engine/http-client.js";
 
 const MB = 1024 * 1024;
@@ -997,6 +997,84 @@ test("a server that answers but never delivers is given up on, not waited for", 
     }
   } finally {
     await srv.close();
+  }
+});
+
+test("samples lie in what was downloaded, and validators are compared", () => {
+  const KB = 1024;
+  const inside = (segments, plan, why) => {
+    for (const p of plan) {
+      assert.ok(p.length > 0, why);
+      const ok = (pos) => segments.some((s) => pos >= s.start && pos < s.start + Math.min(s.received, s.end - s.start + 1));
+      assert.ok(ok(p.start) && ok(p.start + p.length - 1), `${why}: ${JSON.stringify(p)} is not in what was downloaded`);
+      for (let i = p.start; i < p.start + p.length; i += 512) assert.ok(ok(i), `${why}: byte ${i} of ${JSON.stringify(p)} was not downloaded`);
+    }
+  };
+  const seeded = (seed) => () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  // Finished, half done, untouched, a quarter done. Runs: [0, 64K + 32K), and [192K, 192K + 16K).
+  const segments = [
+    { start: 0, end: 64 * KB - 1, received: 64 * KB },
+    { start: 64 * KB, end: 128 * KB - 1, received: 32 * KB },
+    { start: 128 * KB, end: 192 * KB - 1, received: 0 },
+    { start: 192 * KB, end: 256 * KB - 1, received: 16 * KB },
+  ];
+  for (let round = 1; round <= 50; round++) {
+    const count = 4 + (round % 21);
+    const plan = samplePlan(segments, { count, length: 4 * KB, random: seeded(round) });
+    assert.ok(plan.length >= 4 && plan.length <= count, `round ${round}: ${plan.length} samples`);
+    inside(segments, plan, `round ${round}`);
+    assert.deepEqual(plan.slice(0, 3), [
+      { start: 0, length: 4 * KB }, // the head of the file
+      { start: 92 * KB, length: 4 * KB }, // the end of the longest run, where new data will be appended
+      { start: 204 * KB, length: 4 * KB }, // the end of the other run
+    ], `round ${round}`);
+    for (let i = 0; i < plan.length; i++) {
+      for (let j = i + 1; j < plan.length; j++) {
+        const [p, q] = [plan[i], plan[j]];
+        assert.ok(p.start + p.length <= q.start || q.start + q.length <= p.start, `round ${round}: ${JSON.stringify([p, q])} overlap`);
+      }
+    }
+  }
+  assert.deepEqual(samplePlan(segments, { count: 8, random: seeded(3) }), samplePlan(segments, { count: 8, random: seeded(3) }), "the same numbers give the same plan");
+  assert.equal(samplePlan(segments, { count: 2, length: 4 * KB }).length, 2, "never more than asked for");
+  assert.deepEqual(samplePlan([], { count: 8 }), []);
+  assert.deepEqual(samplePlan([{ start: 0, end: MB - 1, received: 0 }], { count: 8 }), [], "nothing downloaded gives none");
+  assert.deepEqual(samplePlan(segments, { count: 0 }), []);
+  assert.deepEqual(samplePlan([{ start: 0, end: MB - 1, received: 1000 }], { count: 8 }), [{ start: 0, length: 1000 }], "a part of 1,000 bytes");
+  const notAtZero = [{ start: 0, end: 64 * KB - 1, received: 0 }, { start: 64 * KB, end: 128 * KB - 1, received: 8 * KB }];
+  assert.deepEqual(samplePlan(notAtZero, { count: 1, length: 4 * KB }), [{ start: 68 * KB, length: 4 * KB }], "no data at offset 0");
+
+  for (let round = 0; round < 200; round++) {
+    const size = 1 + Math.floor(Math.random() * 512 * KB);
+    const layout = planSegments(size, 1 + Math.floor(Math.random() * 8), 16 * KB).map((s) => ({
+      ...s, received: Math.random() < 0.3 ? 0 : Math.floor(Math.random() * (s.end - s.start + 2)),
+    }));
+    const count = 1 + Math.floor(Math.random() * 24);
+    const plan = samplePlan(layout, { count, length: 1 + Math.floor(Math.random() * 16 * KB) });
+    assert.ok(plan.length <= count, "count");
+    inside(layout, plan, `random layout ${round}`);
+    if (layout[0].received > 0) assert.equal(plan[0].start, 0, "the head of the file comes first");
+  }
+
+  const date = "Mon, 01 Jan 2024 00:00:00 GMT";
+  const later = "Tue, 02 Jan 2024 00:00:00 GMT";
+  const table = [
+    ['"a"', null, '"a"', null, "same"],
+    ['W/"a"', null, '"a"', null, "none"],
+    ['W/"a"', null, 'W/"a"', null, "none"],
+    ['W/"a"', null, '"b"', null, "differ"],
+    ['"a"', null, '"b"', null, "differ"],
+    [null, date, null, date, "same"],
+    [null, date, null, later, "differ"],
+    ['"a"', date, '"a"', later, "differ"],
+    ['W/"a"', date, '"a"', date, "same"],
+    ['"a"', null, null, date, "none"],
+    [null, null, null, null, "none"],
+  ];
+  for (const [etag, lastModified, otherEtag, otherLastModified, expected] of table) {
+    const row = JSON.stringify([etag, lastModified, otherEtag, otherLastModified]);
+    assert.equal(compareValidators(etag, lastModified, otherEtag, otherLastModified), expected, row);
+    assert.equal(compareValidators(otherEtag, otherLastModified, etag, lastModified), expected, `${row}, the other way round`);
   }
 });
 

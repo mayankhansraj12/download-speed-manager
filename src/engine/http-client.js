@@ -45,6 +45,21 @@ export function sameValidators(etag, lastModified, otherEtag, otherLastModified)
   return (!etag || !otherEtag || etag === otherEtag) && (!lastModified || !otherLastModified || lastModified === otherLastModified);
 }
 
+/**
+ * What the validators of two addresses say about each other: "differ" (a tag or a date both have is not the same),
+ * "same" (a strong tag or a date both have is), or "none" (nothing in common to compare). Tags are compared weakly:
+ * a CDN may turn "abc" into W/"abc" for the same file. sameValidators stays for one address asked again.
+ */
+export function compareValidators(etag, lastModified, otherEtag, otherLastModified) {
+  const weak = (tag) => tag.startsWith("W/");
+  const opaque = (tag) => (weak(tag) ? tag.slice(2) : tag);
+  if (etag && otherEtag && opaque(etag) !== opaque(otherEtag)) return "differ";
+  if (lastModified && otherLastModified && lastModified !== otherLastModified) return "differ";
+  if (etag && otherEtag && !weak(etag) && !weak(otherEtag)) return "same"; // strong and equal
+  if (lastModified && otherLastModified) return "same";
+  return "none";
+}
+
 /** Throws a RangeReplyError unless the reply can be written at `from` of a file of `size` bytes. */
 export function checkRange(res, from, { size, etag = null, lastModified = null }) {
   const status = res.statusCode ?? 0;

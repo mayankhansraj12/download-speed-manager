@@ -866,6 +866,47 @@ public sealed partial class DownloadItem
         }
     }
 
+    private Task<bool>? _retarget;   // guarded by _sync
+    private Uri? _retargetFor;       // guarded by _sync: the target that question was about
+    private long _retargetAt;        // guarded by _sync
+
+    /// <summary>A redirect target refused a segment: its signature may have run out. Ask the download's own address again.
+    /// True when it now points somewhere else for the same file (FinalUrl is replaced), or another connection found that already.</summary>
+    private Task<bool> FreshTargetAsync(Uri? used, CancellationToken ct)
+    {
+        lock (_sync)
+        {
+            if (used is null || used == new Uri(Url)) return Task.FromResult(false); // no redirect: nothing to ask again
+            if (FinalUrl != used) return Task.FromResult(true);                       // already replaced: try the new one
+            var now = Environment.TickCount64;
+            if (_retarget is not null && now - _retargetAt <= RecoverMs)
+                return _retargetFor == used ? _retarget : Task.FromResult(false);     // one question per burst; none about a target that just arrived
+            _retargetAt = now;
+            _retargetFor = used;
+            return _retarget = Task.Run(() => RetargetAsync(used, ct), CancellationToken.None);
+        }
+    }
+
+    private async Task<bool> RetargetAsync(Uri used, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30)); // workers wait on this answer, so it must end
+        try
+        {
+            var info = await Http.ProbeAsync(new Uri(Url), Headers, timeout.Token);
+            if (info.FinalUri == used || !Continues(new Expected(Size!.Value, ETag, LastModified), info)) return false;
+            lock (_sync)
+            {
+                if (FinalUrl == used) FinalUrl = info.FinalUri;
+                foreach (var seg in _segments) seg.Failures = 0; // refusals by the old target say nothing about the new one
+            }
+            return true;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false; // can't tell: the usual rules count the failure
+        }
+    }
 
     /// <summary>End this worker and put its range back in the pool, running with one connection fewer for now.</summary>
     private void HandBack()

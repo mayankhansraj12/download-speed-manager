@@ -169,6 +169,7 @@ public sealed partial class DownloadItem
             _limit = Connections;
             _connSpeed = 0;
             _changeCheck = null;
+            _retarget = null;
             _gate = null;
             _receivedAtGateEnd = -1;
             _fruitlessWaits = 0;
@@ -295,6 +296,7 @@ public sealed partial class DownloadItem
                     _lastCappedAt = now;
                     _lastProgressAt = now;
                     _changeCheck = null;
+                    _retarget = null;
                     _receivedAtGateEnd = Received;
                     _gate = null;
                 }
@@ -351,14 +353,16 @@ public sealed partial class DownloadItem
         while (true)
         {
             long before;
+            Uri? target;
             lock (_sync)
             {
                 if (seg.IsDone || _gate is not null) return; // done, or the download waits: the range goes back to the pool
                 before = seg.Received;
+                target = FinalUrl;
             }
             try
             {
-                await FetchRangeAsync(seg, file, ct);
+                await FetchRangeAsync(seg, file, target, ct);
                 lock (_sync)
                 {
                     if (seg.Received == before && !seg.IsDone)
@@ -412,6 +416,9 @@ public sealed partial class DownloadItem
                     return;
                 }
 
+                // The redirect target refuses: its signature may have run out, and the download's own address may hand out a fresh one.
+                if (ex is HttpStatusError && await FreshTargetAsync(target, ct)) continue;
+
                 var transport = Http.IsTransport(ex);
                 var reason = !transport ? WaitReason.None
                     : NetworkWatch.State is NetState.Offline or NetState.NoInternet || Http.IsNoRoute(ex) ? WaitReason.Network
@@ -451,7 +458,7 @@ public sealed partial class DownloadItem
         }
     }
 
-    private async Task FetchRangeAsync(Segment seg, SafeFileHandle file, CancellationToken ct)
+    private async Task FetchRangeAsync(Segment seg, SafeFileHandle file, Uri? target, CancellationToken ct)
     {
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct); // stall detector / takeover cancel this
         long from, to;
@@ -469,7 +476,7 @@ public sealed partial class DownloadItem
         try
         {
             // The redirect target is asked directly: the sign-in stays with the site the download was added for.
-            var (response, finalUri) = await Http.GetAsync(FinalUrl ?? new Uri(Url), Headers, from, to, _validator, attempt.Token, credentialsFor: new Uri(Url));
+            var (response, finalUri) = await Http.GetAsync(target ?? new Uri(Url), Headers, from, to, _validator, attempt.Token, credentialsFor: new Uri(Url));
             using (response)
             {
                 var code = (int)response.StatusCode;

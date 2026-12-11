@@ -109,7 +109,7 @@ internal sealed class Shell : ApplicationContext
     {
         var contrast = Theme.HighContrastOverride ?? SystemInformation.HighContrast;
         var textSize = Control.DefaultFont.SizeInPoints;
-        if (contrast == Theme.HighContrast && textSize == _textSize) return; // this event comes for many other settings too
+        if (contrast == Theme.HighContrast && Math.Abs(textSize - _textSize) < 0.01f) return; // this event comes for many other settings too
         _textSize = textSize;
         Program.ApplyTheme(Settings.Theme);
         RebuildWhenFree();

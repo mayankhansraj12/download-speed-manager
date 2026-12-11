@@ -9,6 +9,41 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-11
+
+### Added
+
+- **Refresh address.** Many sites hand out download links that stop working after a while. Give such a
+  download a new link and it continues where it stopped, instead of starting again: paste the link, or start
+  the same download again in your browser while the **Refresh address** window is open, and it is offered
+  there. A new address is used only when it gives the same file: the same size, no different version tag or
+  date, and the same bytes wherever the part already downloaded is compared.
+- **New download** notices when a link is the rest of a download whose link stopped working, and offers to
+  continue that download instead.
+- **Properties** (Alt+Enter) is a window of its own: the whole address, the page it came from, where the file
+  is saved, its size, version tag and dates, and whether a sign-in is saved with it. Every field can be
+  reached with Tab, read by a screen reader and copied.
+- **Restart from the beginning** in the **Downloads** menu and a download's menu.
+- Web interface and Node.js engine: **New address** and **Restart** for a download, the API routes
+  `POST /api/downloads/<id>/address` and `/restart`, and `--continue` and `--restart` on the command line.
+
+### Changed
+
+- **Resume never throws away what is already downloaded.** When the address now gives a different file, the
+  download stops and says so, and you choose: refresh the address, or restart from the beginning. Before,
+  Resume started over without asking.
+- A download whose address redirects to a link that expires (GitHub releases, many file hosts) asks for a
+  fresh link by itself and carries on.
+- A download that fails because its link stopped working says so, and its progress window has a **Refresh
+  address** button.
+- **Properties** used to open the progress window. That is now **Show progress**.
+- The browser extension tells the app the size of a download it hands over, when the browser knows it.
+
+### Security
+
+- A saved sign-in stays with its site. A new address on another site gets none of it, unless the browser
+  sends a fresh one with the download.
+
 ## [1.5.1] - 2026-12-11
 
 ### Fixed

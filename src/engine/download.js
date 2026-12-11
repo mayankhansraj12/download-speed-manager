@@ -65,6 +65,48 @@ const gaveUp = (reason, last, tuning) =>
 export const withoutSecrets = (headers) =>
   Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => !SECRET_HEADERS.includes(name.toLowerCase())));
 
+/**
+ * Which bytes of the part on disk to compare with a new address, at most `count` pieces of up to `length` bytes, each
+ * wholly inside downloaded bytes: the head of the file, the ends of the three longest downloaded runs (where new data
+ * will be appended), then random places. No two overlap.
+ */
+export function samplePlan(segments, { count, length = 16 * 1024, random = Math.random } = {}) {
+  // Runs of downloaded bytes, [start, end): a finished segment joins the run of the one after it.
+  const runs = [];
+  for (const s of [...segments].sort((a, b) => a.start - b.start)) {
+    const got = Math.max(0, Math.min(s.received, s.end - s.start + 1));
+    if (!got) continue;
+    const last = runs.at(-1);
+    if (last && last.end === s.start) last.end += got;
+    else runs.push({ start: s.start, end: s.start + got });
+  }
+  const total = runs.reduce((sum, r) => sum + r.end - r.start, 0);
+  const picks = [];
+  if (!total || !(count > 0)) return picks;
+  const overlaps = (start, len) => picks.some((p) => start < p.start + p.length && p.start < start + len);
+  const add = (start, len) => {
+    if (picks.length < count && !picks.some((p) => p.start === start && p.length === len)) picks.push({ start, length: len });
+  };
+  if (runs[0].start === 0) add(0, Math.min(length, runs[0].end));
+  const longest = [...runs].sort((a, b) => b.end - b.start - (a.end - a.start)).slice(0, 3);
+  for (const r of longest) {
+    const len = Math.min(length, r.end - r.start);
+    add(r.end - len, len);
+  }
+  for (let tries = 0; picks.length < count && tries < count * 8; tries++) {
+    let at = Math.min(total - 1, Math.floor(random() * total)); // the at-th downloaded byte...
+    let run = runs[0];
+    for (run of runs) {
+      if (at < run.end - run.start) break; // ...is in this run
+      at -= run.end - run.start;
+    }
+    const len = Math.min(length, run.end - run.start);
+    const start = Math.min(run.start + at, run.end - len); // clamped inside its run
+    if (!overlaps(start, len)) add(start, len); // a byte compared twice says nothing new
+  }
+  return picks;
+}
+
 export class Download extends EventEmitter {
   #abort = null;
   #running = null;

@@ -172,6 +172,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a time is typed the way people type times", TimeBoxReads),
     ("days are chosen from the usual sets, or one by one in the order of the week", DaysPickerValues),
     ("the Scheduler page saves what it shows and refuses what it can't read", SchedulerPage),
+    ("limits by time of day are listed in Options and change nothing before OK", LimitsInOptions),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -3471,6 +3472,7 @@ static List<Form> AppWindows(Shell shell, DownloadQueue queue)
         new PropertiesForm(shell, paused), new PropertiesForm(shell, done), new RefreshAddressForm(shell, paused),
         new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.ExitApp, "All downloads have finished.", "A note.", 60),
         new CountdownForm(shell, WhenDone.Sleep, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.Hibernate, "All downloads have finished.", null, 60),
+        new LimitRuleForm(shell, null),
     };
     windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
     return windows;
@@ -3650,9 +3652,10 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
     Expect(new CompletedForm(shell, queue.Find("a1")!), "Don't show this again", "Open", "Open folder", "Close");
     Expect(new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), "Shut down now", "Cancel");
     Expect(new OptionsForm(shell, OptionsTab.Scheduler), "Scheduler", "Start downloads at", "Pause all downloads at", "OK", "Cancel");
+    Expect(new LimitRuleForm(shell, null), "From", "To", "Days", "Limit (KB/s, 0 = no limit)", "OK", "Cancel");
     Expect(new OptionsForm(shell, OptionsTab.Connection),
         "Connection", "Connections per download", "Downloads at the same time", "Overall speed limit (KB/s, 0 = no limit)",
-        "Prefer IPv4 connections (falls back to IPv6 automatically)", "OK", "Cancel");
+        "Prefer IPv4 connections (falls back to IPv6 automatically)", "Limits by time of day", "Add…", "OK", "Cancel");
     return Task.CompletedTask;
 }, SampleList());
 
@@ -5196,6 +5199,59 @@ static Task SchedulerPage() => OnUi((shell, queue, _) =>
     finally
     {
         (PowerActions.CanOverride, Announcer.Heard) = (can, heard);
+    }
+    return Task.CompletedTask;
+}, SampleList());
+
+static Task LimitsInOptions() => OnUi((shell, _, _) =>
+{
+    var (said, heard) = (new List<string>(), Announcer.Heard);
+    Announcer.Heard = (text, _) => said.Add(text);
+    try
+    {
+        // The list is a copy until OK.
+        var settings = shell.Settings;
+        settings.Schedule.Limits = [new() { Days = Days.Weekdays, From = new(9, 0), To = new(18, 0), BytesPerSecond = MB }, new() { From = new(22, 0), To = new(2, 0) }];
+        var options = new OptionsForm(shell, OptionsTab.Connection);
+        ShowOffScreen(options);
+        var list = AllControls(options).OfType<ListView>().Single(l => l.AccessibleName == "Limits by time of day");
+        var rows = list.Items.Cast<ListViewItem>().Select(r => string.Join(" | ", r.SubItems.Cast<ListViewItem.ListViewSubItem>().Select(c => c.Text))).ToList();
+        Check(rows.SequenceEqual([$"Monday to Friday | {TimeBox.Show(new(9, 0))} | {TimeBox.Show(new(18, 0))} | 1 MB/s", $"Every day | {TimeBox.Show(new(22, 0))} | {TimeBox.Show(new(2, 0))} | No limit"]), string.Join(" / ", rows));
+        var remove = AllControls(options).OfType<Button>().Single(b => b.Text == "&Remove");
+        list.Items[0].Selected = true;
+        Check(remove.Enabled, "Remove with a row selected");
+        remove.PerformClick();
+        Check(list.Items.Count == 1 && settings.Schedule.Limits.Count == 2 && said.SequenceEqual(["Speed limit removed"]), "removed from the settings before OK");
+        options.Close(); // Cancel
+        Check(settings.Schedule.Limits.Count == 2, "Cancel changed the limits");
+
+        // OK saves the list as it is in the window.
+        options = new OptionsForm(shell, OptionsTab.Connection);
+        ShowOffScreen(options);
+        list = AllControls(options).OfType<ListView>().Single(l => l.AccessibleName == "Limits by time of day");
+        list.Items[1].Selected = true;
+        AllControls(options).OfType<Button>().Single(b => b.Text == "&Remove").PerformClick();
+        AllControls(options).OfType<Button>().Single(b => b.Text == "OK").PerformClick();
+        Check(settings.Schedule.Limits is [{ Days: Days.Weekdays, BytesPerSecond: MB }], "saved on OK");
+
+        // A limit that can't be read is not added: the dialog says what is missing.
+        var form = new LimitRuleForm(shell, null);
+        ShowOffScreen(form);
+        var times = AllControls(form).OfType<TimeBox>().ToList();
+        Check(times[0].Text == TimeBox.Show(new(9, 0)) && times[1].Text == TimeBox.Show(new(18, 0)), "the hours suggested");
+        times[0].Text = "soon";
+        said.Clear();
+        AllControls(form).OfType<Button>().Single(b => b.Text == "OK").PerformClick();
+        Check(form.Result is null && !form.IsDisposed && said.SequenceEqual(["Type the time the limit begins, for example 09:00."]) && times[0].AccessibleDescription == said[0], string.Join(" / ", said));
+        times[0].Text = "2200";
+        times[1].Text = "6";
+        AllControls(form).OfType<NumericUpDown>().Single().Value = 512;
+        AllControls(form).OfType<Button>().Single(b => b.Text == "OK").PerformClick();
+        Check(form.Result is { Days: Days.All, BytesPerSecond: 512 * KB } rule && rule.From == new TimeOnly(22, 0) && rule.To == new TimeOnly(6, 0), "the limit as typed");
+    }
+    finally
+    {
+        Announcer.Heard = heard;
     }
     return Task.CompletedTask;
 }, SampleList());

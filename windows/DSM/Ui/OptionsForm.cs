@@ -34,6 +34,9 @@ internal sealed class OptionsForm : Form
     private readonly CheckBox _wake = Check("Wa&ke the PC from sleep for a start");
     private readonly Label _wakeNote = Note("");
     private string _wakeLine = ""; // what the power plan says about wake timers
+    private readonly SmoothListView _limits = new() { AccessibleName = "Limits by time of day" };
+    private readonly List<LimitRule> _rules = []; // a copy: nothing changes until OK
+    private Action _limitsChanged = () => { };
     private readonly Func<DateTime> _now;
     private readonly int _schedulerSection;
     private readonly TextBox _folder = new();
@@ -63,7 +66,8 @@ internal sealed class OptionsForm : Form
         AutoSize = false; // the page area fills the window, so it can't size itself
         // Grows with Windows' Text size, but never past the screen: the page then scrolls.
         var room = (Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen)?.WorkingArea.Size ?? new Size(int.MaxValue, int.MaxValue);
-        ClientSize = new Size(Math.Min(this.Em(700), room.Width - LogicalToDeviceUnits(40)), Math.Min(this.Em(400), room.Height - LogicalToDeviceUnits(80)));
+        // Tall enough for the Connection page with its list of limits.
+        ClientSize = new Size(Math.Min(this.Em(700), room.Width - LogicalToDeviceUnits(40)), Math.Min(this.Em(480), room.Height - LogicalToDeviceUnits(80)));
 
         var nav = new FlowLayoutPanel
         {
@@ -88,12 +92,13 @@ internal sealed class OptionsForm : Form
             Note("The screen can still turn off. Closing the lid or pressing the power button still puts the PC to sleep, " +
                  "and a laptop on battery may sleep after a few minutes anyway. Downloads continue when the PC wakes up."),
             Row("&Theme", _theme), Note("A new theme is used the next time the app starts. A Windows contrast theme always uses its own colours."), .. IsolatedNote()]));
-        AddSection(nav, "Connection", Glyphs.Speed, Page(
+        AddSection(nav, "Connection", Glyphs.Speed, Page([
             Row("&Connections per download", _connections),
             Row("&Downloads at the same time", _concurrent),
             Row("Overall speed &limit (KB/s, 0 = no limit)", _limit),
             _ipv4,
-            Note("More connections help on slow or distant servers. Some servers refuse extra connections; the app then uses fewer automatically.")));
+            Note("More connections help on slow or distant servers. Some servers refuse extra connections; the app then uses fewer automatically."),
+            .. LimitControls(shell)]));
         _schedulerSection = _sections.Count;
         AddSection(nav, "Scheduler", Glyphs.Clock, SchedulerPage());
         AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download &folder"), folderRow, _byCategory, _mark,
@@ -152,6 +157,8 @@ internal sealed class OptionsForm : Form
         _whenDone.SelectedIndex = Math.Max(0, _whenDoneChoices.IndexOf(schedule.WhenDone));
         _wake.Checked = schedule.Wake;
         _wakeLine = WakeTimer.Describe(WakeTimer.Policy().Mains, canSleep || canHibernate);
+        _rules.AddRange(schedule.Limits.Select(r => new LimitRule { Days = r.Days, From = r.From, To = r.To, BytesPerSecond = r.BytesPerSecond }));
+        RenderLimits();
         ShowSchedule();
         _schedStart.CheckedChanged += (_, _) => ShowSchedule();
         _schedStop.CheckedChanged += (_, _) => ShowSchedule();
@@ -223,6 +230,92 @@ internal sealed class OptionsForm : Form
             Row("&When those downloads have finished", _whenDone),
             _wake,
             _wakeNote);
+    }
+
+    /// <summary>The list of limits by time of day, for the Connection page: caption, list, three buttons and a note.</summary>
+    private Control[] LimitControls(Shell shell)
+    {
+        _limits.View = View.Details;
+        _limits.FullRowSelect = true;
+        _limits.MultiSelect = false;
+        _limits.HideSelection = false;
+        _limits.Dock = DockStyle.Fill;
+        _limits.Columns.Add("Days", UiKit.Em(170));
+        _limits.Columns.Add("From", UiKit.Em(80));
+        _limits.Columns.Add("To", UiKit.Em(80));
+        _limits.Columns.Add("Limit", UiKit.Em(104));
+        Theme.StyleList(_limits);
+        var frame = new Panel { Size = new Size(UiKit.Em(440), UiKit.Em(84)), Padding = new Padding(1), BackColor = Theme.Border, Margin = new Padding(0, 0, 0, 4) }.Called("");
+        frame.Controls.Add(_limits);
+        var add = UiKit.Button("&Add…", (_, _) => EditLimit(shell, null));
+        var edit = UiKit.Button("&Edit…", (_, _) => EditLimit(shell, SelectedRule()));
+        var remove = UiKit.Button("&Remove", (_, _) => RemoveLimit());
+        add.Margin = Padding.Empty;
+        var buttons = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty }.Called("");
+        buttons.Controls.AddRange([add, edit, remove]);
+        void Enable()
+        {
+            add.Enabled = _rules.Count < 8;
+            edit.Enabled = remove.Enabled = SelectedRule() is not null;
+        }
+        _limits.SelectedIndexChanged += (_, _) => Enable();
+        _limits.DoubleClick += (_, _) => { if (SelectedRule() is { } rule) EditLimit(shell, rule); };
+        _limits.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Delete) RemoveLimit();
+            else if (e.KeyCode == Keys.Enter && SelectedRule() is { } rule) EditLimit(shell, rule);
+            else return;
+            e.Handled = e.SuppressKeyPress = true;
+        };
+        _limitsChanged = Enable;
+        Enable();
+        var caption = UiKit.Caption("Limits by &time of day");
+        caption.Margin = new Padding(0, 10, 0, 4);
+        return
+        [
+            caption, frame, buttons,
+            Note("During its hours a limit from this list replaces the overall speed limit; 0 means no limit. When two cover the same time, the one higher in the list applies."),
+        ];
+    }
+
+    private LimitRule? SelectedRule() => _limits.SelectedIndices.Count > 0 ? _rules[_limits.SelectedIndices[0]] : null;
+
+    private void RenderLimits()
+    {
+        var first = System.Globalization.CultureInfo.CurrentCulture.DateTimeFormat.FirstDayOfWeek;
+        var selected = _limits.SelectedIndices.Count > 0 ? _limits.SelectedIndices[0] : -1;
+        _limits.BeginUpdate();
+        _limits.Items.Clear();
+        foreach (var rule in _rules)
+        {
+            var days = Schedule.Describe(rule.Days, first);
+            _limits.Items.Add(new ListViewItem([char.ToUpperInvariant(days[0]) + days[1..], TimeBox.Show(rule.From), TimeBox.Show(rule.To),
+                rule.BytesPerSecond > 0 ? Format.Limit(rule.BytesPerSecond) : "No limit"]));
+        }
+        _limits.EndUpdate();
+        if (_limits.Items.Count > 0) _limits.Items[Math.Clamp(selected, 0, _limits.Items.Count - 1)].Selected = true;
+        _limitsChanged();
+    }
+
+    private void EditLimit(Shell shell, LimitRule? rule)
+    {
+        if (rule is null && _rules.Count >= 8) return;
+        using var form = new LimitRuleForm(shell, rule);
+        if (form.ShowDialog(this) != DialogResult.OK || form.Result is not { } result) return;
+        var at = rule is null ? _rules.Count : _rules.IndexOf(rule);
+        if (rule is null) _rules.Add(result);
+        else _rules[at] = result;
+        RenderLimits();
+        _limits.Items[at].Selected = _limits.Items[at].Focused = true;
+        Announcer.Say(rule is null ? "Speed limit added" : "Speed limit changed");
+    }
+
+    private void RemoveLimit()
+    {
+        if (SelectedRule() is not { } rule) return;
+        _rules.Remove(rule);
+        RenderLimits();
+        Announcer.Say("Speed limit removed");
     }
 
     /// <summary>The schedule as the page has it, or the field that is wrong and what to say about it.</summary>
@@ -509,6 +602,7 @@ internal sealed class OptionsForm : Form
         var kept = _settings.Schedule;
         (kept.StartEnabled, kept.StartTime, kept.StopEnabled, kept.StopTime) = (schedule.StartEnabled, schedule.StartTime, schedule.StopEnabled, schedule.StopTime);
         (kept.Days, kept.OnceOn, kept.WhenDone, kept.Wake) = (schedule.Days, schedule.OnceOn, schedule.WhenDone, schedule.Wake);
+        kept.Limits = [.. _rules];
         _settings.LaunchOnStartup = _startup.Checked;
         _settings.MonitorClipboard = _clipboard.Checked;
         _settings.ShowProgressWindow = _progress.Checked;

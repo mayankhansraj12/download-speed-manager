@@ -66,11 +66,14 @@ async function cookieHeader(url) {
   }
 }
 
-/** One download. The Windows app shows its "New download" dialog unless `silent`. */
-async function sendDownload({ url, referrer, fileName, silent = false }) {
+/**
+ * One download. The Windows app shows its "New download" dialog unless `silent`. `size`, when the browser knows it,
+ * lets the app recognise a download that is waiting for a new address.
+ */
+async function sendDownload({ url, referrer, fileName, size, silent = false }) {
   const target = await availableApp();
   if (!target) throw new Error("Download Speed Manager isn't running or isn't installed.");
-  const payload = { url, referrer, fileName, cookies: await cookieHeader(url), userAgent: navigator.userAgent };
+  const payload = { url, referrer, fileName, size, cookies: await cookieHeader(url), userAgent: navigator.userAgent };
   if (target === "native") {
     const reply = await nativeSend({ type: "download", silent, ...payload });
     if (!reply?.ok) throw new Error(reply?.error ?? "The app did not accept the download.");
@@ -137,7 +140,12 @@ function handleDownload(item) {
       await hideDownloadBubble();
       await chrome.downloads.cancel(item.id);
       await chrome.downloads.erase({ id: item.id });
-      await sendDownload({ url, referrer: item.referrer, fileName: DSM.baseName(item.filename) || undefined });
+      await sendDownload({
+        url,
+        referrer: item.referrer,
+        fileName: DSM.baseName(item.filename) || undefined,
+        size: DSM.knownSize(item.totalBytes),
+      });
     } catch (err) {
       console.warn("Hand-off to Download Speed Manager failed; downloading in the browser.", err);
       giveBackToBrowser(url);

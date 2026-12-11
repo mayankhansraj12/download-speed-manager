@@ -117,6 +117,8 @@ var DSM =
       selfUpdate,
       isHttp: (url) => /^https?:\/\//i.test(url ?? ""),
       baseName: (path) => (path ? path.split(/[\\/]/).pop() || "" : ""),
+      // The browser's totalBytes when it knows the size (it is -1 or 0 when not); undefined is left out of a message.
+      knownSize: (bytes) => (Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined),
       extensionOf,
       nameFromUrl,
       categoryOf: (name) => byExtension.get(extensionOf(name) ?? "") ?? "Other",

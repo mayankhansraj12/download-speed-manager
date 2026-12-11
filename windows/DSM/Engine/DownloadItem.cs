@@ -29,6 +29,8 @@ public sealed class DownloadRecord
     public DateTime? CompletedAt { get; set; }
     public DateTime? LastTryAt { get; set; }
     public Dictionary<string, string> Headers { get; set; } = []; // referer and user-agent. Lists from before 1.3.0 also hold cookie and authorization here
+    public string? FirstAddress { get; set; }   // the address the download was added with, without its query; set by the first refresh
+    public DateTime? RefreshedAt { get; set; }  // when the address was last replaced
     public bool LinkExpired { get; set; }       // the last run ended because the address no longer gives this file
     public string? Secrets { get; set; }                          // cookie and authorization, encrypted for this Windows account
 }
@@ -151,6 +153,8 @@ public sealed partial class DownloadItem
         CreatedAt = record.CreatedAt == default ? DateTime.Now : record.CreatedAt;
         CompletedAt = record.CompletedAt;
         LastTryAt = record.LastTryAt;
+        FirstAddress = record.FirstAddress;
+        RefreshedAt = record.RefreshedAt;
         LinkExpired = record.LinkExpired;
         var headers = new Dictionary<string, string>(record.Headers ?? [], StringComparer.OrdinalIgnoreCase);
         if (record.Status == DownloadStatus.Completed)
@@ -176,7 +180,9 @@ public sealed partial class DownloadItem
     }
 
     public string Id { get; }
-    public string Url { get; }
+    public string Url { get; private set; }
+    public string? FirstAddress { get; private set; }
+    public DateTime? RefreshedAt { get; private set; }
     public bool LinkExpired { get; private set; }
     public string? FileName { get; private set; }
     public string? SuggestedName { get; }
@@ -363,7 +369,7 @@ public sealed partial class DownloadItem
         Id = Id, Url = Url, FileName = FileName, SuggestedName = SuggestedName, Folder = Folder, Category = Category,
         Status = Status, Size = Size, Received = Received, Connections = Connections, SpeedLimit = SpeedLimit,
         Resumable = Resumable, Error = Error, CreatedAt = CreatedAt, CompletedAt = CompletedAt, LastTryAt = LastTryAt,
-        LinkExpired = LinkExpired,
+        FirstAddress = FirstAddress, RefreshedAt = RefreshedAt, LinkExpired = LinkExpired,
         Headers = Headers.Where(h => !Secrets.IsSecret(h.Key)).ToDictionary(h => h.Key, h => h.Value),
         Secrets = Status == DownloadStatus.Completed ? null : _sealed ??= Secrets.Protect(Headers, Url),
     };

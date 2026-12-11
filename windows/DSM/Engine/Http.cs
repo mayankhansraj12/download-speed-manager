@@ -216,6 +216,29 @@ public static partial class Http
         return ValidatorMatch.None;
     }
 
+    /// <summary>Exactly <paramref name="length"/> bytes from <paramref name="from"/> of a file of <paramref name="size"/> bytes.
+    /// The reply is checked like a segment's (<see cref="CheckRange"/>); a reply that ends early is a failure worth another try.</summary>
+    public static async Task<byte[]> ReadRangeAsync(Uri url, IReadOnlyDictionary<string, string> headers, long from, int length, long size,
+        string? ifRange, string? etag, string? lastModified, CancellationToken ct)
+    {
+        var (response, finalUri) = await GetAsync(url, headers, from, from + length - 1, ifRange, ct);
+        using (response)
+        {
+            var code = (int)response.StatusCode;
+            if (code >= 400 && code != 416) throw new HttpStatusError(code, finalUri.Host);
+            CheckRange(response, from, size, etag, lastModified);
+            var buffer = new byte[length];
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            for (var got = 0; got < length;)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(got), ct);
+                if (read == 0) throw new DownloadError("The reply ended before the sample was complete", retryable: true);
+                got += read;
+            }
+            return buffer;
+        }
+    }
+
     /// <summary>Discover size, range support, validators and a file name without downloading the body.</summary>
     public static async Task<ProbeResult> ProbeAsync(Uri url, IReadOnlyDictionary<string, string> headers, CancellationToken ct)
     {

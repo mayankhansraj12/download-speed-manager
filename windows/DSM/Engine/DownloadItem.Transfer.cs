@@ -41,6 +41,8 @@ public sealed partial class DownloadItem
         try
         {
             SetStatus(DownloadStatus.Connecting);
+            await _saveLock.WaitAsync(ct); // a new address being written is read whole
+            _saveLock.Release();
             bool startOver;
             lock (_sync) startOver = _startOver;
             var saved = FileName is null || startOver ? null : ReadSaved();
@@ -118,7 +120,7 @@ public sealed partial class DownloadItem
             // Mark of the Web: stamped before the final name exists, then checked by Windows under that name.
             var source = (FinalUrl ?? new Uri(Url)).AbsoluteUri;
             Headers.TryGetValue("referer", out var referrer);
-            var stamp = MarkOfTheWeb.Stamp(PartPath, [Url, source, referrer], source, referrer);
+            var stamp = MarkOfTheWeb.Stamp(PartPath, [Url, source, referrer, FirstAddress], source, referrer);
             MoveIntoPlace();
 
             Checking = true;

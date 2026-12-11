@@ -114,6 +114,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("keep-awake rules", KeepAwakeRules),
     ("keep-awake follows the downloads", KeepAwakeFollowsDownloads),
     ("keep-awake with the real Windows request", KeepAwakeWithWindows),
+    ("a new address continues the download from the saved progress", RebindContinues),
     ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
@@ -2602,6 +2603,42 @@ static async Task<DownloadItem> PausedWithProgress(RangeServer server, string di
     return d;
 }
 
+static async Task RebindContinues()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    var refuse = false;
+    using var a = new RangeServer(body) { DelayFor = _ => 25, Accepts = _ => !refuse };
+    using var b = new RangeServer(body) { DelayFor = _ => 2 };
+    await WithTemp(async dir =>
+    {
+        var d = await PausedWithProgress(a, dir, "/file?sig=old");
+        refuse = true;
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error?.Contains("403") == true && d.LinkExpired, $"expired: {d.Status}, {d.Error}, {d.LinkExpired}");
+        Check(File.Exists(Path.Combine(dir, "test file.bin.part")) && File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the part and its sidecar are kept");
+
+        var statuses = Record(d);
+        var watch = Stopwatch.StartNew();
+        var result = await d.RebindAsync(new NewAddress(b.BaseUrl + "/file?sig=new"));
+        Console.WriteLine($"      a check with {result.Samples} samples took {watch.ElapsedMilliseconds} ms: {result.Message}");
+        Check(result.Ok && result.Validators == ValidatorMatch.Same && result.Samples is >= 1 and <= 8 && result.HadProgress, $"{result.Outcome}: {result.Message}");
+        Check(d.Status == DownloadStatus.Paused && d.Error is null && !d.LinkExpired && d.Url == b.BaseUrl + "/file?sig=new", $"after the check: {d.Status}, {d.Url}");
+        Check(d.FirstAddress == a.BaseUrl + "/file" && d.RefreshedAt is not null, $"first address: {d.FirstAddress}");
+        Check(File.ReadAllText(Path.Combine(dir, "test file.bin.part.dsm")).Contains("sig=new"), "the sidecar has the new address");
+
+        var compared = b.BytesServed;
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(b.BytesServed - compared < body.Length - MB, $"the new address served {b.BytesServed - compared} bytes: the download started over");
+        Check(Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
+        lock (statuses)
+            Check(statuses.SequenceEqual([DownloadStatus.Paused, DownloadStatus.Connecting, DownloadStatus.Downloading, DownloadStatus.Completed]), string.Join(", ", statuses));
+        var done = await d.RebindAsync(new NewAddress(b.BaseUrl + "/file"));
+        Check(done.Outcome == RebindOutcome.Completed, $"a complete download takes no new address: {done.Outcome}");
+    });
+}
+
 static async Task ResumeAsksFirst()
 {
     foreach (var variant in new[] { "another size", "another version", "no ranges any more" })
@@ -2721,6 +2758,7 @@ static DownloadItem Tuned(DownloadItem d)
     d.WaitStep = TimeSpan.FromMilliseconds(20);
     d.NetQuietMs = 150;
     d.ChangeStallMs = 300;
+    d.RebindRetryWait = TimeSpan.FromMilliseconds(20);
     return d;
 }
 

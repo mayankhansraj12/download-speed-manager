@@ -350,14 +350,14 @@ internal sealed partial class MainForm : Form
                 var height = LogicalToDeviceUnits(6);
                 var bar = new Rectangle(cell.X + pad, cell.Y + (cell.Height - height) / 2,
                     Math.Max(LogicalToDeviceUnits(10), cell.Width - 2 * pad - textWidth - LogicalToDeviceUnits(6)), height);
-                Theme.DrawBar(g, bar, d.Fraction ?? 0, Theme.ForStatus(d.Status), Theme.TrackOn(back));
+                Theme.DrawBar(g, bar, d.Fraction ?? 0, Theme.ForStatus(d), Theme.TrackOn(back));
                 TextRenderer.DrawText(g, e.SubItem?.Text, _list.Font, new Rectangle(cell.Right - pad - textWidth, cell.Y, textWidth, cell.Height),
                     Theme.Text, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
                 break;
             default:
                 var color = e.ColumnIndex switch
                 {
-                    StatusColumn => Theme.TextForStatus(d.Status),
+                    StatusColumn => Theme.TextForStatus(d),
                     SizeColumn or AddedColumn when !row.Selected => Theme.Muted, // details, quieter than the name
                     _ => Theme.Text,
                 };
@@ -463,7 +463,7 @@ internal sealed partial class MainForm : Form
 
     private static void UpdateRow(ListViewItem row, DownloadItem d)
     {
-        var downloading = d.Status == DownloadStatus.Downloading;
+        var downloading = d.Status == DownloadStatus.Downloading && d.Waiting == WaitReason.None;
         Set(row, 0, d.DisplayName);
         Set(row, 1, d.Size is null && d.Status != DownloadStatus.Completed ? "" : Format.Bytes(d.Size ?? d.Received));
         Set(row, 2, Format.Percent(d));
@@ -471,7 +471,9 @@ internal sealed partial class MainForm : Form
         Set(row, 4, downloading ? Format.Eta(d.EtaSeconds) : "");
         Set(row, 5, d.Status == DownloadStatus.Error ? $"Error: {d.Error}" : Format.Status(d));
         Set(row, 6, Format.Date(d.CreatedAt));
-        var tip = d.Status == DownloadStatus.Error ? $"{d.Error}\n{d.Url}" : d.Url;
+        var tip = d.Status == DownloadStatus.Error ? $"{d.Error}\n{d.Url}"
+            : d.Waiting != WaitReason.None ? $"{Format.Status(d)} Since {d.WaitingSince:t}. The download continues by itself.\n{d.Url}"
+            : d.Url;
         if (Http.DescribeRisk(d.DisplayName) is { } warning) tip = $"{warning}\n{tip}";
         if (row.ToolTipText != tip) row.ToolTipText = tip;
     }
@@ -498,14 +500,19 @@ internal sealed partial class MainForm : Form
     private void UpdateStatusBar(IReadOnlyList<DownloadItem> items)
     {
         var active = items.Count(d => d.IsActive);
+        var waiting = items.Count(d => d.Waiting != WaitReason.None);
         var speed = items.Where(d => d.Status == DownloadStatus.Downloading).Sum(d => d.Speed);
-        _countLabel.Text = $"{items.Count} downloads, {active} active";
+        _countLabel.Text = waiting > 0
+            ? $"{items.Count} downloads, {active} active, {waiting} waiting for the network or server"
+            : $"{items.Count} downloads, {active} active";
         _speedLabel.Text = Format.Speed(speed, "0 B/s");
         Tint(_speedLabel, Glyphs.Download, speed > 0 ? Theme.Success : null, speed > 0 ? Theme.SuccessText : null);
         var limit = _shell.Settings.GlobalSpeedLimit;
         _limitLabel.Text = limit > 0 ? $"Limit {Format.Limit(limit)}" : "No speed limit";
         Tint(_limitLabel, Glyphs.Speed, limit > 0 ? Theme.Warning : null, limit > 0 ? Theme.WarningText : null);
-        var title = active > 0 ? $"{Format.Speed(speed, "0 B/s")} – Download Speed Manager" : "Download Speed Manager";
+        var title = active > 0 && waiting == active ? "Waiting for the network – Download Speed Manager"
+            : active > 0 ? $"{Format.Speed(speed, "0 B/s")} – Download Speed Manager"
+            : "Download Speed Manager";
         if (Text != title) Text = title;
         UpdateTaskbar(items);
     }
@@ -522,7 +529,7 @@ internal sealed partial class MainForm : Form
 
     /// <summary>
     /// Overall progress on the taskbar button, in Windows' colours: green while downloading,
-    /// yellow when this session's downloads are paused, red after an error.
+    /// yellow when this session's downloads are paused or all wait for the network, red after an error.
     /// </summary>
     private void UpdateTaskbar(IReadOnlyList<DownloadItem> items)
     {
@@ -530,7 +537,8 @@ internal sealed partial class MainForm : Form
         var running = session.Where(d => d.IsActive).ToList();
         var waiting = session.Where(d => d.Status is DownloadStatus.Paused or DownloadStatus.Queued).ToList();
         (TaskbarState State, double Fraction) target =
-            running.Count > 0 ? (running.All(d => d.Size is null) ? TaskbarState.Indeterminate : TaskbarState.Normal, Progress(running))
+            running.Count > 0 && running.All(d => d.Waiting != WaitReason.None) ? (TaskbarState.Paused, Progress(running))
+            : running.Count > 0 ? (running.All(d => d.Size is null) ? TaskbarState.Indeterminate : TaskbarState.Normal, Progress(running))
             : session.Any(d => d.Status == DownloadStatus.Error) ? (TaskbarState.Error, 1)
             : waiting.Count > 0 ? (TaskbarState.Paused, Progress(waiting))
             : (TaskbarState.None, 0);

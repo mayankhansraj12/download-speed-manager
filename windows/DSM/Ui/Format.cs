@@ -58,16 +58,21 @@ internal static class Format
     public static string Percent(DownloadItem d) =>
         d.Status != DownloadStatus.Cancelled && d.Fraction is double f ? $"{f * 100:0.0}%" : "";
 
-    public static string Status(DownloadItem d) => d.Status switch
+    public static string Status(DownloadItem d) => d.Waiting switch
     {
-        DownloadStatus.Queued => "Queued",
-        DownloadStatus.Connecting => "Connecting…",
-        DownloadStatus.Downloading => d.Checking ? "Checking the file…" : "Downloading",
-        DownloadStatus.Paused => "Paused",
-        DownloadStatus.Completed => "Complete",
-        DownloadStatus.Error => "Error",
-        DownloadStatus.Cancelled => "Cancelled",
-        _ => d.Status.ToString(),
+        WaitReason.Network => "Waiting for the network…",
+        WaitReason.Server => "Waiting for the server…",
+        _ => d.Status switch
+        {
+            DownloadStatus.Queued => "Queued",
+            DownloadStatus.Connecting => "Connecting…",
+            DownloadStatus.Downloading => d.Checking ? "Checking the file…" : "Downloading",
+            DownloadStatus.Paused => "Paused",
+            DownloadStatus.Completed => "Complete",
+            DownloadStatus.Error => "Error",
+            DownloadStatus.Cancelled => "Cancelled",
+            _ => d.Status.ToString(),
+        },
     };
 
     public static string Date(DateTime? date) => date?.ToString("g") ?? "";

@@ -59,6 +59,12 @@ internal static partial class Theme
         _ => Muted,
     };
 
+    /// <summary>Bar and icon colour for a download: yellow while it waits for the network or the server.</summary>
+    public static Color ForStatus(DownloadItem d) => d.Waiting != WaitReason.None ? Warning : ForStatus(d.Status);
+
+    /// <summary>Text colour for a download: yellow while it waits for the network or the server.</summary>
+    public static Color TextForStatus(DownloadItem d) => d.Waiting != WaitReason.None ? WarningText : TextForStatus(d.Status);
+
     /// <summary>Text colour for a download state.</summary>
     public static Color TextForStatus(DownloadStatus status) => status switch
     {

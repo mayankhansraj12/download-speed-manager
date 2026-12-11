@@ -159,7 +159,7 @@ internal sealed class Shell : ApplicationContext
 
     // ---- Updates ------------------------------------------------------------------------------
 
-    private static string ResumeFile => Path.Combine(AppPaths.DataDir, "resume-after-update.json");
+    private static string ResumeFile => Path.Join(AppPaths.DataDir, "resume-after-update.json");
 
     /// <summary>The result of the most recent check, if there was one since the app started.</summary>
     public UpdateCheck? LastCheck { get; private set; }

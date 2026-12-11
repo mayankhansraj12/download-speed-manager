@@ -255,6 +255,6 @@ internal static partial class Native
             }
         }
         catch { /* fall through */ }
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        return Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
     }
 }

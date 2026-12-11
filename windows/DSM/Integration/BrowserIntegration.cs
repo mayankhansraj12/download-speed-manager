@@ -33,10 +33,10 @@ internal static class BrowserIntegration
 
     private static readonly JsonSerializerOptions ManifestJson = new() { WriteIndented = true };
 
-    private static string ManifestFolder => Path.Combine(AppPaths.LocalDir, "native-messaging");
+    private static string ManifestFolder => Path.Join(AppPaths.LocalDir, "native-messaging");
 
     private static string ManifestFor(string browser) =>
-        Path.Combine(ManifestFolder, browser == "Firefox" ? "firefox.json" : "chromium.json");
+        Path.Join(ManifestFolder, browser == "Firefox" ? "firefox.json" : "chromium.json");
 
     public static void Register()
     {
@@ -184,15 +184,15 @@ internal static class BrowserIntegration
     {
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
         {
-            var candidate = Path.Combine(dir.FullName, "extension");
-            if (File.Exists(Path.Combine(candidate, "manifest.json"))) return candidate;
+            var candidate = Path.Join(dir.FullName, "extension");
+            if (File.Exists(Path.Join(candidate, "manifest.json"))) return candidate;
         }
         return null;
     }
 
     /// <summary>The extension this copy of the app ships: its folder and the version in its manifest (null when unreadable).</summary>
     public static (string Folder, string? Version)? BundledExtension() =>
-        ExtensionFolder() is { } folder ? (folder, ManifestVersion(Path.Combine(folder, "manifest.json"))) : null;
+        ExtensionFolder() is { } folder ? (folder, ManifestVersion(Path.Join(folder, "manifest.json"))) : null;
 
     internal static string? ManifestVersion(string manifestPath)
     {

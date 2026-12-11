@@ -97,7 +97,7 @@ internal static partial class Capture
                 form.ToggleConnections();
                 return;
             }
-            Save(form, Path.Combine(folder, $"frame-{++frame:D4}.png"));
+            Save(form, Path.Join(folder, $"frame-{++frame:D4}.png"));
             var done = shell.Queue.Items.All(i => !i.IsActive);
             if ((done && ++framesAfterDone > 12) || frame > 900)
             {
@@ -149,13 +149,13 @@ internal static partial class Capture
             toolbar.Update();
         }
         Directory.CreateDirectory(folder);
-        Save(main, Path.Combine(folder, "0-MainForm-selected.png"));
+        Save(main, Path.Join(folder, "0-MainForm-selected.png"));
         if (controls.OfType<MenuStrip>().FirstOrDefault() is { Items.Count: > 1 } menu && menu.Items[1] is ToolStripMenuItem downloads)
         {
             downloads.ShowDropDown();
             downloads.DropDownItems.OfType<ToolStripMenuItem>().Skip(2).FirstOrDefault()?.Select();
             downloads.DropDown.Update();
-            Save(downloads.DropDown, Path.Combine(folder, "0-Menu.png"));
+            Save(downloads.DropDown, Path.Join(folder, "0-Menu.png"));
             downloads.HideDropDown();
         }
         if (controls.OfType<SearchBox>().FirstOrDefault() is { } search)
@@ -173,14 +173,14 @@ internal static partial class Capture
     {
         if (Application.OpenForms.OfType<MainForm>().FirstOrDefault() is not { } main) return;
         Application.DoEvents();
-        Save(main, Path.Combine(folder, "0-MainForm-search.png"));
+        Save(main, Path.Join(folder, "0-MainForm-search.png"));
         if (All(main).OfType<SearchBox>().FirstOrDefault() is { } search) search.Text = "";
         if (All(main).OfType<TreeView>().FirstOrDefault() is { } tree)
         {
             SendMessage(tree.Handle, 0x0128, 0x10002, 0); // WM_UPDATEUISTATE: show focus cues
             tree.Focus();
             Application.DoEvents();
-            Save(main, Path.Combine(folder, "0-MainForm-tree.png"));
+            Save(main, Path.Join(folder, "0-MainForm-tree.png"));
         }
         // The window of a failed download too (saved with the others at the end).
         if (shell.Queue.Items.FirstOrDefault(i => i.Status == Dsm.Engine.DownloadStatus.Error) is { } failed) shell.ShowProgress(failed);
@@ -191,7 +191,7 @@ internal static partial class Capture
         Directory.CreateDirectory(folder);
         var index = 0;
         foreach (var form in Application.OpenForms.Cast<Form>().Where(f => f.Visible).ToList())
-            Save(form, Path.Combine(folder, $"{++index}-{form.GetType().Name}.png"));
+            Save(form, Path.Join(folder, $"{++index}-{form.GetType().Name}.png"));
     }
 
     private static void Save(Control window, string path)

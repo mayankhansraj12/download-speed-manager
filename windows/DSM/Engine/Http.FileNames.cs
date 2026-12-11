@@ -100,7 +100,7 @@ public static partial class Http
     /// <summary>Shorten a name so "folder\name (999).ext.part.dsm.tmp" stays within 259 characters where it can.</summary>
     public static string FitToFolder(string folder, string name)
     {
-        var prefix = Path.Combine(Path.GetFullPath(folder), "x").Length - 1;
+        var prefix = Path.Join(Path.GetFullPath(folder), "x").Length - 1;
         var room = 259 - prefix - " (999)".Length - ".part.dsm.tmp".Length;
         return Fit(name, Math.Clamp(room, 32, MaxNameLength));
     }

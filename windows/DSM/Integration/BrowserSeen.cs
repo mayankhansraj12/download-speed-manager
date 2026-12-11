@@ -27,7 +27,7 @@ internal static partial class BrowserSeen
     /// <summary>Tests point this at a temporary folder.</summary>
     public static string? FolderOverride { get; set; }
 
-    private static string Folder => FolderOverride ?? Path.Combine(AppPaths.LocalDir, "native-messaging");
+    private static string Folder => FolderOverride ?? Path.Join(AppPaths.LocalDir, "native-messaging");
 
     [GeneratedRegex(@"^\d+(\.\d+){0,3}$")]
     private static partial Regex VersionPattern();
@@ -37,7 +37,7 @@ internal static partial class BrowserSeen
         Names.FirstOrDefault(n => string.Equals(n, browser?.Trim(), StringComparison.OrdinalIgnoreCase)) ?? "Other";
 
     // Built from the normalised name, never from the input, so a message can't choose the path.
-    private static string PathFor(string? browser) => Path.Combine(Folder, $"seen-{Normalize(browser).ToLowerInvariant()}.json");
+    private static string PathFor(string? browser) => Path.Join(Folder, $"seen-{Normalize(browser).ToLowerInvariant()}.json");
 
     /// <summary>"1.4.0" as numbers, missing parts as zero ("1.4" is 1.4.0.0); null for anything else.</summary>
     public static Version? ParseVersion(string? text)

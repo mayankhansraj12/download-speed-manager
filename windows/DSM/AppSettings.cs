@@ -43,12 +43,12 @@ public sealed class AppSettings
     [System.Text.Json.Serialization.JsonIgnore]
     public HighDpiMode StartDpiMode => string.Equals(DpiMode, "PerMonitorV2", StringComparison.OrdinalIgnoreCase) ? HighDpiMode.PerMonitorV2 : HighDpiMode.SystemAware;
 
-    private static string FilePath => Path.Combine(AppPaths.DataDir, "settings.json");
+    private static string FilePath => Path.Join(AppPaths.DataDir, "settings.json");
 
     public static AppSettings Load() => Json.Read<AppSettings>(FilePath) ?? new AppSettings();
 
     public void Save() => Json.WriteAtomic(FilePath, this);
 
     /// <summary>Where a category's downloads are saved.</summary>
-    public string FolderFor(string category) => SortByCategory ? Path.Combine(DownloadFolder, category) : DownloadFolder;
+    public string FolderFor(string category) => SortByCategory ? Path.Join(DownloadFolder, category) : DownloadFolder;
 }

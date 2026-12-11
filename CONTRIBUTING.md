@@ -75,6 +75,8 @@ check most of this; keep to it when you change a window:
 - No colour outside `Theme.cs`. Every palette entry has a system colour for contrast themes.
 - A new button, check box or field caption in a dialog gets an Alt letter that the window doesn't use yet
   (Cancel, Close and OK have none). Text that is data (names, addresses, errors) sets `UseMnemonic = false`.
+- A value the user reads but doesn't change, as in Properties, is a `UiKit.Field` after its caption: read-only,
+  without a frame, reached by Tab and named by the caption. Such captions carry no Alt letter.
 - Sizes that hold text use `Em(n)`, so they follow Windows' Text size; icons and lines keep
   `LogicalToDeviceUnits(n)`.
 - Nothing is spoken for progress. `Announcer.Say` is for outcomes the user would otherwise miss.

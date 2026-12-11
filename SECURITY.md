@@ -19,7 +19,8 @@ reproduce it.
 - The update pipeline: anything that would make an installed copy install a file the maintainers
   didn't release.
 - The browser integration: a web page that can add downloads, read the download list, or reach the
-  native-messaging host without the user's action.
+  native-messaging host without the user's action, or make the app continue a download from an address
+  the user did not choose.
 - The installer and uninstaller: writing outside the chosen folder, or removing files they didn't create.
 - File handling: a server that can make the app write outside the download folder (for example through
   a crafted file name or redirect), a name that hides a file's real type, a finished file left without

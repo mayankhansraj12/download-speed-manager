@@ -35,6 +35,28 @@ the PC wakes from sleep. It gives up after 24 hours without a network or 10 minu
 and keeps what it downloaded, so **Resume** continues from there. If you are on a network with a sign-in
 page (hotels, trains), sign in in your browser.
 
+**A download says HTTP 403 (or 401, 404, 410) and won't resume.**
+The link has probably expired: many sites hand out links that work for minutes or hours. Choose **Refresh
+address…** on the download and paste a new link, or keep that window open and start the same download again
+in your browser: it appears in the window instead of as a new download. Adding the new link as usual works
+too, when it is on the same site: *New download* offers **Continue that download**.
+
+**Refresh address says "another version of the file".**
+The new link reports a different version tag (ETag) or date than the part already downloaded. The app never
+joins two versions of a file, because the result would look complete and be wrong. Use a link to the same
+version, or choose **Restart from the beginning…**.
+
+**Resume says the address gives a different file.**
+Since 1.6.0, Resume no longer throws away what is downloaded when the address now gives another file. Give
+the download a new link with **Refresh address…**, or choose **Restart from the beginning…** to download the
+file as it is now.
+
+**The browser's download didn't appear in the Refresh address window.**
+The extension only takes downloads it would catch anyway: catching must be on, the file type in its list and
+the file above its minimum size, and Alt must not be held. Otherwise paste the link (the browser's downloads
+page has *Copy download link*), or right-click the link and choose **Download with Download Speed Manager**.
+A download that doesn't fit the waiting one (another size and name) opens *New download* instead.
+
 **The PC went to sleep anyway.**
 **Options → General → Keep the PC awake** only stops the sleep that follows inactivity. Closing the lid,
 the power button and **Start → Sleep** still put the PC to sleep, and a laptop on battery may sleep a few

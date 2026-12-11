@@ -106,8 +106,10 @@ $("#add-form").addEventListener("submit", async (event) => {
     await api("POST", "/api/downloads", {
       url: addUrl.value.trim(),
       connections: Number($("#add-connections").value),
+      checksum: $("#add-checksum").value.trim() || undefined, // a 400 comes back as the form's error, as for a bad link
     });
     addUrl.value = "";
+    $("#add-checksum").value = "";
   } catch (err) {
     showFormError(err.message, { invalid: true });
   } finally {
@@ -196,6 +198,11 @@ list.addEventListener("click", async (event) => {
     } else if (action === "cancel") {
       if (!confirm(`Cancel this download and delete the partial file?\n\n${name}`)) return;
       await api("POST", `/api/downloads/${id}/cancel`);
+    } else if (action === "copy-hash") {
+      await navigator.clipboard.writeText(download.sha256);
+      $("#announcer").textContent = `SHA-256 of ${name} copied.`;
+    } else if (action === "verify") {
+      await api("POST", `/api/downloads/${id}/verify`);
     } else if (action === "restart") {
       if (!confirm(`Download this file again from the beginning? What is already downloaded will be discarded.\n\n${name}`)) return;
       await api("POST", `/api/downloads/${id}/restart`);
@@ -338,6 +345,22 @@ function createRow(d) {
   return row;
 }
 
+/** "Verified" only for a strong checksum from the user or the link's own site; any other match is "intact". */
+const vouched = (d) => d.verify === "verified" && d.checksumFrom !== "server" && !/^(md5|sha1):/.test(d.checksum ?? "");
+
+/** The word beside the status: "verifying… 42%", "verified", "intact", "checksum doesn't match", "not verified", or "". */
+function verdictOf(d) {
+  if (d.verifying) return `verifying… ${d.verifyProgress === null ? "" : `${Math.floor(d.verifyProgress * 100)}%`}`.trim();
+  if (d.verify === "verified") return vouched(d) ? "verified" : "intact";
+  if (d.verify === "mismatch") return "checksum doesn't match";
+  return d.checksum && d.status === "completed" ? "not verified" : "";
+}
+
+/** What is said about a finished file's checksum, after "… finished downloading." */
+function toldOf(d) {
+  return { verified: vouched(d) ? "It is verified." : "It arrived intact.", mismatch: "It doesn't match its checksum.", unknown: "It was not checked." }[d.verify] ?? "";
+}
+
 function renderRow(d) {
   let row = rows.get(d.id);
   if (!row) {
@@ -362,6 +385,14 @@ function renderRow(d) {
   setText(status, d.waiting ? `waiting for the ${d.waiting}` : d.status);
   status.dataset.status = d.status;
   status.title = d.waiting ? "The download continues by itself when the connection is back." : "";
+  // The checksum: a word beside the status, not colour alone. A file that doesn't match makes the row red.
+  const verdict = verdictOf(d);
+  const verify = row.querySelector(".verify");
+  setText(verify, verdict);
+  verify.hidden = !verdict;
+  verify.dataset.verify = d.verifying ? "running" : d.verify ?? "none";
+  verify.title = d.verifyNote ?? (d.checksum ? `Expected ${d.checksum}` : "");
+  if (d.status === "completed" && d.verify === "mismatch" && !d.verifying) row.dataset.tone = "danger";
 
   const cancelled = d.status === "cancelled"; // no progress to show: the size alone, or nothing
   const pct = d.size && !cancelled ? Math.floor((d.received / d.size) * 100) : null;
@@ -393,6 +424,8 @@ function renderRow(d) {
   show("cancel", !["completed", "cancelled"].includes(d.status));
   show("address", d.status !== "completed");
   show("restart", d.status === "error" && d.linkExpired);
+  show("verify", d.status === "completed" && !d.verifying);
+  show("copy-hash", d.status === "completed" && !!d.sha256);
   if (focused?.hidden) firstButton(row)?.focus();
   // The new-address form is left alone, so the live list never wipes a half-typed link; a finished download needs none.
   const form = row.querySelector(".address-form");
@@ -434,10 +467,14 @@ function render(downloads) {
   const news = [];
   sorted.forEach((d, index) => {
     // Say when a download finishes or fails, and nothing else. The first snapshot is the list as it was: not news.
-    const before = rows.get(d.id)?.downloadData?.status ?? (snapshots ? "new" : null);
+    const was = rows.get(d.id)?.downloadData;
+    const before = was?.status ?? (snapshots ? "new" : null);
     if (before && before !== d.status && (d.status === "completed" || d.status === "error")) {
       const name = displayName(d);
-      news.push(d.status === "completed" ? `${name} finished downloading.` : d.error ? `${name} failed: ${d.error}` : `${name} failed.`);
+      news.push(d.status === "completed" ? `${name} finished downloading. ${toldOf(d)}`.trim() : d.error ? `${name} failed: ${d.error}` : `${name} failed.`);
+    } else if (was?.verifying && !d.verifying && d.status === "completed") {
+      // A check asked for later says its own result, once, when it ends.
+      news.push(`${displayName(d)}: ${toldOf(d) || "the SHA-256 is worked out."}`);
     }
     const row = renderRow(d);
     seen.add(d.id);

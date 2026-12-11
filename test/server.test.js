@@ -5,6 +5,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ADDRESS_CHANGED } from "../src/engine/download.js";
 import { startServer } from "../src/server.js";
 import { VERSION } from "../src/version.js";
 
@@ -255,3 +256,48 @@ test("API gives a download a new address, and refuses one that gives another fil
   }
 });
 
+test("API restarts a download from the beginning, and refuses to restart a complete one", async () => {
+  const MiB = 1024 * 1024;
+  const before = randomBytes(8 * MiB);
+  const now = randomBytes(6 * MiB);
+  const source = { body: before, delay: 40 };
+  const server = await files(source);
+  const dir = await mkdtemp(join(tmpdir(), "dsm-api-"));
+  const app = await startServer({ port: 0, dataDir: join(dir, "data"), downloadDir: join(dir, "downloads") });
+  try {
+    const created = await call(app.port, "POST", "/api/downloads", { body: { url: `${server.base}/payload.bin`, connections: 4 } });
+    const { id } = created.json;
+    const download = app.manager.get(id);
+    for (let i = 0; i < 400 && download.received < MiB; i++) await wait(25);
+    assert.equal((await call(app.port, "POST", `/api/downloads/${id}/pause`)).status, 200);
+
+    // The file on the server changed: Resume keeps what is on disk and says so.
+    Object.assign(source, { body: now, etag: '"v2"', delay: 0 });
+    assert.equal((await call(app.port, "POST", `/api/downloads/${id}/resume`)).status, 200);
+    const asked = await finished(app.port, id);
+    assert.equal(asked.status, "error");
+    assert.equal(asked.error, ADDRESS_CHANGED);
+    assert.equal(asked.linkExpired, true);
+    const part = join(dir, "downloads", "payload.bin.part");
+    assert.equal((await readFile(part)).length, before.length, "the part is kept");
+
+    const restart = (headers) => call(app.port, "POST", `/api/downloads/${id}/restart`, { headers });
+    assert.equal((await restart({ origin: "https://evil.example" })).status, 403);
+    assert.equal((await call(app.port, "POST", "/api/downloads/nope/restart")).status, 404);
+    const restarted = await restart();
+    assert.equal(restarted.status, 200, JSON.stringify(restarted.json));
+    assert.equal(restarted.json.linkExpired, false);
+    const done = await finished(app.port, id);
+    assert.equal(done.status, "completed", done.error);
+    assert.equal(sha(await readFile(join(dir, "downloads", "payload.bin"))), sha(now), "the file as it is now");
+
+    const again = await restart();
+    assert.equal(again.status, 409);
+    assert.equal(again.json.reason, "completed");
+    await assert.rejects(app.manager.restart(id), { status: 409, reason: "completed" });
+  } finally {
+    await app.close();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

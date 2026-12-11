@@ -20,7 +20,7 @@ taskbar buttons and File Explorer copy dialogs show:
 | Colour | Meaning | Where |
 |---|---|---|
 | Green | Running fine, or done | Downloading and Complete status, progress bars and segment maps, *Resume* and *Start download* / *Open* buttons, "Receiving data", resume supported, a browser whose extension is connected, live speed |
-| Yellow | Paused, waiting or limited | Paused, Queued and Connecting status, waiting for the network or the server, Unfinished, *Pause* / *Pause all*, waiting to retry, "can't resume", an active speed limit, a browser that is ready but hasn't heard from its extension yet |
+| Yellow | Paused, waiting or limited | Paused, Queued and Connecting status, waiting for the network or the server, Unfinished, *Pause* / *Pause all*, waiting to retry, "can't resume", an active speed limit, a download that waits for its start time, a browser that is ready but hasn't heard from its extension yet |
 | Red | Failed or destructive | Error and Cancelled status, *Delete* and *Stop*, error messages, a browser that isn't set up |
 | Blue | Brand and selection | Logo, *Add URL*, the selected category, *OK* buttons |
 
@@ -56,6 +56,9 @@ setting is followed: columns, rows, menus and dialogs grow with the text.
 | Esc | Progress window | Close the window; the download carries on |
 | Esc | Properties, Refresh address | Close the window |
 | Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Down, Ctrl+Page Up | Options | Next or previous section |
+| Up, Down | A time field | A quarter of an hour later or earlier |
+| Enter, Delete | Options → Connection, the list of limits | Edit or remove the selected limit |
+| Enter, Esc | The countdown before an action after the downloads | Cancel |
 | Alt+letter | Every dialog, the update bar | The underlined letter of a button, check box or field |
 
 ## Install
@@ -115,7 +118,11 @@ if needed. No local web server is involved.
 | Refresh address | A download whose link stopped working takes a new one, pasted or from the browser, and continues from what is on disk when it is the same file. See [When a link expires](#when-a-link-expires) |
 | Properties | **Alt+Enter** on a download: its whole address, the page it came from, where it is saved, size, version tag and dates, in fields Tab reaches and that can be copied. **Show progress** opens the progress window |
 | Queue | Set how many downloads run at once; *Download later* adds paused |
-| Speed limits | Overall (toolbar, tray) and per download (progress window) |
+| Speed limits | Overall (toolbar, tray), per download (progress window), and by time of day (**Options → Connection**) |
+| Scheduler | Start the downloads at a time and pause them at another, every day, on chosen days or once (**Options → Scheduler**). See [The scheduler](#the-scheduler) |
+| Speed limits by time of day | Up to eight, each with days, from, to and a limit; during its hours a rule replaces the overall limit |
+| After the downloads | Exit the app, or sleep, hibernate or shut down the PC, after a countdown you can cancel: for one time (**Tools → When downloads finish**, the tray menu) or after scheduled runs (**Options → Scheduler**) |
+| Start at | One download waits for a time of its own: **Downloads → Start at…**, the row's menu, or **Start at** in *New download* |
 | Categories | Video, Audio, Documents, Archives, Software, Images; optionally saved into matching subfolders |
 | Browser capture | Extension → native-messaging host → running app, which shows the *New download* dialog with cookies and referrer carried over |
 | Clipboard catching | Copy a link to a downloadable file and the *New download* dialog appears |
@@ -171,6 +178,46 @@ part stays on disk. Refresh the address, or choose **Restart from the beginning�
 whose address redirects to a link that expires (release downloads on GitHub, many file hosts) asks its own address
 for a fresh one by itself and carries on.
 
+## The scheduler
+
+**Options → Scheduler** has the times, the days and what follows; **Options → Connection** has the limits by time of day.
+
+- **A start** does what **Resume all** does: everything paused or failed is queued, except a download that waits for
+  a start time of its own. **A pause** does what **Pause all** does.
+- **The PC was asleep, or the app wasn't running**, at the start time: the start runs when they are back, as long as
+  the pause time hasn't passed, or within an hour when there is no pause time. A start that is too late is skipped,
+  and that is said to someone who is in the app. A pause time that passed while the PC slept pauses what runs when
+  it wakes; one that passed before the app started pauses nothing.
+- **A restart of Windows** in the middle of a night's run: the run continues when the app is back, while its time
+  lasts. **Exit** ends a run; the next start of the app continues nothing.
+- **An edit** counts from now: ticking "Start at 01:00" at 01:30 starts nothing tonight. Daylight saving runs every
+  start once, and a clock put back a few minutes repeats nothing.
+- **Only once (the next time)** means the next time that time comes; the boxes untick themselves afterwards.
+- **Limits by time of day** replace the overall limit during their hours, also when they are higher, so "no limit at
+  night" works. When two cover the same time, the one higher in the list applies. A limit chosen in the speed menu
+  during those hours holds until the schedule's limit changes. A download's own limit still applies when it is lower.
+- **When those downloads have finished** (Options) applies to runs the schedule started. **Tools → When downloads
+  finish** is for one time and anything downloading, and comes first. Either is due when the last download finishes
+  or fails with nothing left waiting, or when the pause time pauses a scheduled run. Never after a pause or a delete
+  by hand.
+- **The countdown** lasts 60 seconds; **Cancel** is the default button, so Enter, Esc and the window's X cancel. A
+  countdown the PC slept through does nothing.
+- **Nothing is forced.** With someone else signed in to the PC nothing happens, and a notice says why. A program with
+  unsaved work makes Windows ask, and the PC stays on until someone answers. On battery below 20 %, sleep becomes
+  hibernate. Only what the PC can do is offered: a PC with Modern Standby has no "sleep" in the lists.
+- **Wake the PC from sleep for a start** asks Windows to wake the PC half a minute before the next start, on mains
+  power only. Windows decides; the line under the box says what the power plan allows:
+
+| The line under the box | Means |
+|---|---|
+| Windows allows this on mains power | "Allow wake timers" is on for mains power. A PC that is shut down is not woken |
+| Windows is set not to allow it | "Allow wake timers" is off: Control Panel, Power Options, Change plan settings, Change advanced power settings, Sleep |
+| Windows is set to allow only its own wake timers | "Important wake timers only": the app's timer probably doesn't count |
+| This PC has no sleep or hibernate to be woken from | Nothing to wake from |
+
+The app must be running at the start time: turn on **Start Download Speed Manager when Windows starts**. A copy started
+with `DSM_DATA_DIR` never sleeps, hibernates or shuts down the PC and arms no wake timer; it says where it would have.
+
 ## Updates
 
 Installed copies keep themselves up to date from this repository's GitHub Releases.
@@ -196,7 +243,7 @@ The app accepts the switches IDM documents, so existing scripts keep working:
 
 ```
 DownloadSpeedManager.exe /d <url> [/p <folder>] [/f <file name>] [/n] [/a]
-DownloadSpeedManager.exe /s        start everything waiting in the queue
+DownloadSpeedManager.exe /s        start everything waiting in the queue, except downloads with a start time still ahead
 DownloadSpeedManager.exe --tray    start hidden in the notification area
 ```
 
@@ -207,12 +254,12 @@ DownloadSpeedManager.exe --tray    start hidden in the notification area
 ```
 windows/
   DSM/                    the app
-    Engine/               downloads: HTTP, segments and takeover, throttle, queue (no UI code)
+    Engine/               downloads: HTTP, segments and takeover, throttle, queue, schedule and scheduler
     Ui/                   main window, dialogs, progress window, tray (Shell)
     Integration/          single instance, native-messaging host, browser registration,
                           clipboard watcher, start with Windows, command line
     Updates/              update check, signature and checksum verification, the trusted public key
-    Platform/             paths, JSON, Win32 calls (sparse files, Downloads folder)
+    Platform/             paths, JSON, Win32 calls (sparse files, Downloads folder), sleep and shut down, wake timer
   DSM.Tests/              engine, updater and clipboard tests (dotnet run --project windows/DSM.Tests)
   DSM.Setup/              the installer: wizard, per-user install, Settings > Apps entry, uninstaller
   tools/make-icon.ps1     renders Assets/app.ico
@@ -231,11 +278,12 @@ The published build was checked with a binary analysis tool:
 
 ## Settings without a box
 
-`settings.json` in the data folder has one setting that Options doesn't show:
+`settings.json` in the data folder has two settings that Options doesn't show:
 
 | Setting | Values | Does |
 |---|---|---|
 | `dpiMode` | `SystemAware` (default), `PerMonitorV2` | `PerMonitorV2` draws text sharply on a second screen with another scale. It is still being tried: the windows are built for one scale, so a window moved to the other screen may have rows, columns or icons of the wrong size. Takes effect at the next start. |
+| `schedule.lateStartMinutes` | minutes, `60` by default | On a schedule without a pause time, a start found later than this (the PC was asleep or the app wasn't running) is skipped. |
 
 ## Data locations
 

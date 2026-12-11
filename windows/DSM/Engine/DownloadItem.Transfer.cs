@@ -54,6 +54,7 @@ public sealed partial class DownloadItem
             ETag = info.ETag;
             LastModified = info.LastModified;
             _validator = ETag is { } etag && !etag.StartsWith("W/", StringComparison.Ordinal) ? etag : LastModified;
+            Adopt(info.Digest, info.DigestSite is null ? ChecksumFrom.Server : ChecksumFrom.Site, info.DigestSite ?? info.FinalUri.Host);
 
             var name = FileName ?? SuggestedName ?? info.FileName;
             if (Folder.Length == 0)
@@ -580,6 +581,7 @@ public sealed partial class DownloadItem
                     using (response)
                     {
                         if ((int)response.StatusCode >= 400) throw new HttpStatusError((int)response.StatusCode, finalUri.Host);
+                        Adopt(Checksums.FromHeaders(response, whole: (int)response.StatusCode == 200), ChecksumFrom.Server, finalUri.Host);
                         // This transfer always starts at zero, so its own reply is the truth: adopt a size that changed since the probe.
                         if (response.Content.Headers.ContentLength is long length && length != Size) Size = length;
                         await using var stream = await response.Content.ReadAsStreamAsync(attempt.Token);

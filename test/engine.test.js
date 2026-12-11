@@ -1,11 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ADDRESS_CHANGED, Download, FILE_CHANGED, NO_RESUME, WEB_PAGE_INSTEAD, samplePlan } from "../src/engine/download.js";
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
@@ -1510,3 +1512,90 @@ test("a redirect target that expires is asked for again", async (t) => {
   }
 });
 
+const CLI = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+
+/** Run the command line to its end: its exit code and what it printed. */
+function cli(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+    const timer = setTimeout(() => child.kill(), 60_000);
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+/** An unfinished download in `dir`, as the command line leaves it after Ctrl+C: the same engine, the same files. */
+async function unfinished(url, dir) {
+  const d = new Download({ url, dir, connections: 4 }, TUNED);
+  const run = d.start();
+  await waitFor(() => d.received >= 2 * MB, "about 2 MiB");
+  await d.pause();
+  await run;
+  return d;
+}
+
+test("the command line continues with a new link, or restarts, when asked", async () => {
+  const help = await cli(["--help"]);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /--continue/);
+  assert.match(help.stdout, /--restart/);
+
+  const body = randomBytes(8 * MB);
+  let expired = false;
+  const a = await serve(body, { delayFor: () => 25, accepts: () => !expired });
+  const b = await serve(body);
+  try {
+    await withTemp(async (dir) => {
+      const old = `${a.base}/file?sig=old`;
+      const d = await unfinished(old, dir);
+      expired = true;
+      const part = sha(await readFile(d.partPath));
+
+      const again = await cli([old, "-o", dir, "-c", "4"]);
+      assert.equal(again.code, 1, again.stdout + again.stderr);
+      assert.match(again.stderr, /Download failed: HTTP 403/);
+      assert.match(again.stderr, /new link and --continue, or with --restart/);
+      assert.equal(sha(await readFile(d.partPath)), part, "the part is kept");
+
+      const both = await cli([`${b.base}/file`, "-o", dir, "--continue", "--restart"]);
+      assert.equal(both.code, 1);
+      assert.match(both.stderr, /not both/);
+
+      const continued = await cli([`${b.base}/file`, "-o", dir, "-c", "4", "--continue"]);
+      assert.equal(continued.code, 0, continued.stdout + continued.stderr);
+      assert.match(continued.stdout, /Same file \(\d+ samples compared\)\. Continuing with the new link\./);
+      assert.match(continued.stdout, /Resuming test file\.bin/);
+      assert.equal(sha(await readFile(join(dir, "test file.bin"))), sha(body));
+      assert.ok(b.stats.bytes < body.length - MB, `the new link served ${b.stats.bytes} bytes`);
+      assert.deepEqual(await readdir(dir), ["test file.bin"]);
+    });
+
+    expired = false;
+    await withTemp(async (dir) => {
+      await unfinished(`${a.base}/file`, dir);
+      const bodyB = randomBytes(6 * MB);
+      a.replaceAfter(a.stats.requests, bodyB, '"v2"');
+
+      const asked = await cli([`${a.base}/file`, "-o", dir, "-c", "4"]);
+      assert.equal(asked.code, 1, asked.stdout + asked.stderr);
+      assert.ok(asked.stderr.includes(`Download failed: ${ADDRESS_CHANGED}`), asked.stderr);
+      assert.match(asked.stderr, /--restart to download from the beginning/);
+
+      const restarted = await cli([`${a.base}/file`, "-o", dir, "-c", "4", "--restart"]);
+      assert.equal(restarted.code, 0, restarted.stdout + restarted.stderr);
+      assert.match(restarted.stdout, /Downloading test file\.bin/);
+      assert.equal(sha(await readFile(join(dir, "test file.bin"))), sha(bodyB), "the file as it is now");
+      assert.deepEqual(await readdir(dir), ["test file.bin"]);
+    });
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});

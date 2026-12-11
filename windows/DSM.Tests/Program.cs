@@ -173,6 +173,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("days are chosen from the usual sets, or one by one in the order of the week", DaysPickerValues),
     ("the Scheduler page saves what it shows and refuses what it can't read", SchedulerPage),
     ("limits by time of day are listed in Options and change nothing before OK", LimitsInOptions),
+    ("a download that waits for its start time says so, and Start at asks for the time", StartAtShown),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -3472,7 +3473,7 @@ static List<Form> AppWindows(Shell shell, DownloadQueue queue)
         new PropertiesForm(shell, paused), new PropertiesForm(shell, done), new RefreshAddressForm(shell, paused),
         new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.ExitApp, "All downloads have finished.", "A note.", 60),
         new CountdownForm(shell, WhenDone.Sleep, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.Hibernate, "All downloads have finished.", null, 60),
-        new LimitRuleForm(shell, null),
+        new LimitRuleForm(shell, null), new StartAtForm(shell, [paused]),
     };
     windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
     return windows;
@@ -3653,6 +3654,7 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
     Expect(new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), "Shut down now", "Cancel");
     Expect(new OptionsForm(shell, OptionsTab.Scheduler), "Scheduler", "Start downloads at", "Pause all downloads at", "OK", "Cancel");
     Expect(new LimitRuleForm(shell, null), "From", "To", "Days", "Limit (KB/s, 0 = no limit)", "OK", "Cancel");
+    Expect(new StartAtForm(shell, [queue.Find("a2")!]), "Start at", "OK", "Cancel");
     Expect(new OptionsForm(shell, OptionsTab.Connection),
         "Connection", "Connections per download", "Downloads at the same time", "Overall speed limit (KB/s, 0 = no limit)",
         "Prefer IPv4 connections (falls back to IPv6 automatically)", "Limits by time of day", "Add…", "OK", "Cancel");
@@ -5255,6 +5257,56 @@ static Task LimitsInOptions() => OnUi((shell, _, _) =>
     }
     return Task.CompletedTask;
 }, SampleList());
+
+static Task StartAtShown()
+{
+    var records = SampleList();
+    var at = DateTime.Today.AddDays(1).AddHours(3);
+    records[1].StartAt = at; // holiday.mp4, paused: starts tomorrow at 03:00
+    return OnUi(async (shell, queue, _) =>
+    {
+        var main = shell.MainWindow;
+        ShowOffScreen(main);
+        await Task.Delay(700); // the window refreshes from a 500 ms timer
+        var list = AllControls(main).OfType<ListView>().Single(l => l.AccessibleName == "Downloads");
+        var row = list.Items.Cast<ListViewItem>().Single(r => r.Text == "holiday.mp4");
+        Check(row.SubItems[5].Text == $"Starts tomorrow {at:t}", row.SubItems[5].Text);
+        var holiday = queue.Find("a2")!;
+        Check(Format.Status(holiday) == $"Starts tomorrow {at:t}" && Format.Status(queue.Find("a1")!) == "Complete", Format.Status(holiday));
+        var progress = new ProgressForm(shell, holiday);
+        ShowOffScreen(progress);
+        Check(progress.Text == $"Starts tomorrow {at:t} – 45.0% holiday.mp4", progress.Text);
+        progress.Close();
+        var properties = new PropertiesForm(shell, holiday);
+        ShowOffScreen(properties);
+        Check(AllControls(properties).OfType<TextBox>().Any(f => f.Text == $"{at:f}"), "Properties shows when it starts");
+        properties.Close();
+
+        // Start at shows the time that is set, the day it means, and takes it away with No start time.
+        var form = new StartAtForm(shell, [holiday]);
+        ShowOffScreen(form);
+        var time = Only<TimeBox>(form);
+        var next = Schedule.NextTime(new(3, 0), queue.Now);
+        var day = next.Date == queue.Now.Date ? "today" : $"tomorrow, {next:M}";
+        Check(time.Value == new TimeOnly(3, 0) && time.AccessibleDescription == day && AllControls(form).OfType<Label>().Any(l => l.Text == day), $"'{time.Text}', '{time.AccessibleDescription}'");
+        Check(AllControls(form).OfType<Button>().Single(b => b.Text == "&No start time").Enabled, "No start time with a time set");
+        time.Text = "later";
+        Check(time.AccessibleDescription == "Type a time, for example 01:00.", time.AccessibleDescription);
+        AllControls(form).OfType<Button>().Single(b => b.Text == "OK").PerformClick();
+        Check(!form.IsDisposed && form.DialogResult != DialogResult.OK, "OK with a time that can't be read");
+        time.Text = "0130";
+        AllControls(form).OfType<Button>().Single(b => b.Text == "OK").PerformClick();
+        Check(form.DialogResult == DialogResult.OK && form.Result == Schedule.NextTime(new(1, 30), queue.Now), $"{form.Result}");
+        form = new StartAtForm(shell, [holiday]);
+        ShowOffScreen(form);
+        AllControls(form).OfType<Button>().Single(b => b.Text == "&No start time").PerformClick();
+        Check(form.DialogResult == DialogResult.OK && form.Result is null, "no start time");
+        form = new StartAtForm(shell, [queue.Find("a3")!]);
+        ShowOffScreen(form);
+        Check(!AllControls(form).OfType<Button>().Single(b => b.Text == "&No start time").Enabled && Only<TimeBox>(form).Value == new TimeOnly(1, 0), "a download without a time: 01:00 is suggested");
+        form.Close();
+    }, records);
+}
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

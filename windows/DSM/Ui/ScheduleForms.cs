@@ -234,3 +234,70 @@ internal sealed class LimitRuleForm : Form
         Close();
     }
 }
+
+/// <summary>"Start at": a time for one or more downloads to start by themselves.</summary>
+internal sealed class StartAtForm : Form
+{
+    private readonly TimeBox _time = new();
+    private readonly Label _day = UiKit.Caption("", muted: true, data: true);
+    private readonly Func<DateTime> _now;
+
+    public StartAtForm(Shell shell, IReadOnlyList<DownloadItem> items)
+    {
+        _now = () => shell.Queue.Now;
+        UiKit.Dialog(this, items.Count == 1 ? $"Start {items[0].DisplayName} at" : $"Start {items.Count} downloads at");
+        AccessibleName = Text; // as it is: a window's default name drops the "&" of a file name
+        Icon = shell.AppIcon;
+        var grid = UiKit.Grid(0, 100);
+        grid.Controls.Add(UiKit.Caption("&Start at"), 0, 0);
+        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty }.Called("");
+        row.Controls.AddRange([_time, _day]);
+        grid.Controls.Add(row, 1, 0);
+        var note = UiKit.Caption("The download stays paused until then. If the PC is asleep or the app isn't running at that time, it starts as soon as they are back.", muted: true, data: true);
+        note.MaximumSize = new Size(this.Em(380), 0);
+        grid.Controls.Add(note, 0, 1);
+        grid.SetColumnSpan(note, 2);
+
+        var current = items.Select(i => i.StartAt).FirstOrDefault(at => at is not null);
+        _time.Value = current is { } at ? TimeOnly.FromDateTime(at) : new TimeOnly(1, 0);
+        _time.TextChanged += (_, _) => ShowDay();
+        ShowDay();
+
+        var ok = UiKit.Button("OK", (_, _) =>
+        {
+            if (_time.Value is not { } time)
+            {
+                _time.Focus();
+                Announcer.Say(_day.Text, important: true);
+                return;
+            }
+            Result = Schedule.NextTime(time, _now());
+            DialogResult = DialogResult.OK;
+            Close();
+        });
+        var none = UiKit.Button("&No start time", (_, _) =>
+        {
+            Result = null;
+            DialogResult = DialogResult.OK;
+            Close();
+        });
+        none.Enabled = current is not null;
+        var cancel = UiKit.Button("Cancel", (_, _) => Close());
+        Controls.Add(grid);
+        Controls.Add(UiKit.ButtonRow(cancel, ok, none));
+        AcceptButton = ok;
+        CancelButton = cancel;
+    }
+
+    /// <summary>With <see cref="Form.DialogResult"/> OK: the time to start at, or null to take the start time away.</summary>
+    public DateTime? Result { get; private set; }
+
+    private void ShowDay()
+    {
+        var now = _now();
+        _day.Text = _time.Value is { } time
+            ? Schedule.NextTime(time, now) is var at && at.Date == now.Date ? "today" : $"tomorrow, {at:M}"
+            : "Type a time, for example 01:00.";
+        _time.AccessibleDescription = _day.Text;
+    }
+}

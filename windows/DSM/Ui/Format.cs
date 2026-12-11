@@ -67,7 +67,7 @@ internal static class Format
             DownloadStatus.Queued => "Queued",
             DownloadStatus.Connecting => "Connecting…",
             DownloadStatus.Downloading => d.Checking ? "Checking the file…" : "Downloading",
-            DownloadStatus.Paused => "Paused",
+            DownloadStatus.Paused => d.StartAt is { } at ? $"Starts {Schedule.Describe(at, DateTime.Now)}" : "Paused", // only shown: no decision is made here
             DownloadStatus.Completed => "Complete",
             DownloadStatus.Error => "Error",
             DownloadStatus.Cancelled => "Cancelled",

@@ -24,6 +24,10 @@ public sealed class RangeReplyError(string message, long? total = null) : IOExce
     public long? Total { get; } = total;
 }
 
+/// <summary>A network of this PC can't carry the connection: its address is gone, it has no way out, or the connection
+/// didn't leave through it. Says nothing about the server.</summary>
+public sealed class NetLinkError(string message, Exception? inner = null) : IOException(message, inner);
+
 /// <summary>A local file problem (disk full, drive gone). Never retried: fetching the bytes again can't help.</summary>
 public sealed class StorageError(string message, Exception? inner = null) : IOException(message, inner);
 
@@ -50,6 +54,13 @@ public static partial class Http
 
     private static readonly HttpClient Client = Create(ConnectAsync);
 
+    /// <summary>One client per network: a handler keeps its own pool of connections, and a pooled connection must never
+    /// serve a request meant for another network. Guarded by its own lock, with <see cref="Holders"/>.</summary>
+    private static readonly Dictionary<string, HttpClient> Pinned = [];
+
+    /// <summary>How many lanes use each network right now.</summary>
+    private static readonly Dictionary<string, int> Holders = [];
+
     private static HttpClient Create(Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<Stream>> connect) => new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false, // followed manually so credentials never leak across sites
@@ -63,6 +74,50 @@ public static partial class Http
     {
         Timeout = Timeout.InfiniteTimeSpan,
     };
+
+    /// <summary>The client whose connections leave through <paramref name="via"/>; null: the route Windows chooses.</summary>
+    internal static HttpClient ClientFor(NetLink? via)
+    {
+        if (via is null) return Client;
+        lock (Pinned)
+            return Pinned.TryGetValue(via.Key, out var client) ? client : Pinned[via.Key] = Create((context, ct) => ConnectViaAsync(via, context, ct));
+    }
+
+    /// <summary>A lane uses this network from now on: its client is kept until the last lane lets go.</summary>
+    internal static void Hold(NetLink via)
+    {
+        lock (Pinned) Holders[via.Key] = Holders.GetValueOrDefault(via.Key) + 1;
+    }
+
+    /// <summary>A lane is done with this network. The last one closes the client and its idle connections.</summary>
+    internal static void Release(NetLink via)
+    {
+        lock (Pinned)
+        {
+            var left = Holders.GetValueOrDefault(via.Key) - 1;
+            if (left > 0)
+            {
+                Holders[via.Key] = left;
+                return;
+            }
+            Holders.Remove(via.Key);
+        }
+        Retire(via);
+    }
+
+    /// <summary>Close a network's client and its idle connections. Requests still running are ended by their own callers.</summary>
+    internal static void Retire(NetLink via)
+    {
+        HttpClient? client;
+        lock (Pinned) Pinned.Remove(via.Key, out client);
+        client?.Dispose();
+    }
+
+    /// <summary>Tests: a client is kept for this network.</summary>
+    internal static bool HasClient(NetLink via)
+    {
+        lock (Pinned) return Pinned.ContainsKey(via.Key);
+    }
 
     /// <summary>Tests: make connecting to a host fail with this socket error, so no network adapter has to be touched.</summary>
     internal static Func<string, SocketError?>? ConnectFault;
@@ -84,6 +139,14 @@ public static partial class Http
     {
         for (var e = ex; e is not null; e = e.InnerException)
             if (e is SocketException socket) return socket.SocketErrorCode;
+        return null;
+    }
+
+    /// <summary>The first "this network can't carry it" in the chain, or null. A failed connect arrives wrapped in an HttpRequestException.</summary>
+    public static NetLinkError? FindNetLinkError(Exception? ex)
+    {
+        for (var e = ex; e is not null; e = e.InnerException)
+            if (e is NetLinkError found) return found;
         return null;
     }
 
@@ -136,6 +199,59 @@ public static partial class Http
             }
         }
         throw last ?? new SocketException((int)SocketError.HostNotFound);
+    }
+
+    private const int UnicastIf = 31; // IP_UNICAST_IF
+
+    /// <summary>Connect through one network: the socket is bound to its address, which makes Windows look only at the
+    /// routes of that adapter (the strong host model), and IP_UNICAST_IF says the same for a PC where that model was
+    /// turned off. IPv4 only. Afterwards the connection's own address is looked at: it must be the network's.</summary>
+    private static async ValueTask<Stream> ConnectViaAsync(NetLink via, SocketsHttpConnectionContext context, CancellationToken ct)
+    {
+        var host = context.DnsEndPoint.Host;
+        var port = context.DnsEndPoint.Port;
+        if (ConnectFault?.Invoke(host) is { } fault) throw new SocketException((int)fault);
+        var addresses = IPAddress.TryParse(host, out var literal) ? [literal] : await Dns.GetHostAddressesAsync(host, ct);
+        Exception? last = null;
+        foreach (var address in addresses.Where(a => a.AddressFamily == AddressFamily.InterNetwork))
+        {
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            try
+            {
+                try
+                {
+                    // The index in network byte order, as this option alone wants it.
+                    if (via.Index > 0) socket.SetSocketOption(SocketOptionLevel.IP, (SocketOptionName)UnicastIf, IPAddress.HostToNetworkOrder(via.Index));
+                    socket.Bind(new IPEndPoint(via.V4, 0));
+                }
+                catch (SocketException ex)
+                {
+                    throw new NetLinkError($"{via.Name} can't be used: {ex.Message}", ex); // the address is gone, or the adapter is
+                }
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                attempt.CancelAfter(ConnectTimeout);
+                try { await socket.ConnectAsync(address, port, attempt.Token); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new SocketException((int)SocketError.TimedOut); // our own limit, not a pause
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode is SocketError.NetworkUnreachable or SocketError.HostUnreachable
+                    or SocketError.AddressNotAvailable or SocketError.NetworkDown)
+                {
+                    throw new NetLinkError($"{via.Name} has no way to the server: {ex.Message}", ex);
+                }
+                if (socket.LocalEndPoint is not IPEndPoint local || !local.Address.Equals(via.V4))
+                    throw new NetLinkError($"The connection didn't leave through {via.Name}");
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch (Exception ex)
+            {
+                socket.Dispose(); // also when the request was cancelled
+                if (ct.IsCancellationRequested || ex is NetLinkError) throw; // another address of the server wouldn't change the network
+                last = ex;
+            }
+        }
+        throw last ?? new NetLinkError($"The server has no IPv4 address, and {via.Name} is used over IPv4 only");
     }
 
     /// <summary>GET with manual redirects. The response body is not read.
@@ -289,6 +405,7 @@ public static partial class Http
     public static string Describe(Exception ex)
     {
         if (ex is HttpStatusError or RangeReplyError or DownloadError or StorageError) return ex.Message;
+        if (FindNetLinkError(ex) is { } link) return link.Message;
         return FindSocketError(ex) switch
         {
             SocketError.HostNotFound or SocketError.TryAgain or SocketError.NoData or SocketError.NoRecovery

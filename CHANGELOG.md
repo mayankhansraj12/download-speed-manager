@@ -9,6 +9,56 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-11
+
+### Added
+
+- Screen readers. Narrator and NVDA now get a name for every button, list and field, read each
+  download with its size, progress and status, and read the progress window's bar as a progress bar
+  with its value. The sidebar says "Video, 3 downloads", and a progress window's title starts with
+  the download's state ("Paused – 45.0% holiday.mp4"). The app says a short sentence when a download
+  finishes or fails, when an update is available, after a command such as Pause, and when a search or
+  a link check has a result. It never talks while a download is simply running.
+- Keyboard. Every command works without a mouse: F6 moves between the search box, the update bar,
+  the categories and the list; Shift+F10 or the Menu key opens a download's menu at its row; Space
+  pauses or resumes; Alt+Enter opens its properties; Ctrl+C copies its link; Ctrl+Tab changes the
+  section in Options; every dialog and the update bar have Alt shortcuts. Tab goes through each window
+  in the order it is read, and the focus is always visible.
+- Windows contrast themes. The app and the installer use the theme's colours everywhere and never tell
+  a state by colour alone. Switching a contrast theme while the app runs rebuilds its windows in the
+  new colours.
+- A notification when a download fails while the app is in the background.
+- A `dpiMode` setting in `settings.json` (no box in Options) to try sharp text on a second screen with
+  another scale. The default is unchanged.
+
+### Changed
+
+- Windows' **Text size** setting no longer breaks layouts: columns, rows, menus and dialogs grow with
+  the text, and Options scrolls when its page no longer fits.
+- Green and yellow status text in the light theme is a shade darker, and red in the dark theme a shade
+  lighter, so they stay readable on a selected row. The bottom edge of a text field is darker in the
+  light theme.
+- A selected download keeps its marker while the list doesn't have the keyboard, and a menu item
+  reached with the keyboard has an edge.
+- Several downloads that finish together make one notification instead of one each. When a window of
+  the app is in front, the screen reader is told instead and nothing pops up.
+- Installer: every step is read as "Step 2 of 4: Options, current step", each page is announced when it
+  appears, a folder error is read with the folder box, and the window grows with the Text size setting.
+- Browser extension: buttons keep the keyboard focus while they send, results are announced, the
+  switches and the pressed link filter stay visible in forced colours, and the video button can be
+  reached with Tab and stays while it has the focus.
+- Web page: each row's buttons name their file ("Pause big.iso"), finished and failed downloads and
+  failed actions are announced, and the page no longer scrolls sideways on narrow screens or loses its
+  contrast while the app is unreachable.
+
+### Fixed
+
+- A file name with "&" in it lost the "&" in the progress and completion windows.
+- The progress bar and the segment map were stops for Tab with nothing to show it.
+- Tab went through the buttons of every dialog from right to left.
+- Esc now closes a progress window (the download carries on).
+- The installer's progress bar was a stop for Tab.
+
 ## [1.4.0] - 2026-12-11
 
 ### Added

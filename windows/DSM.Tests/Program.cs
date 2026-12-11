@@ -3391,6 +3391,7 @@ static Task NetworkRules()
     var unplugged = A("u", "Ethernet 5", "Intel", up: false);
     var unknown = A("k", "Ethernet 6", "Intel", v4: "10.3.0.5", gateway: "10.3.0.1", connectivity: null, cost: null); // Windows couldn't be asked
     Adapter[] all = [wifi, dock, second, phone, paid, portal, wsl, bare, vpn, unplugged, unknown];
+    var everything = all.Select(a => a.Id).ToArray();
 
     var views = NetLinks.Describe(all, IPAddress.Parse("192.168.1.20"));
     LinkUse Use(string id) => views.Single(v => v.Adapter.Id == id).Use;
@@ -3399,6 +3400,20 @@ static Task NetworkRules()
     Check(Use("h") == LinkUse.NoInternet && Use("v") == LinkUse.Virtual && Use("n") == LinkUse.NoGateway, $"{Use("h")}, {Use("v")}, {Use("n")}");
     Check(Use("t") == LinkUse.Vpn && Use("u") == LinkUse.Down && Use("k") == LinkUse.Usable, $"{Use("t")}, {Use("u")}, {Use("k")}");
     Check(views.All(v => v.Reason.Length > 0 && !v.Reason.EndsWith('.')), "every network has a reason, written to follow its name");
+
+    string Used(IReadOnlyCollection<string> chosen, bool metered = false, bool limited = false, IPAddress? own = null) =>
+        string.Join(",", NetLinks.Extra(NetLinks.Describe(all, own ?? IPAddress.Parse("192.168.1.20")), chosen, metered, limited).Links.Select(l => l.Name));
+    Check(Used([]) == "", "nothing chosen, nothing used");
+    Check(Used(everything) == "Ethernet,Ethernet 2,Ethernet 6", Used(everything));           // ticked by hand: the same router too
+    Check(Used(everything, metered: true) == "Ethernet,Ethernet 2,Ethernet 3,Wi-Fi 2,Ethernet 6", Used(everything, metered: true));
+    Check(Used(everything, metered: true, limited: true) == "Ethernet,Ethernet 2,Ethernet 6", "paid data was spent under a speed limit");
+    Check(Used(["p"]) == "" && Used(["h"]) == "" && Used(["v"]) == "" && Used(["t"]) == "" && Used(["n"]) == "", "a network that can't be used was");
+    // With a VPN on, Windows' own route is the tunnel: nothing may go around it.
+    var (none, why) = NetLinks.Extra(NetLinks.Describe(all, IPAddress.Parse("10.8.0.2")), everything, true, false);
+    Check(none.Count == 0 && why!.Contains("VPN"), $"{none.Count} networks beside a VPN: {why}");
+    // An own route that is no adapter in the list (a tunnel Windows doesn't list): the same.
+    Check(NetLinks.Extra(NetLinks.Describe(all, IPAddress.Parse("100.64.0.9")), everything, true, false).Links.Count == 0, "used networks without knowing the own route");
+    Check(NetLinks.Extra(NetLinks.Describe(all, null), everything, true, false).Links.Count == 0, "used networks without a route");
 
     // The link a network gives: its adapter's index and address, and a new address is a new key.
     var link = views.Single(v => v.Adapter.Id == "e2").Link!;

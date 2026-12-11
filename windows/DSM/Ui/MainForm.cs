@@ -44,7 +44,8 @@ internal sealed partial class MainForm : Form
         Icon = shell.AppIcon;
         MinimumSize = new Size(LogicalToDeviceUnits(780), LogicalToDeviceUnits(420));
         var area = Screen.PrimaryScreen?.WorkingArea.Size ?? new Size(1280, 800);
-        Size = new Size(Math.Min(LogicalToDeviceUnits(1120), area.Width - 40), Math.Min(LogicalToDeviceUnits(660), area.Height - 40));
+        // The first size grows with Windows' Text size too, so the columns fit without scrolling; the minimum doesn't.
+        Size = new Size(Math.Min(this.Em(1120), area.Width - 40), Math.Min(this.Em(660), area.Height - 40));
         StartPosition = FormStartPosition.CenterScreen;
         KeyPreview = true;
         AllowDrop = true;
@@ -55,6 +56,8 @@ internal sealed partial class MainForm : Form
         BuildTree();
         BuildList();
         BuildStatus();
+        // Tool strips keep the system's menu font, which doesn't follow Windows' Text size; give them the app's own.
+        if (UiKit.TextScale > 1) _menu.Font = _toolbar.Font = _status.Font = _rowMenu.Font = Font;
 
         _split.Dock = DockStyle.Fill;
         _split.FixedPanel = FixedPanel.Panel1;
@@ -96,8 +99,8 @@ internal sealed partial class MainForm : Form
     protected override void OnLoad(EventArgs e)
     {
         base.OnLoad(e);
-        _split.Panel1MinSize = 150;
-        _split.SplitterDistance = LogicalToDeviceUnits(200);
+        _split.Panel1MinSize = this.Em(150);
+        _split.SplitterDistance = this.Em(200);
         RefreshView();
     }
 
@@ -158,7 +161,7 @@ internal sealed partial class MainForm : Form
         _tree.ShowRootLines = false;
         _tree.FullRowSelect = true;
         _tree.HideSelection = false;
-        _tree.ItemHeight = LogicalToDeviceUnits(28);
+        _tree.ItemHeight = this.Em(28);
         _tree.Indent = LogicalToDeviceUnits(14);
         _tree.ImageList = images;
         _tree.DrawMode = TreeViewDrawMode.OwnerDrawAll;
@@ -255,14 +258,15 @@ internal sealed partial class MainForm : Form
         _list.BorderStyle = BorderStyle.None;
         _list.OwnerDraw = true;
         // Rows are drawn in DrawCell (icons included); this image list only sets a roomier row height.
-        _list.SmallImageList = new ImageList { ImageSize = new Size(1, LogicalToDeviceUnits(26)) };
+        _list.SmallImageList = new ImageList { ImageSize = new Size(1, Math.Min(256, this.Em(26))) };
         _list.ContextMenuStrip = _rowMenu;
-        _list.Columns.Add("File name", LogicalToDeviceUnits(280)); // File name and Status are sized by FitColumns
-        _list.Columns.Add("Size", LogicalToDeviceUnits(80), HorizontalAlignment.Right);
-        _list.Columns.Add("Progress", LogicalToDeviceUnits(140));
-        _list.Columns.Add("Speed", LogicalToDeviceUnits(88), HorizontalAlignment.Right);
-        _list.Columns.Add("Time left", LogicalToDeviceUnits(78), HorizontalAlignment.Right);
-        _list.Columns.Add("Status", LogicalToDeviceUnits(150));
+        // Widths that hold text grow with Windows' Text size as well as with the screen's scale.
+        _list.Columns.Add("File name", this.Em(280)); // File name and Status are sized by FitColumns
+        _list.Columns.Add("Size", this.Em(80), HorizontalAlignment.Right);
+        _list.Columns.Add("Progress", this.Em(140));
+        _list.Columns.Add("Speed", this.Em(88), HorizontalAlignment.Right);
+        _list.Columns.Add("Time left", this.Em(78), HorizontalAlignment.Right);
+        _list.Columns.Add("Status", this.Em(150));
         _list.ShowItemToolTips = true; // full error text (or the link) on hover
         _list.Columns.Add("Added", DateColumnWidth());
         _list.BackColor = Theme.Window;
@@ -317,11 +321,11 @@ internal sealed partial class MainForm : Form
             var free = _list.ClientSize.Width - others - 2;
             if (!_statusResized)
             {
-                var spare = free - LogicalToDeviceUnits(240) - LogicalToDeviceUnits(150); // File name gets 240 first
-                var width = LogicalToDeviceUnits(150) + Math.Clamp(spare * 2 / 5, 0, LogicalToDeviceUnits(200));
+                var spare = free - this.Em(240) - this.Em(150); // File name gets 240 first
+                var width = this.Em(150) + Math.Clamp(spare * 2 / 5, 0, this.Em(200));
                 if (status.Width != width) status.Width = width;
             }
-            var nameWidth = Math.Max(LogicalToDeviceUnits(180), free - status.Width);
+            var nameWidth = Math.Max(this.Em(180), free - status.Width);
             if (name.Width != nameWidth) name.Width = nameWidth;
         }
         finally
@@ -390,7 +394,7 @@ internal sealed partial class MainForm : Form
                 TextRenderer.DrawText(g, FitMiddle(g, e.SubItem?.Text ?? "", nameArea.Width), _list.Font, nameArea, On(Theme.Text), Line);
                 break;
             case ProgressColumn:
-                var textWidth = LogicalToDeviceUnits(44);
+                var textWidth = this.Em(44); // "100.0%" beside its bar, not over it
                 var height = LogicalToDeviceUnits(6);
                 var bar = new Rectangle(cell.X + pad, cell.Y + (cell.Height - height) / 2,
                     Math.Max(LogicalToDeviceUnits(10), cell.Width - 2 * pad - textWidth - LogicalToDeviceUnits(6)), height);

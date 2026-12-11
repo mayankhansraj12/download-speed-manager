@@ -122,7 +122,7 @@ internal sealed partial class MainForm
         {
             Alignment = ToolStripItemAlignment.Right,
             AutoSize = false,
-            Size = new Size(LogicalToDeviceUnits(250), LogicalToDeviceUnits(30)),
+            Size = new Size(this.Em(250), this.Em(30)),
             Margin = new Padding(0, 0, LogicalToDeviceUnits(2), 0),
         };
         _toolbar.Items.Add(host);
@@ -131,7 +131,7 @@ internal sealed partial class MainForm
         {
             var buttons = _toolbar.Items.Cast<ToolStripItem>().Where(i => i != host).Sum(i => i.Width + i.Margin.Horizontal);
             var free = _toolbar.DisplayRectangle.Width - buttons - host.Margin.Horizontal - LogicalToDeviceUnits(16);
-            var width = Math.Clamp(free, LogicalToDeviceUnits(120), LogicalToDeviceUnits(250));
+            var width = Math.Clamp(free, this.Em(120), this.Em(250));
             if (host.Width == width) return;
             host.Width = width;
             _toolbar.PerformLayout(); // an item already in the overflow menu would only re-lay out that menu

@@ -19,7 +19,7 @@ internal sealed class ProgressForm : Form
     private readonly SmoothListView _connections = new();
     private readonly Panel _connectionsFrame = new() { Dock = DockStyle.Fill, Visible = false, Padding = new Padding(1) };
     private readonly CheckBox _limitOn = new() { Text = "&Limit this download to", AutoSize = true, Margin = new Padding(0, 3, 3, 3) };
-    private readonly NumericUpDown _limit = new() { Minimum = 16, Maximum = 1_000_000, Increment = 64, Width = 90 };
+    private readonly NumericUpDown _limit = new() { Minimum = 16, Maximum = 1_000_000, Increment = 64, Width = UiKit.Em(90) };
     private readonly CheckBox _closeWhenDone = new() { Text = "Close this &window when the download finishes", AutoSize = true, Checked = true, Margin = new Padding(0, 3, 3, 3) };
     private readonly Button _pause;
     private readonly Button _stop;
@@ -46,8 +46,8 @@ internal sealed class ProgressForm : Form
         }.Picture(item.Category);
         header.Called("");
         // The name and the address are data: an "&" in them is shown, not taken as an Alt shortcut.
-        var title = new Label { Text = item.DisplayName, UseMnemonic = false, AutoSize = true, Font = new Font(Font.FontFamily, 11f, FontStyle.Bold), MaximumSize = new Size(LogicalToDeviceUnits(470), 0) };
-        var url = new Label { Text = item.Url, UseMnemonic = false, AutoSize = false, AutoEllipsis = true, ForeColor = Theme.Muted, Size = new Size(LogicalToDeviceUnits(470), LogicalToDeviceUnits(18)) };
+        var title = new Label { Text = item.DisplayName, UseMnemonic = false, AutoSize = true, Font = new Font(Font.FontFamily, 11f * UiKit.TextScale, FontStyle.Bold), MaximumSize = new Size(this.Em(470), 0) };
+        var url = new Label { Text = item.Url, UseMnemonic = false, AutoSize = false, AutoEllipsis = true, ForeColor = Theme.Muted, Size = new Size(this.Em(470), this.Em(18)) };
         header.Controls.Add(icon, 0, 0);
         header.SetRowSpan(icon, 2);
         header.Controls.Add(title, 1, 0);
@@ -57,7 +57,7 @@ internal sealed class ProgressForm : Form
         void Row(string caption, Label value)
         {
             // Long errors wrap instead of widening the window, with the caption beside their first line.
-            value.MaximumSize = new Size(LogicalToDeviceUnits(420), 0);
+            value.MaximumSize = new Size(this.Em(420), 0);
             value.Anchor = AnchorStyles.Left | AnchorStyles.Top;
             value.Margin = new Padding(0, 7, 0, 7);
             var label = UiKit.Caption(caption, muted: true);
@@ -86,15 +86,17 @@ internal sealed class ProgressForm : Form
         _limit.AccessibleName = "Speed limit for this download in KB/s";
         _connections.FullRowSelect = true;
         _connections.Dock = DockStyle.Fill;
-        _connections.Columns.Add("#", LogicalToDeviceUnits(36));
-        _connections.Columns.Add("Downloaded", LogicalToDeviceUnits(130), HorizontalAlignment.Right);
-        _connections.Columns.Add("Speed", LogicalToDeviceUnits(110), HorizontalAlignment.Right);
-        _connections.Columns.Add("State", LogicalToDeviceUnits(170));
+        _connections.Columns.Add("#", this.Em(36));
+        _connections.Columns.Add("Downloaded", this.Em(130), HorizontalAlignment.Right);
+        _connections.Columns.Add("Speed", this.Em(110), HorizontalAlignment.Right);
+        _connections.Columns.Add("State", this.Em(170));
         // State column: green while receiving, yellow while connecting or waiting to retry.
         Theme.StyleList(_connections, (row, column) =>
             column != 3 ? null : row.SubItems[3].Text == "Receiving data" ? Theme.SuccessText : Theme.WarningText);
         _connectionsFrame.BackColor = Theme.Border; // a 1px frame in theme colours around the list
-        _connectionsFrame.Height = LogicalToDeviceUnits(150);
+        // With a large Text size the list gives way first, so the window still fits the screen with the connections shown.
+        var screen = (Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen)?.WorkingArea.Height ?? int.MaxValue;
+        _connectionsFrame.Height = Math.Min(this.Em(150), Math.Max(LogicalToDeviceUnits(80), screen / 4));
         _connectionsFrame.Margin = new Padding(0, 0, 0, 6);
         _connectionsFrame.Controls.Add(_connections);
         grid.Controls.Add(_connectionsFrame);
@@ -128,7 +130,7 @@ internal sealed class ProgressForm : Form
         Controls.Add(grid);
         Controls.Add(header);
         Controls.Add(UiKit.ButtonRow(_close, _openFolder, _stop, _pause, _details));
-        MinimumSize = new Size(LogicalToDeviceUnits(580), 0);
+        MinimumSize = new Size(this.Em(580), 0);
 
         _timer.Tick += (_, _) => ShowState(_item);
         _timer.Start();
@@ -216,7 +218,7 @@ internal sealed class ProgressForm : Form
         }
         // The last column takes the width that is left (after any scrollbar), so there's no horizontal scrolling.
         var others = _connections.Columns.Cast<ColumnHeader>().Take(_connections.Columns.Count - 1).Sum(c => c.Width);
-        var last = Math.Max(LogicalToDeviceUnits(80), _connections.ClientSize.Width - others);
+        var last = Math.Max(this.Em(80), _connections.ClientSize.Width - others);
         if (_connections.Columns[^1].Width != last) _connections.Columns[^1].Width = last;
         _connections.EndUpdate();
     }

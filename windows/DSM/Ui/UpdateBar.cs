@@ -16,7 +16,7 @@ internal sealed class UpdateBar : Panel
         Visible = false;
         BackColor = Theme.Chrome;
         Padding = new Padding(14, 7, 12, 7);
-        Height = LogicalToDeviceUnits(46);
+        Height = this.Em(46);
         _icon.Size = new Size(LogicalToDeviceUnits(22), LogicalToDeviceUnits(22));
 
         _install = UiKit.Button("&Install update", (_, _) => InstallClicked?.Invoke(this, EventArgs.Empty));

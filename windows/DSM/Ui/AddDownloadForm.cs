@@ -12,7 +12,7 @@ internal sealed class AddDownloadForm : Form
     private readonly TextBox _name = new();
     private readonly TextBox _folder = new();
     private readonly ComboBox _category = new() { DropDownStyle = ComboBoxStyle.DropDownList };
-    private readonly NumericUpDown _connections = new() { Minimum = 1, Maximum = 32, Width = 60 };
+    private readonly NumericUpDown _connections = new() { Minimum = 1, Maximum = 32, Width = UiKit.Em(60) };
     private readonly Label _info = UiKit.Caption("", muted: true, data: true);
     private readonly Label _space = UiKit.Caption("", muted: true, data: true);    // "Not enough free space" under the link's details
     private readonly Label _nameNote = UiKit.Caption("", muted: true, data: true); // "This file is a program" under the name
@@ -34,7 +34,7 @@ internal sealed class AddDownloadForm : Form
         UiKit.Dialog(this, "New download");
         Icon = icon;
 
-        var width = LogicalToDeviceUnits(460);
+        var width = this.Em(460);
         _url.Width = width;
         _name.Width = width;
         _info.MaximumSize = new Size(width, 0); // a long error wraps instead of widening the dialog
@@ -43,8 +43,9 @@ internal sealed class AddDownloadForm : Form
         _space.Visible = false;
         _nameNote.MaximumSize = new Size(width, 0);
         _nameNote.Visible = false;
-        _folder.Width = width - LogicalToDeviceUnits(100);
+        _folder.Width = width - this.Em(100);
         _category.Items.AddRange(Categories.All);
+        if (UiKit.TextScale > 1) _category.Width = this.Em(121); // its usual width, grown with the text so "Documents" still fits
         _connections.Value = Math.Clamp(prefill.Connections ?? settings.DefaultConnections, 1, 32);
         _icon.Size = new Size(LogicalToDeviceUnits(40), LogicalToDeviceUnits(40));
         _icon.Image = Glyphs.Render(Glyphs.Download, LogicalToDeviceUnits(32), Glyphs.Accent);

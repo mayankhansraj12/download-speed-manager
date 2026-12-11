@@ -1,8 +1,30 @@
+using System.Runtime.InteropServices;
+
 namespace Dsm.Ui;
 
 /// <summary>Small helpers for code-built dialogs that size themselves (DPI-safe).</summary>
-internal static class UiKit
+internal static partial class UiKit
 {
+    private static float? s_systemScale;
+
+    /// <summary>
+    /// How much larger than its 9 points the app's text is: 1 at Windows' default Text size, 1.5 at 150%. Windows' Text size
+    /// setting arrives here: Windows Forms applies it to the default font by itself.
+    /// </summary>
+    public static float TextScale => Control.DefaultFont.SizeInPoints / 9f;
+
+    /// <summary>
+    /// Device pixels for something that holds text (a column, a row, a field): it grows with the screen's scale and with the
+    /// text size. Icons, lines and gaps keep LogicalToDeviceUnits. Nothing changes at the default text size.
+    /// </summary>
+    public static int Em(this Control control, int logical) => control.LogicalToDeviceUnits((int)Math.Round(logical * TextScale));
+
+    /// <summary>The same for a size set before there is a control to ask (a field initialiser): at the system's scale.</summary>
+    public static int Em(int logical) => (int)Math.Round((int)Math.Round(logical * TextScale) * (s_systemScale ??= GetDpiForSystem() / 96f));
+
+    [LibraryImport("user32.dll")]
+    private static partial uint GetDpiForSystem();
+
     public static TableLayoutPanel Grid(params float[] columnPercents)
     {
         var grid = new TableLayoutPanel
@@ -40,7 +62,7 @@ internal static class UiKit
             Text = text,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            MinimumSize = new Size(92, 30),
+            MinimumSize = new Size(Em(92), Em(30)),
             Padding = new Padding(10, 1, 10, 1),
             Margin = new Padding(6, 0, 0, 0),
             UseVisualStyleBackColor = true,
@@ -77,6 +99,8 @@ internal static class UiKit
         form.AutoSize = true;
         form.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         form.StartPosition = FormStartPosition.CenterScreen;
+        // With a large Windows Text size a dialog could outgrow the screen: it stops at the screen's edge.
+        form.MaximumSize = (Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen)?.WorkingArea.Size ?? Size.Empty;
         Theme.Apply(form);
         form.ShowInTaskbar = true;
     }

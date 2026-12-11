@@ -212,7 +212,7 @@ internal sealed partial class SmoothListView : ListView
         var area = new Rectangle(0, top, ClientSize.Width, ClientSize.Height - top);
         var textWidth = Math.Min(area.Width - LogicalToDeviceUnits(32), LogicalToDeviceUnits(400));
         if (textWidth <= 0 || area.Height <= 0) return;
-        _titleFont ??= new Font(Font.FontFamily, 11f, FontStyle.Bold);
+        _titleFont ??= new Font(Font.FontFamily, 11f * UiKit.TextScale, FontStyle.Bold);
         const TextFormatFlags Flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
         var icon = Glyphs.Render(empty.Glyph, LogicalToDeviceUnits(40), Theme.HighContrast ? Theme.Text : Theme.Blend(Theme.Window, Theme.Muted, 0.75f));
         var gap = LogicalToDeviceUnits(10);

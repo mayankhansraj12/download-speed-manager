@@ -17,7 +17,7 @@ internal sealed class OptionsForm : Form
     private readonly CheckBox _completed = Check("Show a &dialog when a download finishes");
     private readonly CheckBox _tray = Check("Keep &running in the notification area when the window is closed");
     private readonly CheckBox _keepAwake = Check("Keep the PC &awake while downloads are running");
-    private readonly ComboBox _theme = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
+    private readonly ComboBox _theme = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = UiKit.Em(140) };
     private readonly NumericUpDown _connections = Number(1, 32);
     private readonly NumericUpDown _concurrent = Number(1, 16);
     private readonly NumericUpDown _limit = Number(0, 1_000_000);
@@ -30,7 +30,7 @@ internal sealed class OptionsForm : Form
     private readonly CheckBox _checkUpdates = Check("Check for &updates automatically");
     private readonly CheckBox _autoInstall = Check("&Install updates without asking when no downloads are running");
     private static readonly (string Text, int Hours)[] Intervals = [("Every hour", 1), ("Every 6 hours", 6), ("Every day", 24)];
-    private readonly ComboBox _interval = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
+    private readonly ComboBox _interval = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = UiKit.Em(140) };
     private readonly Label _updateStatus = Note("");
     private readonly FlowLayoutPanel _browserStatus = new()
     {
@@ -46,12 +46,14 @@ internal sealed class OptionsForm : Form
         UiKit.Dialog(this, "Options");
         Icon = shell.AppIcon;
         AutoSize = false; // the page area fills the window, so it can't size itself
-        ClientSize = new Size(LogicalToDeviceUnits(700), LogicalToDeviceUnits(400));
+        // Grows with Windows' Text size, but never past the screen: the page then scrolls.
+        var room = (Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen)?.WorkingArea.Size ?? new Size(int.MaxValue, int.MaxValue);
+        ClientSize = new Size(Math.Min(this.Em(700), room.Width - LogicalToDeviceUnits(40)), Math.Min(this.Em(400), room.Height - LogicalToDeviceUnits(80)));
 
         var nav = new FlowLayoutPanel
         {
             Dock = DockStyle.Left,
-            Width = LogicalToDeviceUnits(172),
+            Width = this.Em(172),
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
             BackColor = Theme.Sidebar,
@@ -60,7 +62,7 @@ internal sealed class OptionsForm : Form
             AccessibleRole = AccessibleRole.PageTabList,
         };
         _theme.Items.AddRange(Themes);
-        _folder.Width = LogicalToDeviceUnits(330);
+        _folder.Width = this.Em(330);
         _folder.Margin = new Padding(0, 4, 0, 0); // centred on the taller button
         var folderRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 4), AccessibleName = "" };
         _folder.AccessibleName = "Download folder";
@@ -211,7 +213,7 @@ internal sealed class OptionsForm : Form
             ImageAlign = ContentAlignment.MiddleLeft,
             TextImageRelation = TextImageRelation.ImageBeforeText,
             Image = Glyphs.Render(glyph, LogicalToDeviceUnits(16)),
-            Size = new Size(LogicalToDeviceUnits(154), LogicalToDeviceUnits(34)),
+            Size = new Size(this.Em(154), this.Em(34)),
             Margin = new Padding(0, 0, 0, 2),
             Padding = new Padding(8, 0, 0, 0),
             ForeColor = Theme.Text,
@@ -268,14 +270,14 @@ internal sealed class OptionsForm : Form
 
     private static CheckBox Check(string text) => new() { Text = text, AutoSize = true, Margin = new Padding(0, 4, 0, 4) };
 
-    private static NumericUpDown Number(int min, int max) => new() { Minimum = min, Maximum = max, Width = 90 };
+    private static NumericUpDown Number(int min, int max) => new() { Minimum = min, Maximum = max, Width = UiKit.Em(90) };
 
     private static Label Note(string text) => new()
     {
         Text = text,
         UseMnemonic = false, // notes can carry an error or a path
         AutoSize = true,
-        MaximumSize = new Size(470, 0),
+        MaximumSize = new Size(UiKit.Em(470), 0),
         ForeColor = Theme.Muted,
         Margin = new Padding(0, 10, 0, 6),
     };
@@ -289,7 +291,7 @@ internal sealed class OptionsForm : Form
     {
         var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 2), AccessibleName = "" };
         var label = UiKit.Caption(caption);
-        label.MinimumSize = new Size(260, 0);
+        label.MinimumSize = new Size(UiKit.Em(260), 0);
         row.Controls.AddRange([label, field]);
         return row;
     }

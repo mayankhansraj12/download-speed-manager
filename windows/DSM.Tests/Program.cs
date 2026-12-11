@@ -126,6 +126,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a contrast theme draws with the system's colours only", ContrastTheme),
     ("no colour outside the palette", NoColourOutsideThePalette),
     ("a contrast switch builds the main window again", ContrastSwitchRebuilds),
+    ("sizes that hold text follow the font", TextSizes),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -3112,3 +3113,24 @@ static Task ContrastSwitchRebuilds() => OnUi(async (shell, queue, _) =>
         Theme.Use(false);
     }
 }, SampleList());
+
+/// <summary>
+/// Windows' Text size reaches the app as a larger default font; sizes that hold text follow it. The default font can't be
+/// changed inside this process (it is fixed once a window exists), so this pins the 100 % case and the arithmetic; the
+/// debug capture with DSM_CAPTURE_TEXT=150 shows the rest.
+/// </summary>
+static Task TextSizes()
+{
+    Check(Math.Abs(UiKit.TextScale - Control.DefaultFont.SizeInPoints / 9f) < 0.001f, $"text scale {UiKit.TextScale}");
+    using var control = new Control();
+    if (UiKit.TextScale == 1f)
+    {
+        Check(control.Em(100) == control.LogicalToDeviceUnits(100), $"Em(100) is {control.Em(100)} at the default text size");
+        Check(UiKit.Em(100) == control.LogicalToDeviceUnits(100), $"UiKit.Em(100) is {UiKit.Em(100)} at the default text size");
+    }
+    else
+    {
+        Check(control.Em(100) > control.LogicalToDeviceUnits(100), "a larger text size doesn't widen what holds text");
+    }
+    return Task.CompletedTask;
+}

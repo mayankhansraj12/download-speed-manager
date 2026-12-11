@@ -10,7 +10,7 @@ import {
   nameRisk, probe, request, sameValidators, sanitizeFileName,
 } from "./http-client.js";
 import { Throttle, sleep } from "./throttle.js";
-import { fileStamp, fromSaved, hashFile } from "./checksum.js";
+import { digestOf, fileStamp, fromHeaders, fromSaved, hashFile } from "./checksum.js";
 import {
   insertSegment, isDone, planSegments, receivedBytes, serializeSegments, splitForHelper, validSegments,
 } from "./segments.js";
@@ -332,6 +332,13 @@ export class Download extends EventEmitter {
     this.emit("details", this);
   }
 
+  /** What a server's reply says the file should hash to. Never replaces a value from a more trusted source. */
+  #adopt(checksum, from, where) {
+    const rank = { you: 0, site: 1, server: 2 };
+    if (!checksum || (this.expected && rank[this.expectedFrom] <= rank[from])) return;
+    [this.expected, this.expectedFrom, this.expectedWhere] = [checksum, from, where];
+  }
+
   /**
    * Hash the finished file (again) and compare it with what is expected; with nothing expected it works out the SHA-256.
    * One pass at a time: a second call joins the first. Resolves with the state afterwards.
@@ -395,8 +402,17 @@ export class Download extends EventEmitter {
     }
     this.#phase(true);
     try {
-      const [algorithm] = this.expected.split(":");
-      this.hashes = inline?.[algorithm] ? inline : await this.#hash(this.partPath, signal);
+      const [algorithm, hex] = this.expected.split(":");
+      const hashes = inline?.[algorithm] ? inline : await this.#hash(this.partPath, signal);
+      // A server that misreads the Digest header describes its reply (nothing, or the one byte that was asked for)
+      // instead of the file. Such a value says nothing about the file: forget it rather than call the file wrong.
+      if (this.expectedFrom !== "you" && hashes[algorithm] !== hex) {
+        const fh = await open(this.partPath, "r");
+        const first = Buffer.alloc(1);
+        const { bytesRead } = await fh.read(first, 0, 1, 0).finally(() => fh.close());
+        if (hex === digestOf(algorithm, Buffer.alloc(0)) || hex === digestOf(algorithm, first.subarray(0, bytesRead))) this.expected = this.expectedFrom = this.expectedWhere = null;
+      }
+      this.hashes = hashes;
       this.verifyNote = null;
       this.verify = this.#compare();
     } catch (err) {
@@ -657,6 +673,7 @@ export class Download extends EventEmitter {
       this.etag = info.etag;
       this.lastModified = info.lastModified;
       this.validator = info.etag && !info.etag.startsWith("W/") ? info.etag : info.lastModified;
+      this.#adopt(info.digest, info.digestFrom, info.digestWhere);
       await mkdir(this.dir, { recursive: true });
 
       let fh;
@@ -981,6 +998,7 @@ export class Download extends EventEmitter {
         const res = await request(this.url, { headers: this.headers, signal });
         try {
           if ((res.statusCode ?? 0) >= 400) throw new HttpError(res.statusCode, res.finalUrl);
+          this.#adopt(fromHeaders(res.headers, res.statusCode === 200), "server", new URL(res.finalUrl).hostname);
           // This transfer always starts at zero, so its own reply is the truth: adopt a size that changed since the probe.
           const length = res.headers["content-length"];
           if (length !== undefined && Number(length) !== this.size) this.size = Number(length);

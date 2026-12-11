@@ -51,7 +51,7 @@ async function serve(
   body,
   {
     delayFor = () => 0, stallFor = () => false, faultFor = () => "none", disposition = 'attachment; filename="test file.bin"', accepts = () => true,
-    location = () => "/file", etag: fileTag = '"v1"', lastModified, holdFor = () => null,
+    location = () => "/file", etag: fileTag = '"v1"', lastModified, holdFor = () => null, extra = () => ({}),
   } = {},
 ) {
   const stats = { open: 0, maxOpen: 0, bytes: 0, requests: 0, faults: 0, accepted: 0, log: [] };
@@ -82,7 +82,7 @@ async function serve(
       return res.end();
     }
     if (req.url === "/redirect") {
-      res.writeHead(302, { location: location() });
+      res.writeHead(302, { location: location(), ...extra(request) });
       return res.end();
     }
     if (portal) {
@@ -102,6 +102,7 @@ async function serve(
     const headers = {
       "content-type": "application/octet-stream",
       "content-disposition": disposition,
+      ...extra(request),
     };
     if (etag) headers.etag = etag;
     if (lastModified) headers["last-modified"] = lastModified;
@@ -1783,5 +1784,53 @@ test("one connection hashes the file as it writes it; a resumed download is chec
     });
   } finally {
     await srv.close();
+  }
+});
+
+test("a server's digest headers are used, and never against the user's own value", async () => {
+  const body = randomBytes(2 * MB);
+  const right = createHash("sha256").update(body).digest("base64");
+  const wrong = createHash("sha256").update("another file").digest("base64");
+  const run = async (extra, { path = "/file", own } = {}) => {
+    const srv = await serve(body, { extra });
+    try {
+      let item;
+      await withTemp(async (dir) => {
+        item = new Download({ url: `${srv.base}${path}`, dir, connections: 4, ...(own ? { checksum: own, checksumFrom: "you" } : {}) });
+        await item.start();
+        assert.equal(item.status, "completed", item.error);
+      });
+      return item;
+    } finally {
+      await srv.close();
+    }
+  };
+  const good = await run(() => ({ "repr-digest": `sha-256=:${right}:` }));
+  assert.deepEqual([good.verify, good.expectedFrom, good.expectedWhere], ["verified", "server", "127.0.0.1"]);
+  assert.equal((await run(() => ({ digest: `SHA-256=${right}` }))).verify, "verified");
+  assert.equal((await run(() => ({ "repr-digest": `sha-256=:${wrong}:` }))).verify, "mismatch");
+  // A server that takes "Digest" to mean "of this reply": the probe's reply carries one byte.
+  const misread = await run((r) => ({ digest: `SHA-256=${createHash("sha256").update(body.subarray(r.start, (r.end ?? body.length - 1) + 1)).digest("base64")}` }));
+  assert.deepEqual([misread.verify, misread.expected], [null, null], "a digest of the reply is not held against the file");
+  const part = await run(() => ({ "content-md5": createHash("md5").update("x").digest("base64") }));
+  assert.equal(part.expected, null, "a header about one part's content is not used");
+  const whole = await run(() => ({ "content-md5": createHash("md5").update(body).digest("base64") }), { path: "/norange" });
+  assert.deepEqual([whole.verify, whole.expected.split(":")[0]], ["verified", "md5"]);
+  const own = await run(() => ({ "repr-digest": `sha-256=:${wrong}:` }), { own: `sha256:${sha(body)}` });
+  assert.deepEqual([own.verify, own.expectedFrom], ["verified", "you"]);
+
+  // The link's own site names the checksum and sends the download on to another server (Metalink/HTTP).
+  const mirror = await serve(body);
+  const site = await serve(body, { location: () => `${mirror.base}/file`, extra: () => ({ digest: `SHA-256=${right}` }) });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${site.base}/redirect`, dir, connections: 4 });
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.deepEqual([d.verify, d.expectedFrom, d.expectedWhere], ["verified", "site", "127.0.0.1"]);
+    });
+  } finally {
+    await site.close();
+    await mirror.close();
   }
 });

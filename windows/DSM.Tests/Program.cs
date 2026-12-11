@@ -174,6 +174,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the Scheduler page saves what it shows and refuses what it can't read", SchedulerPage),
     ("limits by time of day are listed in Options and change nothing before OK", LimitsInOptions),
     ("a download that waits for its start time says so, and Start at asks for the time", StartAtShown),
+    ("New download can schedule a download for a time", NewDownloadStartAt),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -3474,6 +3475,7 @@ static List<Form> AppWindows(Shell shell, DownloadQueue queue)
         new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.ExitApp, "All downloads have finished.", "A note.", 60),
         new CountdownForm(shell, WhenDone.Sleep, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.Hibernate, "All downloads have finished.", null, 60),
         new LimitRuleForm(shell, null), new StartAtForm(shell, [paused]),
+        new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe", StartAt: DateTime.Today.AddDays(1).AddHours(1)), shell.AppIcon),
     };
     windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
     return windows;
@@ -3645,7 +3647,9 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
     }
     Expect(shell.MainWindow, "Categories", "Downloads");
     Expect(new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon),
-        "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Download later", "Start download", "Cancel");
+        "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Download later", "Start download", "Cancel");
+    Expect(new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe", StartAt: DateTime.Today.AddDays(1).AddHours(1)), shell.AppIcon),
+        "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Start time", "Download later", "Schedule download", "Cancel");
     Expect(new ProgressForm(shell, queue.Find("a2")!),
         "Limit this download to", "Close this window when the download finishes", "Show connections", "Resume", "Stop");
     Expect(new ProgressForm(shell, queue.Find("a1")!),
@@ -5307,6 +5311,48 @@ static Task StartAtShown()
         form.Close();
     }, records);
 }
+
+static Task NewDownloadStartAt() => OnUi((shell, queue, _) =>
+{
+    var (said, heard) = (new List<string>(), Announcer.Heard);
+    Announcer.Heard = (text, _) => said.Add(text);
+    try
+    {
+        AddDownloadForm Open()
+        {
+            var form = new AddDownloadForm(shell.Settings, new AddRequest("http://127.0.0.1:9/files/tool.exe"), shell.AppIcon, shell);
+            ShowOffScreen(form);
+            return form;
+        }
+        Button Green(Form form) => AllControls(form).OfType<Button>().Single(b => b.Text is "&Start download" or "S&chedule download");
+
+        var form = Open();
+        var box = AllControls(form).OfType<CheckBox>().Single(c => c.Text == "Start &at");
+        var time = Only<TimeBox>(form);
+        Check(!box.Checked && !time.Enabled && Green(form).Text == "&Start download", "not scheduled until asked");
+        box.Checked = true;
+        Check(time.Enabled && Green(form).Text == "S&chedule download" && !string.IsNullOrEmpty(time.AccessibleDescription), Green(form).Text);
+        time.Text = "whenever";
+        Green(form).PerformClick();
+        Check(form.Result is null && said.SequenceEqual(["Type a time, for example 01:00."]), string.Join(" / ", said));
+        time.Text = "0215";
+        var next = Schedule.NextTime(new(2, 15), queue.Now);
+        Check(time.AccessibleDescription == (next.Date == queue.Now.Date ? "today" : $"tomorrow, {next:M}"), time.AccessibleDescription);
+        Green(form).PerformClick();
+        Check(form.Result is { StartNow: true } request && request.StartAt == next, $"{form.Result?.StartAt}");
+
+        // Download later leaves the row alone: the download waits for Resume or a scheduled start.
+        form = Open();
+        AllControls(form).OfType<CheckBox>().Single(c => c.Text == "Start &at").Checked = true;
+        AllControls(form).OfType<Button>().Single(b => b.Text == "Download &later").PerformClick();
+        Check(form.Result is { StartNow: false, StartAt: null }, $"{form.Result}");
+    }
+    finally
+    {
+        Announcer.Heard = heard;
+    }
+    return Task.CompletedTask;
+}, SampleList());
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

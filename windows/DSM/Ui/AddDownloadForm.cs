@@ -15,6 +15,10 @@ internal sealed class AddDownloadForm : Form
     private readonly TextBox _folder = new();
     private readonly ComboBox _category = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly NumericUpDown _connections = new() { Minimum = 1, Maximum = 32, Width = UiKit.Em(60) };
+    private readonly CheckBox _startAt = new() { Text = "Start &at", AutoSize = true, Margin = new Padding(0, 5, 6, 3) };
+    private readonly TimeBox _startTime = new() { AccessibleName = "Start time", Enabled = false };
+    private readonly Label _startDay = UiKit.Caption("", muted: true, data: true);
+    private readonly Button _start;
     private readonly Label _info = UiKit.Caption("", muted: true, data: true);
     private readonly Label _space = UiKit.Caption("", muted: true, data: true);    // "Not enough free space" under the link's details
     private readonly Label _nameNote = UiKit.Caption("", muted: true, data: true); // "This file is a program" under the name
@@ -89,9 +93,19 @@ internal sealed class AddDownloadForm : Form
         options.Controls.AddRange([_category, connectionsCaption, _connections]);
         grid.Controls.Add(options, 1, 5);
         grid.SetColumnSpan(options, 2);
+        // A time for this download to start by itself: it is added paused and waits for it.
+        var timed = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, WrapContents = false, AccessibleName = "" };
+        timed.Controls.AddRange([_startAt, _startTime, _startDay]);
+        grid.Controls.Add(timed, 1, 6);
+        grid.SetColumnSpan(timed, 2);
+        _startTime.Value = prefill.StartAt is { } at ? TimeOnly.FromDateTime(at) : new TimeOnly(1, 0);
+        _startAt.Checked = prefill.StartAt is not null;
 
-        var start = UiKit.Button("&Start download", (_, _) => Finish(startNow: true));
+        var start = _start = UiKit.Button("&Start download", (_, _) => Finish(startNow: true));
         Theme.Tint(start, ButtonRole.Go);
+        _startAt.CheckedChanged += (_, _) => ShowStartTime();
+        _startTime.TextChanged += (_, _) => ShowStartTime();
+        ShowStartTime();
         var later = UiKit.Button("Download &later", (_, _) => Finish(startNow: false));
         var cancel = UiKit.Button("Cancel", (_, _) => Close());
         Controls.Add(grid);
@@ -131,6 +145,22 @@ internal sealed class AddDownloadForm : Form
             _folderDebounce.Dispose();
             _tell.Dispose();
         };
+    }
+
+    /// <summary>Now on the wall clock: the queue's, so tests can set it.</summary>
+    private DateTime Now => _shell?.Queue.Now ?? DateTime.Now;
+
+    /// <summary>With "Start at" ticked the green button schedules instead of starting, and the day the time means is shown.</summary>
+    private void ShowStartTime()
+    {
+        _startTime.Enabled = _startAt.Checked;
+        var text = _startAt.Checked ? "S&chedule download" : "&Start download";
+        if (_start.Text != text) _start.Text = text;
+        var now = Now;
+        _startDay.Text = !_startAt.Checked ? ""
+            : _startTime.Value is { } time ? (Schedule.NextTime(time, now) is var at && at.Date == now.Date ? "today" : $"tomorrow, {at:M}")
+            : "Type a time, for example 01:00.";
+        _startTime.AccessibleDescription = _startDay.Text.Length > 0 ? _startDay.Text : null;
     }
 
     /// <summary>The request to add, set when the user presses Start download or Download later.</summary>
@@ -319,9 +349,20 @@ internal sealed class AddDownloadForm : Form
             _url.Focus();
             return;
         }
+        DateTime? startAt = null;
+        if (startNow && _startAt.Checked)
+        {
+            if (_startTime.Value is not { } time)
+            {
+                _startTime.Focus();
+                Announcer.Say(_startDay.Text, important: true);
+                return;
+            }
+            startAt = Schedule.NextTime(time, Now);
+        }
         var name = _name.Text.Trim();
         Result = new AddRequest(url, name.Length > 0 ? Http.Sanitize(name) : null, _folder.Text.Trim(),
-            (int)_connections.Value, _headers, startNow);
+            (int)_connections.Value, _headers, startNow, StartAt: startAt);
         DialogResult = DialogResult.OK;
         Close();
     }

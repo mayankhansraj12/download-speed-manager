@@ -49,7 +49,10 @@ internal sealed class RangeServer : IDisposable
     public Func<Request, Fault> FaultFor { get; init; } = _ => Fault.None; // misbehave on chosen requests
     public string Disposition { get; init; } = "attachment; filename=\"test file.bin\"";   // the header value sent with every file reply
     public Func<string, bool> Accepts { get; init; } = _ => true;   // gets the request head; false answers 403, probes included
+    public string? ETag { get; init; } = "\"v1\"";      // the ETag of every file reply; null sends none
+    public string? LastModified { get; init; }          // an HTTP date sent as Last-Modified; null sends none
     public Func<string> Location { get; init; } = () => "/file";   // where /redirect points: a path, or a whole address on another server
+    public Func<Request, Task>? HoldFor { get; init; }  // awaited before a reply's headers, so a test can act in the middle of a check
 
     public string BaseUrl => $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
     public int MaxServing => _maxServing;
@@ -213,7 +216,8 @@ internal sealed class RangeServer : IDisposable
             return true;
         }
 
-        var (body, etag) = _replacement is { } next && number > next.After ? (next.Body, next.ETag) : (_body, "\"v1\"");
+        var (body, etag) = _replacement is { } next && number > next.After ? (next.Body, next.ETag) : (_body, ETag);
+        if (HoldFor is { } hold) await hold(request);
 
         var serving = Interlocked.Increment(ref _serving);
         try
@@ -241,7 +245,7 @@ internal sealed class RangeServer : IDisposable
             // /norange ignores Range; so does a server answering If-Range for a version it no longer has.
             var noLength = path == "/nolength";
             var ranges = path != "/norange" && !noLength;
-            var honour = ranges && range is not null && fault != Fault.IgnoreRange && (ifRange is null || ifRange == etag);
+            var honour = ranges && range is not null && fault != Fault.IgnoreRange && (ifRange is null || ifRange == etag || ifRange == LastModified);
             long start = 0, end = body.Length - 1;
             var status = "200 OK";
             var extra = new StringBuilder();
@@ -257,7 +261,7 @@ internal sealed class RangeServer : IDisposable
             }
             await WriteAsync(stream,
                 $"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n" +
-                $"Content-Disposition: {Disposition}\r\nETag: {etag}\r\n{extra}" +
+                $"Content-Disposition: {Disposition}\r\n{(etag is null ? "" : $"ETag: {etag}\r\n")}{(LastModified is null ? "" : $"Last-Modified: {LastModified}\r\n")}{extra}" +
                 (noLength ? "Connection: close\r\n\r\n" : $"Content-Length: {end - start + 1}\r\n\r\n"));
             if (fault == Fault.Cut) return false; // the headers, then the connection closes: the reply ends early
             if (fault == Fault.HeadersOnly)

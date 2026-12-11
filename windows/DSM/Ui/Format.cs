@@ -66,9 +66,14 @@ internal static class Format
         {
             DownloadStatus.Queued => "Queued",
             DownloadStatus.Connecting => "Connecting…",
-            DownloadStatus.Downloading => d.Checking ? "Checking the file…" : "Downloading",
+            DownloadStatus.Downloading => d.Verifying ? Verifying(d) : d.Checking ? "Checking the file…" : "Downloading",
             DownloadStatus.Paused => d.StartAt is { } at ? $"Starts {Schedule.Describe(at, DateTime.Now)}" : "Paused", // only shown: no decision is made here
-            DownloadStatus.Completed => "Complete",
+            DownloadStatus.Completed => d.Verifying ? Verifying(d) : d.Verify switch
+            {
+                VerifyState.Verified => Vouched(d) ? "Complete, verified" : "Complete, intact",
+                VerifyState.Mismatch => "Checksum doesn't match",
+                _ => d.Expected is null ? "Complete" : "Complete, not verified",
+            },
             DownloadStatus.Error => "Error",
             DownloadStatus.Cancelled => "Cancelled",
             _ => d.Status.ToString(),
@@ -88,6 +93,42 @@ internal static class Format
     public static string Advice(DownloadItem d) =>
         d is { Status: DownloadStatus.Error, LinkExpired: true } && d.Error?.Contains("Refresh the address", StringComparison.Ordinal) != true
             ? "The link may have expired. Refresh the address to carry on with a new one." : "";
+
+    /// <summary>"Verifying… 42%", or "Looking for a checksum…" while a published one is searched for.</summary>
+    public static string Verifying(DownloadItem d) =>
+        d.LookingForChecksum ? "Looking for a checksum…" : d.VerifyFraction is double done ? $"Verifying… {done * 100:0}%" : "Verifying…";
+
+    /// <summary>What is known about a file and its checksum, as a sentence that says whose checksum it is. "" when none is expected.</summary>
+    public static string Checksum(DownloadItem d)
+    {
+        if (d.Expected is not { } expected) return "";
+        var whose = d.ExpectedFrom switch
+        {
+            ChecksumFrom.You => $"the {expected.Label} you gave",
+            ChecksumFrom.Site => $"the {expected.Label} that {d.ExpectedWhere} gave for it",
+            ChecksumFrom.Server => $"the {expected.Label} its server sent with it",
+            _ => $"the {expected.Label} published next to it ({FileOf(d.ExpectedWhere)})",
+        };
+        var old = expected.Legacy ? $" {expected.Label} is an old kind of checksum: a match shows the file arrived undamaged, not that nobody replaced it on purpose." : "";
+        return d.Verify switch
+        {
+            VerifyState.Verified => $"{(Vouched(d) ? "Verified" : "Intact")}: the file matches {whose}.{old}",
+            VerifyState.Mismatch => $"The file does not match {whose}. It may be damaged or incomplete, or it is a different file.",
+            VerifyState.Unknown => $"Not checked against {whose}. {d.VerifyNote}".TrimEnd(),
+            _ => d.Status == DownloadStatus.Completed ? $"Not checked yet against {whose}. {d.VerifyNote}".TrimEnd()
+                : $"It will be checked against {whose} when it has finished.",
+        };
+    }
+
+    /// <summary>"Verified" is kept for a strong checksum that came from somewhere else than the server that sent the file:
+    /// from the user, or from the link's own site when it sent the download on to a mirror. Everything else that matches
+    /// is "intact": the file arrived as its server has it.</summary>
+    public static bool Vouched(DownloadItem d) =>
+        d.Expected is { Legacy: false } && d.ExpectedFrom is ChecksumFrom.You or ChecksumFrom.Site && d.Verify == VerifyState.Verified;
+
+    /// <summary>"SHA256SUMS on example.org" for a checksum file's address.</summary>
+    private static string FileOf(string? address) =>
+        Uri.TryCreate(address, UriKind.Absolute, out var uri) ? $"{Uri.UnescapeDataString(uri.Segments[^1])} on {uri.Host}" : "a checksum file";
 
     public static string Date(DateTime? date) => date?.ToString("g") ?? "";
 

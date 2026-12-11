@@ -86,10 +86,16 @@ internal static partial class Theme
     };
 
     /// <summary>Bar and icon colour for a download: yellow while it waits for the network or the server.</summary>
-    public static Color ForStatus(DownloadItem d) => d.Waiting != WaitReason.None ? Warning : ForStatus(d.Status);
+    public static Color ForStatus(DownloadItem d) => d.Waiting != WaitReason.None ? Warning
+        : d.Status == DownloadStatus.Completed && d.Verify == VerifyState.Mismatch ? Danger
+        : ForStatus(d.Status);
 
     /// <summary>Text colour for a download: yellow while it waits for the network or the server.</summary>
-    public static Color TextForStatus(DownloadItem d) => d.Waiting != WaitReason.None ? WarningText : TextForStatus(d.Status);
+    public static Color TextForStatus(DownloadItem d) => d.Waiting != WaitReason.None ? WarningText
+        : d.Status != DownloadStatus.Completed ? TextForStatus(d.Status)
+        : d.Verify == VerifyState.Mismatch && !d.Verifying ? DangerText                                    // red: it is not the file it should be
+        : d.Verifying || (d.Expected is not null && d.Verify != VerifyState.Verified) ? WarningText        // yellow: not (yet) checked
+        : SuccessText;
 
     /// <summary>Text colour for a download state.</summary>
     public static Color TextForStatus(DownloadStatus status) => status switch

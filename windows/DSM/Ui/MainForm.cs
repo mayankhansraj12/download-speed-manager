@@ -533,6 +533,7 @@ internal sealed partial class MainForm : Form
         var tip = d.Status == DownloadStatus.Error ? $"{d.Error}\n{(Format.Advice(d) is { Length: > 0 } advice ? advice + "\n" : "")}{d.Url}"
             : d.Waiting != WaitReason.None && d.WaitingSince is { } since ? $"{Format.Status(d)} Since {since:t}. The download continues by itself.\n{d.Url}"
             : d.Url;
+        if (d.Status == DownloadStatus.Completed && Format.Checksum(d) is { Length: > 0 } checksum) tip = $"{checksum}\n{tip}";
         if (Http.DescribeRisk(d.DisplayName) is { } warning) tip = $"{warning}\n{tip}";
         if (row.ToolTipText != tip) row.ToolTipText = tip;
     }

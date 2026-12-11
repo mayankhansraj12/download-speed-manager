@@ -188,6 +188,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("MD5, SHA-1 and SHA-512 are checked, and the SHA-256 comes with them", VerifyOtherKinds),
     ("the checksum is compared before Windows checks the file", VerifyThenMark),
     ("a download made in two runs is checked as it is on disk", VerifyResumed),
+    ("a finished file is hashed and checked when asked", VerifyLater),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5692,6 +5693,7 @@ static async Task VerifyStopped()
             Check(d.Verify == VerifyState.Unknown && d.VerifyNote!.Contains("stopped") && d.Sha256 is null, $"{d.Verify}: {d.VerifyNote}");
             Check(Names(dir).SequenceEqual(["test file.bin"]), "files: " + string.Join(", ", Names(dir)));
             FileHasher.AfterBlock = null;
+            Check(await d.CheckNowAsync() == VerifyState.Verified && d.VerifyNote is null, "checked later, by hand");
 
             // Delete during the check: as with the security check, the download is finished and its file stays.
             entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -5736,6 +5738,11 @@ static async Task VerifyUnreadable()
             Check(held.Status == DownloadStatus.Completed && held.Error is null, $"a file that can't be read is still a finished download: {held.Status}");
             Check(held.Verify == VerifyState.Unknown && held.VerifyNote!.Contains("Another program"), $"{held.Verify}: {held.VerifyNote}");
             Check(Same(body, held.TargetPath!), "the file is there");
+
+            FileHasher.OpenFault = _ => throw new UnauthorizedAccessException("Access to the path is denied.");
+            Check(await held.CheckNowAsync() == VerifyState.Unknown && held.VerifyNote!.Contains("denied"), $"another reason is said as it is: {held.VerifyNote}");
+            FileHasher.OpenFault = null;
+            Check(await held.CheckNowAsync() == VerifyState.Verified, "and checked once it can be read");
         });
     }
     finally
@@ -5829,6 +5836,55 @@ static async Task VerifyResumed()
         Check(whole.Verify == VerifyState.Verified, $"a download made in two runs: {whole.Verify}");
         var damaged = await Run(dir, damage: true);
         Check(damaged.Verify == VerifyState.Mismatch, $"the check reads the disk, not the network: {damaged.Verify}");
+    });
+}
+
+static async Task VerifyLater()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    using var server = new RangeServer(body);
+    await WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var changes = 0;
+        d.DetailsChanged += _ => Interlocked.Increment(ref changes);
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && d.Verify == VerifyState.None && d.Sha256 is null, "nothing expected: nothing is read again");
+        Check(await d.CheckNowAsync() == VerifyState.None && d.Sha256 == Sha(body) && d.HashIsCurrent(), "asked for: the SHA-256 of a finished file");
+        Check(changes >= 2, "a check starting and ending is told");
+        d.Expect(new Checksum("sha256", Sha(body)));
+        Check(d.Verify == VerifyState.Verified, "a value given afterwards is compared with the hash that is known");
+
+        // The file changes on disk after it was checked.
+        File.AppendAllText(d.TargetPath!, "x");
+        Check(!d.HashIsCurrent(), "a changed file is noticed by its size or time");
+        d.Expect(new Checksum("sha256", Sha(body)));
+        Check(d.Verify == VerifyState.None && d.Sha256 is null, "a hash of the file as it was says nothing about the file as it is");
+        Check(await d.CheckNowAsync() == VerifyState.Mismatch, "checked again, it no longer matches");
+
+        // Stopping a check keeps what was known before.
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        FileHasher.AfterBlock = (_, _) =>
+        {
+            entered.TrySetResult();
+            Thread.Sleep(200);
+        };
+        try
+        {
+            var check = d.CheckNowAsync();
+            Check(ReferenceEquals(check, d.CheckNowAsync()), "a second request joins the first");
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Check(d.Verifying && d.Status == DownloadStatus.Completed, "a check of a finished file leaves it finished");
+            d.StopChecking();
+            Check(await check == VerifyState.Mismatch && !d.Verifying, "stopped: the last result stands");
+        }
+        finally { FileHasher.AfterBlock = null; }
+
+        File.Delete(d.TargetPath!);
+        Check(await d.CheckNowAsync() == VerifyState.Unknown && d.VerifyNote!.Contains("no longer"), $"a file that is gone: {d.VerifyNote}");
+
+        var paused = New(server.BaseUrl + "/file", dir, 4);
+        Check(await paused.CheckNowAsync() == VerifyState.None && !paused.Verifying, "a download that hasn't finished has nothing to check");
     });
 }
 

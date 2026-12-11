@@ -67,6 +67,7 @@ function toAddOptions(body) {
     dir: typeof body.dir === "string" ? body.dir : undefined,
     connections: body.connections,
     speedLimit: body.speedLimit,
+    checksum: typeof body.checksum === "string" ? body.checksum : undefined,
     start: body.start !== false,
     headers: { ...(body.headers ?? {}), cookie: body.cookies, referer: body.referrer, "user-agent": body.userAgent },
   };
@@ -156,7 +157,7 @@ export async function startServer({
       return;
     }
 
-    const match = /^\/api\/downloads\/([\w-]+)(?:\/(pause|resume|cancel|address|restart))?$/.exec(pathname);
+    const match = /^\/api\/downloads\/([\w-]+)(?:\/(pause|resume|cancel|address|restart|verify))?$/.exec(pathname);
     if (match) {
       const [, id, action] = match;
       if (req.method === "POST" && action === "address") {
@@ -179,6 +180,7 @@ export async function startServer({
         await manager.cancel(id);
         return send(res, 200, manager.get(id).toJSON());
       }
+      if (req.method === "POST" && action === "verify") return send(res, 202, manager.verify(id).toJSON());
       if (req.method === "PATCH" && !action) return send(res, 200, (await manager.configure(id, await readJson(req))).toJSON());
       if (req.method === "DELETE" && !action) {
         await manager.remove(id, { deleteFile: searchParams.get("deleteFile") === "1" });

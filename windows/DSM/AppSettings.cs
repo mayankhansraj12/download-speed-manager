@@ -1,3 +1,4 @@
+using Dsm.Engine;
 using Dsm.Platform;
 
 namespace Dsm;
@@ -23,6 +24,10 @@ public sealed class AppSettings
     public bool AutoInstallUpdates { get; set; } // install without asking when no downloads are running
     public int UpdateCheckHours { get; set; } = 6; // how often to check: 1, 6 or 24
     public DateTime? LastUpdateCheck { get; set; }
+
+    /// <summary>Start and stop times, speed limits by time of day, and what to do afterwards.</summary>
+    public ScheduleSettings Schedule { get => _schedule; set => _schedule = value ?? new(); } // "schedule": null in the file is an empty one
+    private ScheduleSettings _schedule = new();
 
     /// <summary>
     /// No box in Options: "PerMonitorV2" makes text sharp on a second screen with another scale, and is still being tried

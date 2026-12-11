@@ -67,6 +67,7 @@ public sealed partial class DownloadItem
     private Action? _replan;                     // guarded by _sync: set while the segmented transfer runs
     private long _ownBytes;                      // guarded by _sync: written over the own route in this run
     private string? _lanesWhy;                   // guarded by _sync: why no extra network is used, when one was wanted
+    private string? _ownName;                    // guarded by _sync: the adapter Windows' own route uses, when that is known
 
     /// <summary>This download uses the route Windows chooses and nothing else, whatever Options says.</summary>
     public bool OneNetwork { get; private set; }
@@ -85,6 +86,23 @@ public sealed partial class DownloadItem
         replan?.Invoke();
     }
 
+    /// <summary>What the own route is called while Windows' choice of adapter is not known.</summary>
+    public const string OwnRouteName = "Windows' own route";
+
+    /// <summary>How many networks carry this download right now: the own route and every extra one in use.</summary>
+    public int Networks
+    {
+        get
+        {
+            lock (_sync)
+            {
+                var count = 1;
+                foreach (var lane in _lanes) if (lane.State == LaneState.Active) count++;
+                return count;
+            }
+        }
+    }
+
     /// <summary>Why no extra network is used although Options asks for it; null when one is, or none was wanted.</summary>
     public string? NetworksNote { get { lock (_sync) return _lanesWhy; } }
 
@@ -93,7 +111,9 @@ public sealed partial class DownloadItem
     {
         lock (_sync)
         {
-            var list = new List<LaneInfo> { new("Windows' own route", true, false, LaneState.Active, null, ActiveOn(null), 0, _ownBytes) };
+            var others = 0.0;
+            foreach (var lane in _lanes) if (lane.State == LaneState.Active) others += lane.Speed;
+            var list = new List<LaneInfo> { new(_ownName ?? OwnRouteName, true, false, LaneState.Active, null, ActiveOn(null), Math.Max(0, Speed - others), _ownBytes) };
             foreach (var lane in _lanes)
                 list.Add(new LaneInfo(lane.Link.Name, false, lane.Link.Metered, lane.State, lane.Reason, ActiveOn(lane), lane.Speed, lane.Bytes));
             return [.. list];
@@ -172,7 +192,7 @@ public sealed partial class DownloadItem
             // With little left a new network is not worth its check. One that is in use already stays in use.
             var add = left >= LaneMinBytes;
             IReadOnlyList<NetLink> links = [];
-            string? why = one ? "this download was told to use one network" : null;
+            string? why = one ? "this download was told to use one network" : null, own = null;
             if (!one && (add || any) && (NetLinks.Enabled || NetLinks.Override is not null))
             {
                 IPAddress? server = null;
@@ -185,13 +205,14 @@ public sealed partial class DownloadItem
                     }
                     catch (SocketException) { /* no name, no extra network: the own route reports it */ }
                 }
-                (links, why, _) = NetLinks.ExtraFor(url, server, _limiter.Rate > 0 || _global is { Rate: > 0 });
+                (links, why, own) = NetLinks.ExtraFor(url, server, _limiter.Rate > 0 || _global is { Rate: > 0 });
             }
             var close = new List<Lane>();
             var start = new List<Lane>();
             lock (_sync)
             {
                 _lanesWhy = why;
+                _ownName = own;
                 WakeLanes(); // something about the networks changed: a lane that rests is worth another look
                 foreach (var lane in _lanes)
                     if (lane.State != LaneState.Gone && !links.Any(l => l.Key == lane.Link.Key)) close.Add(lane);

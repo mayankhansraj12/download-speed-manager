@@ -260,8 +260,9 @@ public static partial class Http
     /// a hop leaves that site they are dropped for good.</summary>
     public static async Task<(HttpResponseMessage Response, Uri FinalUri)> GetAsync(Uri url,
         IReadOnlyDictionary<string, string> headers, long? from, long? to, string? ifRange, CancellationToken ct, Uri? credentialsFor = null,
-        Action<Uri, HttpResponseMessage>? onRedirect = null)
+        Action<Uri, HttpResponseMessage>? onRedirect = null, NetLink? via = null)
     {
+        var client = ClientFor(via); // every hop of a redirect leaves through the same network
         var uri = url;
         var firstAuthority = (credentialsFor ?? url).GetLeftPart(UriPartial.Authority);
         var sendCredentials = url.GetLeftPart(UriPartial.Authority) == firstAuthority;
@@ -282,7 +283,7 @@ public static partial class Http
             if (from is not null) h.Range = new RangeHeaderValue(from, to);
             if (ifRange is not null) h.TryAddWithoutValidation("If-Range", ifRange);
 
-            var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
             var code = (int)response.StatusCode;
             if (code is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
             {
@@ -347,9 +348,9 @@ public static partial class Http
     /// <summary>Exactly <paramref name="length"/> bytes from <paramref name="from"/> of a file of <paramref name="size"/> bytes.
     /// The reply is checked like a segment's (<see cref="CheckRange"/>); a reply that ends early is a failure worth another try.</summary>
     public static async Task<byte[]> ReadRangeAsync(Uri url, IReadOnlyDictionary<string, string> headers, long from, int length, long size,
-        string? ifRange, string? etag, string? lastModified, CancellationToken ct)
+        string? ifRange, string? etag, string? lastModified, CancellationToken ct, NetLink? via = null)
     {
-        var (response, finalUri) = await GetAsync(url, headers, from, from + length - 1, ifRange, ct);
+        var (response, finalUri) = await GetAsync(url, headers, from, from + length - 1, ifRange, ct, via: via);
         using (response)
         {
             var code = (int)response.StatusCode;
@@ -368,7 +369,7 @@ public static partial class Http
     }
 
     /// <summary>Discover size, range support, validators and a file name without downloading the body.</summary>
-    public static async Task<ProbeResult> ProbeAsync(Uri url, IReadOnlyDictionary<string, string> headers, CancellationToken ct)
+    public static async Task<ProbeResult> ProbeAsync(Uri url, IReadOnlyDictionary<string, string> headers, CancellationToken ct, NetLink? via = null)
     {
         Checksum? onTheWay = null;
         string? site = null, siteAt = null;
@@ -376,7 +377,7 @@ public static partial class Http
         {
             // The first site that names a checksum on the way counts: it is the one the link belongs to.
             if (onTheWay is null && Checksums.FromHeaders(reply, whole: false) is { } sum) (onTheWay, site, siteAt) = (sum, from.Host, from.Authority);
-        });
+        }, via: via);
         using (response)
         {
             var code = (int)response.StatusCode;

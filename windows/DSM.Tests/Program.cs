@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -19,6 +20,7 @@ using Dsm.Updates;
 
 const int MB = 1024 * 1024;
 const int KB = 1024;
+const string Own = "127.0.0.1", NetA = "127.0.0.2", NetB = "127.0.0.3";
 
 // The tests never write the registry or the real data folders; this makes sure a mistake can't either.
 AppPaths.Isolated = true;
@@ -132,6 +134,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
+    ("a connection pinned to a network leaves from its address, and never borrows another network's", PinnedConnections),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
@@ -3313,6 +3316,60 @@ static async Task RedirectTargetExpires()
                 Check(asked <= 2 + watch.ElapsedMilliseconds / d.RecoverMs, $"not renewed: the address was asked {asked} times in {watch.ElapsedMilliseconds} ms");
             }
         });
+    }
+}
+
+// ---- Several networks (1.9.0) -------------------------------------------------------------------
+// Fake networks: on Windows a socket may bind any address in 127.0.0.0/8, and the server sees it as the client's address.
+// The download's own route to 127.0.0.1 is 127.0.0.1.
+
+static NetLink Fake(string name, string address, bool metered = false) =>
+    new("test-" + name, name, NetworkInterface.LoopbackInterfaceIndex, IPAddress.Parse(address), metered);
+
+static async Task PinnedConnections()
+{
+    var body = RandomNumberGenerator.GetBytes(64 * KB);
+    using var server = new RangeServer(body);
+    var a = Fake("A", NetA);
+    var b = Fake("B", NetB);
+    var url = new Uri(server.BaseUrl + "/file");
+    var none = new Dictionary<string, string>();
+    try
+    {
+        foreach (var (via, expect) in new (NetLink?, string)[] { (a, NetA), (null, Own), (b, NetB), (a, NetA), (null, Own), (b, NetB) })
+        {
+            var bytes = await Http.ReadRangeAsync(url, none, 0, 1024, body.Length, null, "\"v1\"", null, default, via: via);
+            Check(bytes.AsSpan().SequenceEqual(body.AsSpan(0, 1024)), "the bytes differ");
+            Check(server.Log.Last().Remote == expect, $"a request for {via?.Name ?? "the own route"} came from {server.Log.Last().Remote}");
+        }
+        Check(server.Accepted == 3, $"{server.Accepted} connections for three networks: each keeps its own and uses it again");
+
+        var (response, _) = await Http.GetAsync(new Uri(server.BaseUrl + "/redirect"), none, 0, 0, null, default, via: b);
+        response.Dispose();
+        Check(server.Log.TakeLast(2).All(r => r.Remote == NetB), "a redirect was followed over another network");
+
+        // An address no adapter of this PC has: refused at once, as the network's trouble and not the server's.
+        var gone = Fake("Gone", "192.0.2.1");
+        var watch = Stopwatch.StartNew();
+        Exception? caught = null;
+        try { await Http.ProbeAsync(url, none, default, via: gone); }
+        catch (Exception ex) { caught = ex; }
+        Check(Http.FindNetLinkError(caught) is not null, $"expected the network's error, got {caught}");
+        Check(watch.ElapsedMilliseconds < 1000, $"took {watch.ElapsedMilliseconds} ms");
+        Check(Http.Describe(caught!).StartsWith("Gone can't be used", StringComparison.Ordinal), Http.Describe(caught!));
+        Http.Retire(gone);
+
+        // A network that went away takes its idle connections with it; the others keep theirs.
+        var before = server.Accepted;
+        Http.Retire(a);
+        await Http.ProbeAsync(url, none, default, via: a);
+        await Http.ProbeAsync(url, none, default, via: b);
+        Check(server.Accepted == before + 1, $"{server.Accepted - before} new connections after one network was retired");
+    }
+    finally
+    {
+        Http.Retire(a);
+        Http.Retire(b);
     }
 }
 

@@ -168,6 +168,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a run cut short by a restart of Windows continues; one ended by Exit does not", SchedulerRunSurvivesRestart),
     ("the scheduler asks to wake the PC for its next start, and only then", SchedulerWakes),
     ("the countdown: Cancel by default, and never after a sleep", CountdownRules),
+    ("after the downloads: asked, counted down, done or cancelled", WhenDoneFlow),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4973,6 +4974,73 @@ static Task CountdownRules() => OnUi((shell, _, _) =>
     }
     return Task.CompletedTask;
 }, SampleList());
+
+static Task WhenDoneFlow()
+{
+    var server = new RangeServer(RandomNumberGenerator.GetBytes(MB)) { DelayFor = _ => 10 };
+    return OnUi(async (shell, queue, _) =>
+    {
+        var (apply, users, can, battery, seconds, noticed, heard) = (PowerActions.Apply, PowerActions.OtherUsersOverride, PowerActions.CanOverride, PowerActions.BatteryOverride, Shell.CountdownSeconds, Shell.Noticed, Announcer.Heard);
+        var done = new List<WhenDone>();
+        var notices = new List<string>();
+        var said = new List<string>();
+        PowerActions.Apply = action => { lock (done) done.Add(action); return true; };
+        PowerActions.CanOverride = () => (true, true);
+        PowerActions.BatteryOverride = () => (false, 100);
+        Shell.Noticed = (title, text) => notices.Add($"{title}: {text}");
+        Announcer.Heard = (text, _) => said.Add(text);
+        var n = 0;
+        async Task Download()
+        {
+            var item = queue.Add(new AddRequest(server.BaseUrl + $"/file?f={++n}", FileName: $"flow{n}.bin"));
+            await WaitUntil(() => item.Status == DownloadStatus.Completed, "the download", seconds: 20);
+        }
+        try
+        {
+            // Someone else is signed in: no countdown, nothing done, and it is said why.
+            PowerActions.OtherUsersOverride = () => 1;
+            shell.Scheduler.Armed = WhenDone.Hibernate;
+            await Download();
+            await WaitUntil(() => notices.Any(t => t.StartsWith("Schedule: All downloads have finished. Someone else is signed in", StringComparison.Ordinal)), "the refusal", seconds: 5);
+            Check(shell.Countdown is null && done.Count == 0, "counted down with someone else signed in");
+
+            // Alone: the countdown, and at its end the action.
+            PowerActions.OtherUsersOverride = () => 0;
+            Shell.CountdownSeconds = 1;
+            shell.Scheduler.Armed = WhenDone.Hibernate;
+            await Download();
+            await WaitUntil(() => { lock (done) return done.Count > 0; }, "the action", seconds: 8);
+            Check(done.SequenceEqual([WhenDone.Hibernate]) && shell.Countdown is null && !shell.IsExiting, string.Join(", ", done));
+            Check(shell.Scheduler.Armed == WhenDone.Nothing, "the choice is for one time");
+            Check(File.Exists(Path.Combine(AppPaths.DataDir, "downloads.json")), "the list was not saved before the action");
+
+            // Cancelled: nothing happens, and that is said.
+            Shell.CountdownSeconds = 60;
+            shell.Scheduler.Armed = WhenDone.Sleep;
+            await Download();
+            await WaitUntil(() => shell.Countdown is not null, "the countdown", seconds: 5);
+            var countdown = shell.Countdown!;
+            Check(countdown.Text.StartsWith("Going to sleep in ", StringComparison.Ordinal), countdown.Text);
+            ShowOffScreen(countdown);
+            AllControls(countdown).OfType<Button>().Single(b => b.Text == "Cancel").PerformClick();
+            await Task.Delay(300);
+            Check(done.Count == 1 && shell.Countdown is null && said.Contains("Cancelled. The PC stays on."), string.Join(" / ", said));
+
+            // Sleep on a low battery becomes hibernate, and the countdown says so.
+            PowerActions.BatteryOverride = () => (true, 8);
+            Shell.CountdownSeconds = 1;
+            shell.Scheduler.Armed = WhenDone.Sleep;
+            await Download();
+            await WaitUntil(() => { lock (done) return done.Count > 1; }, "the second action", seconds: 8);
+            Check(done[1] == WhenDone.Hibernate, done[1].ToString());
+        }
+        finally
+        {
+            (PowerActions.Apply, PowerActions.OtherUsersOverride, PowerActions.CanOverride, PowerActions.BatteryOverride, Shell.CountdownSeconds, Shell.Noticed, Announcer.Heard) = (apply, users, can, battery, seconds, noticed, heard);
+            server.Dispose();
+        }
+    });
+}
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

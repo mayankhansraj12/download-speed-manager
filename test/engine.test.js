@@ -1602,6 +1602,16 @@ test("the command line continues with a new link, or restarts, when asked", asyn
   }
 });
 
+test("the command line prints no control characters from its arguments", async () => {
+  await withTemp(async (dir) => {
+    // No server is asked: the name is given, and the limit is refused before the download starts.
+    const odd = await cli(["http://127.0.0.1:9/file", "-n", "x.bin", "-o", dir, "-l", "1\u001b[2Kk\u202e"]);
+    assert.equal(odd.code, 1);
+    assert.match(odd.stderr, /Invalid size: 1\[2Kk/);
+    assert.doesNotMatch(odd.stderr, /[\u001b\u202e]/);
+  });
+});
+
 test("the queue starts and pauses at the schedule's times", async () => {
   const body = randomBytes(4 * MB);
   const srv = await serve(body, { delayFor: () => 40 });

@@ -173,7 +173,7 @@ async function main() {
   process.stdout.write("\n");
   if (download.status === "completed") {
     const seconds = (Date.now() - started) / 1000;
-    console.log(`Saved ${download.targetPath} in ${seconds.toFixed(1)}s (${formatBytes(download.received / Math.max(seconds, 0.001))}/s average)`);
+    console.log(`Saved ${printable(download.targetPath)} in ${seconds.toFixed(1)}s (${formatBytes(download.received / Math.max(seconds, 0.001))}/s average)`);
     if (download.hashes.sha256) console.log(`SHA-256  ${download.hashes.sha256}`);
     if (download.verify === "verified") console.log("The checksum matches.");
     if (download.verify === "unknown") console.error(`Not checked: ${printable(download.verifyNote)}`);
@@ -185,7 +185,7 @@ async function main() {
     console.log("progress saved. Run the same command again to resume.");
     process.exit(130);
   } else {
-    console.error(`Download failed: ${download.error}`);
+    console.error(`Download failed: ${printable(download.error)}`);
     if (download.linkExpired) console.error("Run again with a new link and --continue, or with --restart to download from the beginning.");
     process.exit(1);
   }
@@ -193,7 +193,7 @@ async function main() {
 
 if (isMain(import.meta.url)) {
   main().catch((err) => {
-    console.error(err.message);
+    console.error(printable(err.message));
     process.exit(1);
   });
 }

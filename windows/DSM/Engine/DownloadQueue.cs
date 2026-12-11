@@ -3,7 +3,7 @@ using Dsm.Platform;
 namespace Dsm.Engine;
 
 public sealed record AddRequest(string Url, string? FileName = null, string? Folder = null, int? Connections = null,
-    IReadOnlyDictionary<string, string>? Headers = null, bool StartNow = true, long? Size = null);
+    IReadOnlyDictionary<string, string>? Headers = null, bool StartNow = true, long? Size = null, DateTime? StartAt = null);
 
 /// <summary>All downloads: concurrency limit, global speed limit and persistence across restarts.</summary>
 public sealed class DownloadQueue
@@ -83,7 +83,8 @@ public sealed class DownloadQueue
             Category = Categories.For(request.FileName ?? Http.FileNameFromUrl(uri)),
             Connections = request.Connections ?? Settings.DefaultConnections,
             Headers = headers,
-            Status = request.StartNow ? DownloadStatus.Queued : DownloadStatus.Paused,
+            Status = request.StartNow && request.StartAt is null ? DownloadStatus.Queued : DownloadStatus.Paused,
+            StartAt = request.StartAt,
             CreatedAt = DateTime.Now,
         };
         var item = new DownloadItem(record, _global, Settings.FolderFor);
@@ -149,13 +150,27 @@ public sealed class DownloadQueue
     public Task PauseAllAsync() =>
         Task.WhenAll(Items.Where(i => i.IsRunning || i.Status == DownloadStatus.Queued).Select(i => i.PauseAsync()));
 
-    /// <summary>Queue everything that is paused or failed. Returns how many that were.</summary>
+    /// <summary>Queue everything that is paused or failed, except downloads that wait for a start time of their own.
+    /// Returns how many that were.</summary>
     public int ResumeAll()
     {
-        var items = Items.Where(i => i.Status is DownloadStatus.Paused or DownloadStatus.Error).ToList();
+        var now = Now;
+        var items = Items.Where(i => i.Status is DownloadStatus.Paused or DownloadStatus.Error && !(i.StartAt > now)).ToList();
         foreach (var item in items) item.Queue();
         Pump();
         return items.Count;
+    }
+
+    /// <summary>Give a download a time to start by itself (local time), or take it away (null).</summary>
+    public async Task SetStartAtAsync(DownloadItem item, DateTime? at)
+    {
+        if (item.Status == DownloadStatus.Completed) return;
+        // A download that runs, waits for a slot or has failed becomes a paused one that waits for its time.
+        if (at is not null && (item.IsRunning || item.Status is DownloadStatus.Queued or DownloadStatus.Error)) await item.PauseAsync();
+        if (item.Status == DownloadStatus.Completed) return; // it finished while being paused
+        item.SetStartAt(at);
+        ScheduleSave();
+        ItemChanged?.Invoke(item);
     }
 
     public void ApplySettings()

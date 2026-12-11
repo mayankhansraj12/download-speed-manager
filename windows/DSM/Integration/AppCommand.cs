@@ -10,6 +10,7 @@ public sealed class AppCommand
     public string? Referrer { get; set; }
     public string? Cookies { get; set; }
     public string? UserAgent { get; set; }
+    public long? Size { get; set; }          // what the browser says the file's size is, when it knows
     public bool Silent { get; set; }        // add without asking (/n)
     public bool StartNow { get; set; } = true; // false: add to the list paused (/a)
     public bool StartQueue { get; set; }    // resume everything waiting (/s)

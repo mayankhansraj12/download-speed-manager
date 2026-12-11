@@ -123,6 +123,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
+    ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
@@ -2593,6 +2594,28 @@ static async Task KeepAwakeWithWindows()
         KeepAwake.Apply = apply;
         KeepAwake.Reset();
     }
+}
+
+// ---- 1.6.0: the windows and the match ---------------------------------------------------------------
+
+static Task HostPassesSize()
+{
+    static AppCommand Parse(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var message = document.RootElement.Clone();
+        return NativeHost.AddCommand(message, message, "https://example.com/a.zip", silent: false);
+    }
+    Check(Parse("""{"type":"download","url":"https://example.com/a.zip","size":5046586573}""").Size == 5046586573, "a size is passed on");
+    foreach (var bad in new[] { "-1", "0", "1.5", "\"12\"", "null", "1e30", "true" })
+        Check(Parse($$"""{"size":{{bad}}}""").Size is null, $"size {bad} is not passed on");
+    Check(Parse("{}").Size is null, "no size");
+    var line = JsonSerializer.Serialize(Parse("""{"size":5046586573,"fileName":"a.zip"}"""), Json.Compact);
+    Console.WriteLine("      " + line);
+    Check(line.Contains("\"size\":5046586573") && !line.Contains('\n') && JsonSerializer.Deserialize<AppCommand>(line, Json.Compact)!.Size == 5046586573, line);
+    Check(JsonSerializer.Deserialize<AppCommand>("""{"type":"add","url":"https://example.com/a.zip"}""", Json.Compact)!.Size is null, "a line from an older host");
+    Check(JsonSerializer.Deserialize<AppCommand>("""{"type":"add","url":"https://example.com/a.zip","later":7}""", Json.Compact)!.Url is not null, "a field this app doesn't know");
+    return Task.CompletedTask;
 }
 
 // ---- 1.6.0: a new address for a download ------------------------------------------------------------

@@ -113,7 +113,7 @@ internal static class NativeHost
 
     private const int MaxBatch = 1000;
 
-    private static AppCommand AddCommand(JsonElement message, JsonElement item, string url, bool silent) => new()
+    internal static AppCommand AddCommand(JsonElement message, JsonElement item, string url, bool silent) => new()
     {
         Type = "add",
         Url = url,
@@ -121,6 +121,7 @@ internal static class NativeHost
         Cookies = Str(item, "cookies"),
         Referrer = Str(item, "referrer") ?? Str(message, "referrer"),
         UserAgent = Str(message, "userAgent"),
+        Size = Bytes(item, "size"),
         Silent = silent,
         StartNow = !Flag(message, "later"),
     };
@@ -131,6 +132,11 @@ internal static class NativeHost
     /// <summary>true, false, or null when the field is missing or not a boolean.</summary>
     private static bool? Bool(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind is JsonValueKind.True or JsonValueKind.False ? value.GetBoolean() : null;
+
+    /// <summary>A positive whole number, or null.</summary>
+    private static long? Bytes(JsonElement element, string name) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var bytes) && bytes > 0
+            ? bytes : null;
 
     private static bool Flag(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;

@@ -3,7 +3,7 @@ using Dsm.Platform;
 namespace Dsm.Engine;
 
 public sealed record AddRequest(string Url, string? FileName = null, string? Folder = null, int? Connections = null,
-    IReadOnlyDictionary<string, string>? Headers = null, bool StartNow = true);
+    IReadOnlyDictionary<string, string>? Headers = null, bool StartNow = true, long? Size = null);
 
 /// <summary>All downloads: concurrency limit, global speed limit and persistence across restarts.</summary>
 public sealed class DownloadQueue

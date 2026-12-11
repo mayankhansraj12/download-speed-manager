@@ -346,7 +346,7 @@ internal sealed class Shell : ApplicationContext
         if (command.StartQueue) Queue.ResumeAll();
         if (command.Url is { Length: > 0 } url)
         {
-            var request = new AddRequest(url, command.FileName, command.Folder, null, command.Headers(), command.StartNow);
+            var request = new AddRequest(url, command.FileName, command.Folder, null, command.Headers(), command.StartNow, command.Size);
             if (command.Silent) Add(request, quiet: true);
             else ShowAddDialog(request);
         }

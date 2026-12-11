@@ -9,6 +9,21 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-22
+
+### Fixed
+
+- **Updates** (Windows app). The installer of an update is always saved under a plain file name inside
+  its own folder, and in a fresh folder when the usual one can't be emptied. Nothing else can sit next to
+  it when it runs.
+- **Command line** (Node.js engine). The saved path and error messages are printed without control
+  characters, like every other line.
+
+### Changed
+
+- Housekeeping after a code scan of the whole project: how paths are joined, how a few resources are
+  released, and small clean-ups in the tests. Nothing you see or use changes.
+
 ## [1.9.0] - 2026-12-11
 
 ### Added

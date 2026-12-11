@@ -7,6 +7,7 @@ public sealed partial class DownloadItem
     private static readonly SemaphoreSlim OnePass = new(1, 1);
 
     private readonly Dictionary<string, string> _hashes = []; // guarded by _sync: what the file hashed to, by algorithm
+    private Dictionary<string, string>? _inline;               // what a single-connection transfer hashed while it wrote
     private Task<VerifyState>? _check;                         // guarded by _sync: a check of the finished file, asked for later
     private CancellationTokenSource? _checkStop;               // guarded by _sync
     private long _verifyDone;
@@ -153,11 +154,17 @@ public sealed partial class DownloadItem
     /// be made, or is stopped, leaves the file "not checked".</summary>
     private async Task VerifyFinishedAsync(CancellationToken ct)
     {
+        var inline = Interlocked.Exchange(ref _inline, null);
         try
         {
-            if (Expected is not { } expected) return;
+            if (Expected is not { } expected)
+            {
+                if (inline is not null) Remember(inline); // hashed for free while it was written: kept for Properties
+                return;
+            }
             Phase(verifying: true, looking: false);
-            Remember(await HashAsync(PartPath, Wanted(), ct));
+            var hashes = inline is not null && inline.ContainsKey(expected.Algorithm) ? inline : await HashAsync(PartPath, Wanted(), ct);
+            Remember(hashes);
         }
         catch (OperationCanceledException)
         {
@@ -192,6 +199,7 @@ public sealed partial class DownloadItem
             if (ExpectedFrom != ChecksumFrom.You) Expected = null; // what a server said belongs to the run it was said in
         }
         CheckedStamp = null;
+        _inline = null;
     }
 
     private void Remember(Dictionary<string, string> hashes)

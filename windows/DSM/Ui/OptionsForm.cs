@@ -43,6 +43,7 @@ internal sealed class OptionsForm : Form
     private readonly CheckBox _byCategory = Check("Save files into &category folders (Video, Audio, Documents, …)");
     private readonly CheckBox _mark = Check("&Mark downloaded files as coming from the internet (recommended)");
     private readonly Label _markDrive = Note("");
+    private readonly CheckBox _findChecksums = Check("Look for a published chec&ksum of programs, archives and disc images");
     private readonly CheckBox _browser = Check("&Catch downloads from Chrome, Edge, Brave and Firefox");
     private readonly CheckBox _checkUpdates = Check("Check for &updates automatically");
     private readonly CheckBox _autoInstall = Check("&Install updates without asking when no downloads are running");
@@ -104,7 +105,9 @@ internal sealed class OptionsForm : Form
         AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download &folder"), folderRow, _byCategory, _mark,
             Note("Windows then checks downloaded programs with SmartScreen and opens downloaded Office documents in Protected View, " +
                  "as it does for files saved by a browser. Drives formatted as FAT32 or exFAT can't keep this mark."),
-            _markDrive));
+            _markDrive, _findChecksums,
+            Note("When such a download has finished, the app asks its server for a checksum file next to it (such as SHA256SUMS) and compares. " +
+                 "The sign-in of the download is not sent with these requests.")));
         AddSection(nav, "Browser", Glyphs.Link, Page([_browser, _browserStatus, .. IsolatedNote(),
             Note("1. Open chrome://extensions (or edge://extensions) and turn on Developer mode.\n" +
                  "2. Choose \"Load unpacked\" and select the extension folder.\n" +
@@ -171,6 +174,7 @@ internal sealed class OptionsForm : Form
         _folder.Text = _settings.DownloadFolder;
         _byCategory.Checked = _settings.SortByCategory;
         _mark.Checked = _settings.MarkDownloads;
+        _findChecksums.Checked = _settings.FindChecksums;
         ShowMarkDrive();
         _mark.CheckedChanged += (_, _) => ShowMarkDrive();
         _folder.TextChanged += (_, _) => ShowMarkDrive();
@@ -617,6 +621,7 @@ internal sealed class OptionsForm : Form
         if (_folder.Text.Trim().Length > 0) _settings.DownloadFolder = _folder.Text.Trim();
         _settings.SortByCategory = _byCategory.Checked;
         _settings.MarkDownloads = _mark.Checked;
+        _settings.FindChecksums = _findChecksums.Checked;
         _settings.BrowserIntegration = _browser.Checked;
         _settings.CheckForUpdates = _checkUpdates.Checked;
         _settings.AutoInstallUpdates = _autoInstall.Checked;

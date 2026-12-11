@@ -21,14 +21,22 @@ public sealed class DownloadQueue
     private bool _pumpAgain;
     private bool _closing; // guarded by _gate: set by ShutdownAsync, after which nothing new starts
 
-    public DownloadQueue(AppSettings settings)
+    /// <param name="clock">Tests: the time. The app uses the system's.</param>
+    public DownloadQueue(AppSettings settings, TimeProvider? clock = null)
     {
         Settings = settings;
+        Clock = clock ?? TimeProvider.System;
         _saveTimer = new System.Threading.Timer(_ => Flush(), null, Timeout.Infinite, Timeout.Infinite);
         ApplySettings();
     }
 
     public AppSettings Settings { get; }
+
+    /// <summary>What decides by the time asks this clock, never DateTime.Now, so tests can set the time.</summary>
+    public TimeProvider Clock { get; }
+
+    /// <summary>Local time as the wall clock shows it (kind Unspecified): what start times are compared with.</summary>
+    public DateTime Now => Clock.GetLocalNow().DateTime;
 
     public event Action<DownloadItem>? ItemAdded;
     public event Action<DownloadItem>? ItemRemoved;

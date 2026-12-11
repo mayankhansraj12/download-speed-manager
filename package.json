@@ -1,6 +1,6 @@
 {
   "name": "download-speed-manager",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "description": "Multi-connection download manager with dynamic segmentation, resume, speed limiting and browser capture.",
   "keywords": [
     "download-manager",

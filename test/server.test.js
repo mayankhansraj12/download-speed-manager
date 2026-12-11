@@ -124,3 +124,134 @@ test("API answers 400, never 500, for input it can't use", async () => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+/**
+ * A file server that honours Range and If-Range, waiting `delay` ms after each 64 KiB. `source` is read at every
+ * request, so a test can change the file (`body`, `etag`) or the pace. Keeps every request's headers.
+ */
+async function files(source) {
+  const stats = { bytes: 0, log: [] };
+  const server = http.createServer(async (req, res) => {
+    stats.log.push({ url: req.url, headers: req.headers });
+    const { body, etag = '"v1"', delay = 0 } = source;
+    const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
+    const ifRange = req.headers["if-range"];
+    const headers = { etag, "content-type": "application/octet-stream", "accept-ranges": "bytes" };
+    let start = 0;
+    let end = body.length - 1;
+    let status = 200;
+    if (range && (!ifRange || ifRange === etag)) {
+      start = Number(range[1]);
+      end = range[2] ? Math.min(Number(range[2]), end) : end;
+      status = 206;
+      headers["content-range"] = `bytes ${start}-${end}/${body.length}`;
+    }
+    headers["content-length"] = end - start + 1;
+    res.writeHead(status, headers);
+    for (let i = start; i <= end && !res.destroyed; i += 64 * 1024) {
+      const chunk = body.subarray(i, Math.min(i + 64 * 1024, end + 1));
+      stats.bytes += chunk.length;
+      if (!res.write(chunk)) {
+        await new Promise((resolve) => {
+          const done = () => {
+            res.off("drain", done);
+            res.off("close", done);
+            resolve();
+          };
+          res.on("drain", done);
+          res.on("close", done);
+        });
+      }
+      if (delay) await wait(delay);
+    }
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    stats,
+    close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }),
+  };
+}
+
+/** The download's entry in the list once it is complete or failed. */
+async function finished(port, id) {
+  let entry;
+  for (let i = 0; i < 400; i++) {
+    entry = (await call(port, "GET", "/api/downloads")).json.find((d) => d.id === id);
+    if (entry.status === "completed" || entry.status === "error") break;
+    await wait(25);
+  }
+  return entry;
+}
+
+test("API gives a download a new address, and refuses one that gives another file", async () => {
+  const body = randomBytes(8 * 1024 * 1024);
+  const a = await files({ body, delay: 80 });
+  const b = await files({ body });
+  const c = await files({ body: randomBytes(6 * 1024 * 1024) });
+  const dir = await mkdtemp(join(tmpdir(), "dsm-api-"));
+  const app = await startServer({ port: 0, dataDir: join(dir, "data"), downloadDir: join(dir, "downloads") });
+  try {
+    const created = await call(app.port, "POST", "/api/downloads", {
+      body: { url: `${a.base}/payload.bin?token=OLD`, connections: 4, cookies: "session=OLD-SECRET" },
+    });
+    assert.equal(created.status, 201);
+    const id = created.json.id;
+    const download = app.manager.get(id);
+    for (let i = 0; i < 400 && download.received < 1024 * 1024; i++) await wait(25);
+    assert.ok(download.isRunning, "still downloading from the first address");
+    const address = (body, headers) => call(app.port, "POST", `/api/downloads/${id}/address`, { body, headers });
+
+    for (const bad of [{ url: "not a url" }, { url: "ftp://example.com/payload.bin" }, { url: "javascript:alert(1)" }, { url: 42 }, {}]) {
+      const reply = await address(bad);
+      assert.equal(reply.status, 400, JSON.stringify(bad));
+      assert.equal(reply.json.reason, "bad-url", JSON.stringify(bad));
+      assert.ok(reply.json.error);
+    }
+    assert.ok(download.isRunning, "a link that can't be used paused the download");
+    assert.equal((await address({ url: `${b.base}/payload.bin` }, { origin: "https://evil.example" })).status, 403);
+    assert.equal((await call(app.port, "POST", "/api/downloads/nope/address", { body: { url: `${b.base}/payload.bin` } })).status, 404);
+    assert.equal(b.stats.log.length, 0, "nothing reached the new address");
+
+    const other = await address({ url: `${c.base}/payload.bin` });
+    assert.equal(other.status, 409);
+    assert.equal(other.json.reason, "different-size");
+    assert.ok(other.json.error.includes("6.00 MB"), other.json.error);
+    assert.equal(download.url, `${a.base}/payload.bin?token=OLD`, "a refused address changed the download");
+    assert.ok(["queued", "connecting", "downloading"].includes(download.status), `${download.status}: the download did not go on`);
+
+    const moved = await address(
+      { url: `${b.base}/payload.bin`, cookies: "session=NEW-SECRET", referrer: "https://b.example/page" },
+      { origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop" },
+    );
+    assert.equal(moved.status, 200, JSON.stringify(moved.json));
+    assert.equal(moved.json.url, `${b.base}/payload.bin`);
+    assert.equal(moved.json.firstAddress, `${a.base}/payload.bin`, "the first address, without its query");
+    assert.equal(moved.json.linkExpired, false);
+    assert.equal(typeof moved.json.refreshedAt, "number");
+    assert.deepEqual(
+      [moved.json.check.validators, moved.json.check.progress, moved.json.check.samples > 0],
+      ["same", true, true],
+    );
+    assert.equal(moved.json.headers, undefined, "headers are never echoed");
+    assert.ok(!JSON.stringify(moved.json).includes("SECRET"), "cookies must never be echoed by the API");
+
+    const entry = await finished(app.port, id);
+    assert.equal(entry.status, "completed", entry.error);
+    assert.equal(sha(await readFile(join(dir, "downloads", "payload.bin"))), sha(body));
+    assert.ok(b.stats.bytes < body.length, `the new address served ${b.stats.bytes} bytes`);
+    assert.ok(b.stats.log.every((r) => r.headers.cookie === "session=NEW-SECRET"), "the new session was used");
+    assert.ok(!JSON.stringify(entry).includes("SECRET"));
+    await app.manager.flush();
+    const saved = JSON.parse(await readFile(app.manager.file, "utf8")).downloads.find((d) => d.id === id);
+    assert.equal(saved.firstAddress, `${a.base}/payload.bin`, "the first address is saved");
+    assert.equal(typeof saved.refreshedAt, "number");
+    assert.ok(!JSON.stringify(saved).includes("OLD"), "nothing of the old link's token or session is kept");
+  } finally {
+    await app.close();
+    for (const server of [a, b, c]) await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+

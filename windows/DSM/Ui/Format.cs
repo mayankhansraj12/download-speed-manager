@@ -58,17 +58,31 @@ internal static class Format
     public static string Percent(DownloadItem d) =>
         d.Status != DownloadStatus.Cancelled && d.Fraction is double f ? $"{f * 100:0.0}%" : "";
 
-    public static string Status(DownloadItem d) => d.Status switch
+    public static string Status(DownloadItem d) => d.Waiting switch
     {
-        DownloadStatus.Queued => "Queued",
-        DownloadStatus.Connecting => "Connecting…",
-        DownloadStatus.Downloading => d.Checking ? "Checking the file…" : "Downloading",
-        DownloadStatus.Paused => "Paused",
-        DownloadStatus.Completed => "Complete",
-        DownloadStatus.Error => "Error",
-        DownloadStatus.Cancelled => "Cancelled",
-        _ => d.Status.ToString(),
+        WaitReason.Network => "Waiting for the network…",
+        WaitReason.Server => "Waiting for the server…",
+        _ => d.Status switch
+        {
+            DownloadStatus.Queued => "Queued",
+            DownloadStatus.Connecting => "Connecting…",
+            DownloadStatus.Downloading => d.Checking ? "Checking the file…" : "Downloading",
+            DownloadStatus.Paused => "Paused",
+            DownloadStatus.Completed => "Complete",
+            DownloadStatus.Error => "Error",
+            DownloadStatus.Cancelled => "Cancelled",
+            _ => d.Status.ToString(),
+        },
     };
+
+    /// <summary>"Waiting for the network", "Waiting for the server", or both, for running downloads that all wait.</summary>
+    public static string Waiting(IEnumerable<DownloadItem> waiting)
+    {
+        var reasons = waiting.Select(d => d.Waiting).Where(w => w != WaitReason.None).Distinct().ToList();
+        return reasons.Count == 1 && reasons[0] == WaitReason.Server ? "Waiting for the server"
+            : reasons.Count == 1 ? "Waiting for the network"
+            : "Waiting for the network or the server";
+    }
 
     public static string Date(DateTime? date) => date?.ToString("g") ?? "";
 }

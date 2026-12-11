@@ -36,6 +36,7 @@ internal static class Program
         queue.Load();
         if (settings.BrowserIntegration) TryRun(BrowserIntegration.Register); // keeps the host path current
         if (settings.LaunchOnStartup) TryRun(() => Startup.Apply(true));
+        NetworkWatch.Start(); // downloads waiting for the network look again as soon as Windows reports a change
 
         using var shell = new Shell(settings, queue, startHidden: command.Tray);
         instance.CommandReceived += received => shell.Post(() => shell.HandleCommand(received));

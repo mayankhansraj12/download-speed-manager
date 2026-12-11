@@ -145,21 +145,27 @@ internal sealed class ProgressForm : Form
         var title = pct.Length > 0 ? $"{pct} {d.DisplayName}" : d.DisplayName;
         if (Text != title) Text = title;
 
-        _status.Text = d.Status switch
+        _status.Text = d.Waiting switch
         {
-            DownloadStatus.Downloading => d.Checking ? "Checking the file…" : $"Downloading with {d.ActiveConnections} of {d.Connections} connections",
-            DownloadStatus.Error => $"Error: {d.Error}",
-            _ => Format.Status(d),
+            WaitReason.Network => "Waiting for the network… The download continues by itself when the connection is back.",
+            WaitReason.Server => "The server can't be reached. Trying again…",
+            _ => d.Status switch
+            {
+                DownloadStatus.Downloading => d.Checking ? "Checking the file…" : $"Downloading with {d.ActiveConnections} of {d.Connections} connections",
+                DownloadStatus.Error => $"Error: {d.Error}",
+                _ => Format.Status(d),
+            },
         };
-        _status.ForeColor = Theme.TextForStatus(d.Status);
+        _status.ForeColor = Theme.TextForStatus(d);
         _size.Text = Format.Bytes(d.Size);
         _downloaded.Text = pct.Length > 0 ? $"{Format.Bytes(d.Received)}  ({pct})" : Format.Bytes(d.Received);
-        _speed.Text = d.Status == DownloadStatus.Downloading ? Format.Speed(d.Speed) : "–";
-        _eta.Text = d.Status == DownloadStatus.Downloading ? Format.Eta(d.EtaSeconds) : "–";
+        var flowing = d.Status == DownloadStatus.Downloading && d.Waiting == WaitReason.None;
+        _speed.Text = flowing ? Format.Speed(d.Speed) : "–";
+        _eta.Text = flowing ? Format.Eta(d.EtaSeconds) : "–";
         var checking = d.Status is DownloadStatus.Queued or DownloadStatus.Connecting && d.Size is null;
         _resume.Text = checking ? "Checking…" : d.Resumable ? "Yes" : "No (one connection, restarts if interrupted)";
         _resume.ForeColor = checking ? Theme.Muted : d.Resumable ? Theme.SuccessText : Theme.WarningText;
-        _bar.SetValue(d.Fraction ?? 0, Theme.ForStatus(d.Status));
+        _bar.SetValue(d.Fraction ?? 0, Theme.ForStatus(d));
         _map.Show(d);
         var canPause = running || d.Status == DownloadStatus.Queued;
         _pause.Text = canPause ? "Pause" : "Resume";
@@ -171,8 +177,8 @@ internal sealed class ProgressForm : Form
         if (IsHandleCreated) Taskbar.Set(this, TaskbarFor(d), d.Fraction ?? 0);
     }
 
-    /// <summary>This download on its own taskbar button: green running, yellow paused, red failed.</summary>
-    private static TaskbarState TaskbarFor(DownloadItem d) => d.Status switch
+    /// <summary>This download on its own taskbar button: green running, yellow paused or waiting, red failed.</summary>
+    private static TaskbarState TaskbarFor(DownloadItem d) => d.Waiting != WaitReason.None ? TaskbarState.Paused : d.Status switch
     {
         DownloadStatus.Downloading or DownloadStatus.Connecting => d.Size is null ? TaskbarState.Indeterminate : TaskbarState.Normal,
         DownloadStatus.Paused or DownloadStatus.Queued => TaskbarState.Paused,

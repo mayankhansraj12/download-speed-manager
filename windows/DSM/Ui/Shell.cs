@@ -374,6 +374,7 @@ internal sealed class Shell : ApplicationContext
         {
             ErrorLog.Write(ex, "Exit"); // still finish exiting: otherwise the app could never be closed
         }
+        NetworkWatch.Stop();
         _tray.Visible = false;
         _main.Close();
         ExitThread();
@@ -472,8 +473,11 @@ internal sealed class Shell : ApplicationContext
     {
         var items = Queue.Items;
         var active = items.Count(d => d.IsActive);
+        var waiting = items.Count(d => d.IsActive && d.Waiting != WaitReason.None);
         var speed = items.Where(d => d.Status == DownloadStatus.Downloading).Sum(d => d.Speed);
-        var text = active > 0 ? $"{AppPaths.AppName}\n{active} active, {Format.Speed(speed, "0 B/s")}" : AppPaths.AppName;
+        var text = active > 0 && waiting == active ? $"{AppPaths.AppName}\n{Format.Waiting(items)}"
+            : active > 0 ? $"{AppPaths.AppName}\n{active} active, {Format.Speed(speed, "0 B/s")}"
+            : AppPaths.AppName;
         if (_tray.Text != text) _tray.Text = text.Length > 127 ? text[..127] : text;
     }
 

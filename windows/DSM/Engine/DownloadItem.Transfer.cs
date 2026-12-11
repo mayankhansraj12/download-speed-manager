@@ -10,16 +10,39 @@ public sealed partial class DownloadItem
     private async Task RunAsync(CancellationToken ct)
     {
         _lastTick = Environment.TickCount64;
+        _lastTickUtc = default;
         _windowBytes = 0;
         _fatal = null;
-        lock (_sync) _finishing = false;
+        _diskError = null;
+        _thin = false;
+        _lastDiskCheck = 0;
+        lock (_sync)
+        {
+            _finishing = false;
+            _netChangedAt = 0;
+            _poke = new(TaskCreationOptions.RunContinuationsAsynchronously); // a nudge from an earlier run says nothing now
+        }
         Mark = null;
         LastTryAt = DateTime.Now;
         using var timer = new System.Threading.Timer(_ => Tick(), null, 1000, 1000);
+        NetworkWatch.Changed += OnNetworkChanged;
+        try
+        {
+            await TransferAsync(ct);
+        }
+        finally
+        {
+            NetworkWatch.Changed -= OnNetworkChanged;
+        }
+    }
+
+    private async Task TransferAsync(CancellationToken ct)
+    {
         try
         {
             SetStatus(DownloadStatus.Connecting);
-            var info = await Http.ProbeAsync(new Uri(Url), Headers, ct);
+            var saved = FileName is null ? null : ReadSaved();
+            var info = await ProbeWithPatienceAsync(saved, ct);
             FinalUrl = info.FinalUri;
             Size = info.Size;
             Resumable = info.Resumable && info.Size is not null;
@@ -36,9 +59,21 @@ public sealed partial class DownloadItem
             System.IO.Directory.CreateDirectory(Folder);
 
             List<Segment>? segments = null;
-            if (FileName is null) FileName = ClaimName(Folder, Http.FitToFolder(Folder, name));
-            else if (Resumable) segments = LoadSegments();
-            if (segments is null) PreparePartFile(PartPath, Resumable ? Size : null);
+            var fresh = FileName is null;
+            if (!fresh && Resumable) segments = LoadSegments();
+            // Before a name is claimed or a byte of the body is requested: will it fit?
+            var onDisk = segments is null ? 0 : Segments.ReceivedBytes(segments);
+            var needed = Size is not long size ? 0
+                : segments is not null && !IsThin(PartPath) ? 0 // resumed and fully allocated already (FAT32, exFAT)
+                : size - onDisk;
+            lock (_sync) Received = onDisk; // what the promise counts from until the transfer takes over
+            _thin = needed > 0;             // until the .part file says otherwise (below)
+            // The check and the promise in one step: two downloads starting together can't both take the same space.
+            // Released when the run ends, whatever its result.
+            using var promise = DiskSpace.Admit(Folder, Size, needed, this, () => _thin && Size is long s ? Math.Max(0, s - Received) : 0);
+            if (fresh) FileName = ClaimName(Folder, Http.FitToFolder(Folder, name));
+            if (segments is null) PreparePartFile(PartPath, Resumable ? Size : null, Folder);
+            _thin = !Resumable || IsThin(PartPath);
 
             using (var file = File.OpenHandle(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous))
             {
@@ -115,6 +150,9 @@ public sealed partial class DownloadItem
             _limit = Connections;
             _connSpeed = 0;
             _changeCheck = null;
+            _gate = null;
+            _receivedAtGateEnd = -1;
+            _fruitlessWaits = 0;
             _lastProgressAt = Environment.TickCount64; // the quiet-limit clock starts with the transfer
         }
 
@@ -135,7 +173,7 @@ public sealed partial class DownloadItem
             bool idle;
             lock (_sync)
             {
-                if (!workers.IsCancellationRequested)
+                if (!workers.IsCancellationRequested && _gate is null) // nothing starts while the download waits
                 {
                     foreach (var seg in _segments)
                     {
@@ -159,7 +197,7 @@ public sealed partial class DownloadItem
                         }
                     }
                 }
-                idle = _active.Count == 0;
+                idle = _active.Count == 0 && _gate is null; // a waiting download has not finished
             }
             foreach (var cts in release) TryCancel(cts);
             foreach (var seg in launch) _ = Task.Run(() => RunWorker(seg));
@@ -188,7 +226,79 @@ public sealed partial class DownloadItem
             }
         }
 
-        lock (_sync) _reschedule = Schedule;
+        // Stop every connection and wait for the network or the server, without spending anyone's retry budget.
+        Action<WaitReason, Exception>? self = null;
+        void ParkAll(WaitReason reason, Exception cause)
+        {
+            var release = new List<CancellationTokenSource>();
+            CancellationToken token;
+            bool giveUp;
+            lock (_sync)
+            {
+                // A call from an earlier run, already waiting, the run is ending, or nothing is left running to stop.
+                if (!ReferenceEquals(_park, self) || _gate is not null || workers.IsCancellationRequested || _active.Count == 0) return;
+                token = workers.Token; // the run can't end while _park is this one: workers is not disposed yet
+                // The server answered the last waits, yet nothing was written since: waiting again can't help.
+                _fruitlessWaits = Received == _receivedAtGateEnd ? _fruitlessWaits + 1 : 0;
+                giveUp = _fruitlessWaits >= FruitlessWaits;
+                if (!giveUp)
+                {
+                    _gate = new object();
+                    foreach (var seg in _active)
+                    {
+                        if (seg.Attempt is { } attempt) release.Add(attempt);
+                        if (seg.Wake is { } wake) release.Add(wake);
+                    }
+                }
+            }
+            if (giveUp)
+            {
+                Interlocked.CompareExchange(ref _fatal, cause, null);
+                TryCancel(workers);
+                return;
+            }
+            foreach (var cts in release) TryCancel(cts);
+            _ = Task.Run(() => GateAsync(reason, cause, token));
+        }
+        self = ParkAll;
+
+        async Task GateAsync(WaitReason reason, Exception cause, CancellationToken token)
+        {
+            try
+            {
+                var info = await WaitUntilReachableAsync(reason, cause, new Expected(Size!.Value, ETag, LastModified), token);
+                lock (_sync)
+                {
+                    if (info is not null) FinalUrl = info.FinalUri; // a redirect target may have expired while waiting
+                    foreach (var seg in _segments) seg.Failures = 0; // a network that is back is a new start
+                    var now = Environment.TickCount64;
+                    _limit = Connections;
+                    _lastCappedAt = now;
+                    _lastProgressAt = now;
+                    _changeCheck = null;
+                    _receivedAtGateEnd = Received;
+                    _gate = null;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!token.IsCancellationRequested) Interlocked.CompareExchange(ref _fatal, ex, null);
+                TryCancel(workers); // first: a Schedule() between these two lines must not start workers
+                lock (_sync) _gate = null;
+            }
+            Schedule();
+        }
+
+        lock (_sync)
+        {
+            _reschedule = Schedule;
+            _park = self;
+            _abort = ex =>
+            {
+                Interlocked.CompareExchange(ref _fatal, ex, null);
+                TryCancel(workers);
+            };
+        }
         try
         {
             Schedule();
@@ -196,7 +306,12 @@ public sealed partial class DownloadItem
         }
         finally
         {
-            lock (_sync) _reschedule = null;
+            lock (_sync)
+            {
+                _reschedule = null;
+                _park = null;
+                _abort = null;
+            }
         }
 
         if (_fatal is { } fatal) ExceptionDispatchInfo.Throw(fatal);
@@ -219,7 +334,7 @@ public sealed partial class DownloadItem
             long before;
             lock (_sync)
             {
-                if (seg.IsDone) return;
+                if (seg.IsDone || _gate is not null) return; // done, or the download waits: the range goes back to the pool
                 before = seg.Received;
             }
             try
@@ -233,14 +348,20 @@ public sealed partial class DownloadItem
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                bool done, stalled;
+                if (ex is StorageError) throw; // the disk, not the network: every connection would hit the same wall
+                bool done, stalled, recycled, parked;
                 lock (_sync)
                 {
                     done = seg.IsDone;
                     stalled = seg.Stalled;
                     seg.Stalled = false;
+                    recycled = seg.Recycled;
+                    seg.Recycled = false;
+                    parked = _gate is not null;
                 }
-                if (done) return; // another connection took over the rest of this segment
+                if (done) return;       // another connection took over the rest of this segment
+                if (parked) return;     // the download is waiting: this range goes back to the pool and nothing is counted
+                if (recycled) continue; // replaced after a network change or a wake: reconnect at once, nothing is counted
 
                 if (stalled)
                 {
@@ -255,11 +376,30 @@ public sealed partial class DownloadItem
                 }
 
                 var range = ex is RangeReplyError;
-                if (range && await RemoteChangedAsync(ct)) throw new DownloadError(FileChanged);
+                if (range && await RemoteChangedAsync(ct))
+                {
+                    // Behind a sign-in page every reply looks like another file. Don't believe it while Windows says there is no internet.
+                    if (NetworkWatch.State is NetState.Offline or NetState.NoInternet)
+                    {
+                        Park(WaitReason.Network, new DownloadError(SignInPage));
+                        return;
+                    }
+                    throw new DownloadError(FileChanged);
+                }
 
                 if (ex is HttpStatusError { Status: 429 or 503 } && ActiveConnections > 1)
                 {
                     HandBack(); // the server caps connections per client; not a failure of this range
+                    return;
+                }
+
+                var transport = Http.IsTransport(ex);
+                var reason = !transport ? WaitReason.None
+                    : NetworkWatch.State is NetState.Offline or NetState.NoInternet || Http.IsNoRoute(ex) ? WaitReason.Network
+                    : WaitReason.Server;
+                if (reason == WaitReason.Network && QuietFor(NetQuietMs))
+                {
+                    Park(reason, ex); // no network: stop every connection and wait, without spending the retry budget
                     return;
                 }
 
@@ -272,12 +412,21 @@ public sealed partial class DownloadItem
                     HandBack(); // the others carry on; this range is tried again when a connection is free
                     return;
                 }
+                if (spent && transport)
+                {
+                    Park(reason, ex); // where 1.2.1 failed the download: wait, for a bounded time, and continue by itself
+                    return;
+                }
                 if (refused || spent) throw; // alone, or nothing written for QuietLimitMs: the download fails
 
-                using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct); // a takeover can end the wait early
-                lock (_sync) seg.Wake = wake;
+                using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct); // a takeover or a network event can end the wait early
+                lock (_sync)
+                {
+                    if (_gate is not null) return; // parked while this connection was deciding: nothing would wake it
+                    seg.Wake = wake;
+                }
                 try { await Task.Delay(Backoff(failures), wake.Token); }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { /* woken by a takeover */ }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { /* woken by a takeover or a network event */ }
                 finally { lock (_sync) seg.Wake = null; }
             }
         }
@@ -287,13 +436,16 @@ public sealed partial class DownloadItem
     {
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct); // stall detector / takeover cancel this
         long from, to;
+        bool parked;
         lock (_sync)
         {
             seg.Attempt = attempt;
             seg.AttemptStart = Environment.TickCount64;
             from = seg.Start + seg.Received;
             to = seg.End;
+            parked = _gate is not null;
         }
+        if (parked) attempt.Cancel(); // parked after the worker looked: the wait couldn't see this attempt yet
         var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         try
         {
@@ -323,7 +475,12 @@ public sealed partial class DownloadItem
                         count = (int)Math.Min(read, room);
                         seg.Inflight = count;
                     }
-                    try { await RandomAccess.WriteAsync(file, buffer.AsMemory(0, count), position, CancellationToken.None); }
+                    try
+                    {
+                        if (WriteFault?.Invoke(this, position) is { } injected) throw injected;
+                        await RandomAccess.WriteAsync(file, buffer.AsMemory(0, count), position, CancellationToken.None);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw DiskSpace.WriteFailed(ex, Folder); }
                     finally { lock (_sync) seg.Inflight = 0; }
                     lock (_sync)
                     {
@@ -363,6 +520,8 @@ public sealed partial class DownloadItem
         try
         {
             var failures = 0;
+            var fruitless = 0;
+            long furthest = 0;
             while (true)
             {
                 using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -372,6 +531,7 @@ public sealed partial class DownloadItem
                     seg.AttemptStart = Environment.TickCount64;
                     seg.Received = 0;
                     seg.Stalled = false;
+                    seg.Recycled = false;
                     Received = 0;
                 }
                 try
@@ -390,7 +550,13 @@ public sealed partial class DownloadItem
                             if (read == 0) break;
                             await _limiter.TakeAsync(read, attempt.Token);
                             if (_global is not null) await _global.TakeAsync(read, attempt.Token);
-                            await RandomAccess.WriteAsync(file, buffer.AsMemory(0, read), seg.Received, CancellationToken.None);
+                            if (Interlocked.Exchange(ref _diskError, null) is { } full) throw full; // outside the try below: it is an IOException itself
+                            try
+                            {
+                                if (WriteFault?.Invoke(this, seg.Received) is { } injected) throw injected;
+                                await RandomAccess.WriteAsync(file, buffer.AsMemory(0, read), seg.Received, CancellationToken.None);
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw DiskSpace.WriteFailed(ex, Folder); }
                             lock (_sync)
                             {
                                 seg.Received += read;
@@ -408,7 +574,38 @@ public sealed partial class DownloadItem
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    if (!Http.IsRetryable(ex) || ++failures > MaxRetries) throw;
+                    if (ex is StorageError) throw; // the disk, not the network: never retried
+                    bool recycled;
+                    lock (_sync) recycled = seg.Recycled;
+                    if (recycled) continue; // replaced after a wake or a network change: not a failure
+                    if (!Http.IsRetryable(ex)) throw;
+                    var transport = Http.IsTransport(ex);
+                    var offline = transport && (NetworkWatch.State is NetState.Offline or NetState.NoInternet || Http.IsNoRoute(ex));
+                    if (offline || (transport && failures + 1 > MaxRetries))
+                    {
+                        // Waits that end with the server answering, after which no attempt got further than before: give up.
+                        long reached;
+                        lock (_sync) reached = seg.Received;
+                        if (reached > furthest)
+                        {
+                            furthest = reached;
+                            fruitless = 0;
+                        }
+                        else if (++fruitless >= FruitlessWaits)
+                        {
+                            throw;
+                        }
+                        // Wait for the network or the server, then start again from zero. Null: the server answers
+                        // with an HTTP error, which the next attempt reports.
+                        lock (_sync)
+                        {
+                            if (seg.Attempt == attempt) seg.Attempt = null; // no connection is open while waiting
+                        }
+                        await WaitUntilReachableAsync(offline ? WaitReason.Network : WaitReason.Server, ex, null, ct);
+                        failures = 0;
+                        continue;
+                    }
+                    if (++failures > MaxRetries) throw;
                     await Task.Delay(Backoff(failures), ct);
                 }
                 finally
@@ -436,15 +633,24 @@ public sealed partial class DownloadItem
     private TimeSpan Backoff(int failures) =>
         TimeSpan.FromMilliseconds(Math.Min(RetryCap.TotalMilliseconds, RetryBase.TotalMilliseconds * Math.Pow(2, failures)));
 
-    /// <summary>Create (or truncate) the .part file; pre-size it as a sparse file when the size is known.</summary>
-    private static void PreparePartFile(string path, long? size)
+    /// <summary>Create (or truncate) the .part file; pre-size it as a sparse file when the size is known.
+    /// Where sparse files don't exist (FAT32, exFAT) the whole length is allocated here, and a full drive shows at once.</summary>
+    private static void PreparePartFile(string path, long? size, string folder)
     {
         using var stream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
         if (size is > 0)
         {
             Native.TryMarkSparse(stream.SafeFileHandle);
-            stream.SetLength(size.Value);
+            try { stream.SetLength(size.Value); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { throw DiskSpace.WriteFailed(ex, folder); }
         }
+    }
+
+    /// <summary>The file takes space only as it is written (sparse). False for a fully allocated file, or when unknown.</summary>
+    private static bool IsThin(string path)
+    {
+        try { return File.GetAttributes(path).HasFlag(FileAttributes.SparseFile); }
+        catch { return false; }
     }
 
     /// <summary>Reserve "name.ext", then "name (1).ext", … by creating the .part file exclusively.</summary>

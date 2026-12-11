@@ -22,6 +22,23 @@ reload the extension in `chrome://extensions` or `edge://extensions`.
 Some servers limit connections. The app lowers the connection count automatically when a server refuses
 extra connections; you can also set it per download in the New download dialog.
 
+**My download says "Waiting for the network" or "Waiting for the server".**
+The connection or the server went away. The download continues by itself when it is back, also after
+the PC wakes from sleep. It gives up after 24 hours without a network or 10 minutes without the server,
+and keeps what it downloaded, so **Resume** continues from there. If you are on a network with a sign-in
+page (hotels, trains), sign in in your browser.
+
+**The PC went to sleep anyway.**
+**Options → General → Keep the PC awake** only stops the sleep that follows inactivity. Closing the lid,
+the power button and **Start → Sleep** still put the PC to sleep, and a laptop on battery may sleep a few
+minutes after its usual time. It also lets the PC sleep while battery saver is on, and after a download
+has waited 5 minutes for the network. Downloads continue when the PC wakes up.
+
+**"Not enough free space".**
+The file doesn't fit on the drive of the download folder. Free up space and press **Resume**, or remove
+the download and add it again with a folder on another drive. The app keeps 200 MB free on the drive
+Windows runs from.
+
 **I installed an update but still see the old version.**
 Only one copy of the app runs at a time. If an older copy is still running from another folder, exit it
 from its notification-area icon, then start the app from the Start menu.

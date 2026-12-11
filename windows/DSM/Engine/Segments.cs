@@ -18,6 +18,7 @@ public sealed class Segment
     internal CancellationTokenSource? Attempt;
     internal CancellationTokenSource? Wake;
     internal bool Stalled;
+    internal bool Recycled; // replaced after a network change or a wake: not a failure
     internal int Failures; // attempts in a row that wrote nothing; stays with the range when it goes back to the pool
 
     public long Length => End - Start + 1;

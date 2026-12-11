@@ -9,6 +9,37 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-11
+
+### Added
+
+- Downloads wait for the network instead of failing. When the connection drops, a download says
+  "Waiting for the network…" and continues by itself when it is back, also after the PC wakes from
+  sleep or moves to another network. It gives up after 24 hours without a network, or 10 minutes
+  without the server, and you can resume it then.
+- The PC stays awake while downloads are running. The screen can still turn off, and closing the lid
+  or pressing the power button still puts the PC to sleep. Turn this off in **Options → General**.
+- Free disk space is checked before a download starts and while it runs. A file that can't fit is
+  refused before anything is downloaded, and **New download** shows how much space is free.
+
+### Changed
+
+- A download that can't reach its server keeps trying for about 12 minutes before it shows an error,
+  instead of 2. It keeps its place among the running downloads while it does.
+- A download whose first request fails for a moment (a busy server, a name that doesn't resolve right
+  away) is tried a few more times before it shows an error.
+- Network errors are in plain words, such as "The server didn't answer in time."
+- A full disk stops a download at once, with what to do, instead of after two minutes of retries.
+
+### Fixed
+
+- Resuming a download behind a Wi-Fi sign-in page, or after its link expired, no longer replaces the
+  part already downloaded with a web page.
+- After a short interruption, downloading starts again as soon as the network is back, not up to
+  30 seconds later.
+- Node.js engine: the same waiting when a server can't be reached, the same check of free space before
+  a download starts, and the same fixes. It does not keep the computer awake.
+
 ## [1.3.0] - 2026-12-11
 
 ### Added

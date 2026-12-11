@@ -1,9 +1,13 @@
+using System.Diagnostics;
 using System.Text.Json;
 using Dsm.Platform;
 
 namespace Dsm.Engine;
 
 public enum DownloadStatus { Queued, Connecting, Downloading, Paused, Completed, Error, Cancelled }
+
+/// <summary>Why a running download is not transferring right now.</summary>
+public enum WaitReason { None, Network, Server }
 
 /// <summary>What the download list stores for each download.</summary>
 public sealed class DownloadRecord
@@ -28,6 +32,9 @@ public sealed class DownloadRecord
     public string? Secrets { get; set; }                          // cookie and authorization, encrypted for this Windows account
 }
 
+/// <summary>The file a download expects: what a reply must match to continue the progress on disk.</summary>
+internal sealed record Expected(long Size, string? ETag, string? LastModified);
+
 public readonly record struct ConnectionInfo(int Number, long Start, long End, long Received, double Speed, string State);
 
 internal sealed class ResumeState
@@ -44,8 +51,8 @@ public sealed partial class DownloadItem
 {
     private const int MaxRetries = 8;
     private const long SaveIntervalMs = 2000;
-    private const long StallMs = 6000;     // reconnect a quiet connection while others are flowing
     private const double MinHelperSpeed = 32 * 1024;
+    private const int FruitlessWaits = 3; // waits in a row after which nothing was written: the server answers, but the transfer can't work
 
     // Timing. Fields rather than constants so tests can shorten them; the app never changes them.
     internal TimeSpan RetryBase = TimeSpan.FromMilliseconds(500); // first wait after a failed attempt, doubled each time
@@ -53,9 +60,33 @@ public sealed partial class DownloadItem
     internal long RecoverMs = 10_000;   // after a server refused connections, re-test one this often
     internal long DeadMs = 30_000;      // reconnect any connection that has been silent this long
     internal long QuietLimitMs = 120_000; // a connection out of options fails the file once nothing was written this long
+    internal long StallMs = 6000;       // reconnect a quiet connection while others are flowing
+    internal TimeSpan WaitProbeBase = TimeSpan.FromSeconds(2);     // first look after the download started waiting, doubled each time
+    internal TimeSpan WaitProbeCap = TimeSpan.FromSeconds(30);     // longest time between looks
+    internal TimeSpan WaitProbeTimeout = TimeSpan.FromSeconds(20); // one look may take this long
+    internal TimeSpan WaitStep = TimeSpan.FromSeconds(2);          // how often Windows is asked whether the network changed
+    internal long NetQuietMs = 3_000;                    // a network failure parks the download once nothing was written this long
+    internal long ChangeStallMs = 3_000;                 // after a network change, replace a connection that stayed silent this long
+    internal long HurryMs = 15_000;                      // ... during this long after the change
+    internal long NetworkWaitLimitMs = 24 * 3_600_000L;  // give up when the network stayed away this long (time awake)
+    internal long ServerWaitLimitMs = 10 * 60_000L;      // give up on a server that can't be reached while the network looks fine
+    internal int StartRetries = 4;                       // extra tries of the first request before a new download fails
+    internal TimeSpan WakeGap = TimeSpan.FromSeconds(20); // the one-second timer was silent this long: the PC slept
+    internal long DiskCheckMs = 5_000;                    // how often a running download looks at the free space (the timer ticks once a second)
+
+    /// <summary>A download waiting for the network stops keeping the PC awake after this long.</summary>
+    internal static TimeSpan AwakeGrace = TimeSpan.FromMinutes(5);
+
+    /// <summary>Tests: make a write at this position fail with this exception.</summary>
+    internal static Func<DownloadItem, long, Exception?>? WriteFault;
 
     internal const string FileChanged =
         "The file on the server changed while it was downloading. Resume to download it again from the beginning.";
+    internal const string SignInPage =
+        "The network answers with a sign-in page instead of the file. Sign in to the network; the download continues by itself.";
+    internal const string WebPageInstead =
+        "The server answered with a web page instead of the file. The link may have expired, or the network needs a sign-in. The part already downloaded was kept.";
+    internal const string NoNetwork = "There is no network connection.";
 
     private readonly object _sync = new();
     private readonly Throttle _limiter = new();
@@ -81,6 +112,19 @@ public sealed partial class DownloadItem
     private string? _validator;
     private string? _sealed; // the secret headers as they are written to the list
     private bool _finishing; // guarded by _sync: the transfer is done, no more resume saves
+    private object? _gate;   // guarded by _sync: non-null while the segmented transfer waits for the network or the server
+    private Action<WaitReason, Exception>? _park; // guarded by _sync: set while the segmented transfer runs
+    private TaskCompletionSource _poke = new(TaskCreationOptions.RunContinuationsAsynchronously); // guarded by _sync: "look now"
+    private long _netChangedAt; // guarded by _sync
+    private DateTime _lastTickUtc;
+    private DateTime _waitStartedUtc;   // guarded by _sync: the clock for AwakeGrace, unaffected by daylight saving
+    private long _receivedAtGateEnd;    // guarded by _sync: Received when the last wait ended, -1 before the first
+    private int _fruitlessWaits;        // guarded by _sync
+    private volatile bool _thin;           // the .part takes no space until it is written (sparse, or growing)
+    private long _lastDiskCheck;
+    private int _diskChecking;             // 1 while a look at the free space runs
+    private Action<Exception>? _abort;     // guarded by _sync: set while the segmented transfer runs; ends the run with this error
+    private StorageError? _diskError;      // single-connection mode picks this up before its next write
 
     public DownloadItem(DownloadRecord record, Throttle? globalThrottle = null, Func<string, string>? folderFor = null)
     {
@@ -154,6 +198,12 @@ public sealed partial class DownloadItem
     public string? LastModified { get; private set; }
     public double Speed { get; private set; }
 
+    /// <summary>Why a running download is not transferring right now. Not saved in the list.</summary>
+    public WaitReason Waiting { get; private set; }
+
+    /// <summary>Since when it waits, for the tooltip and the keep-awake rule.</summary>
+    public DateTime? WaitingSince { get; private set; }
+
     public string DisplayName => FileName ?? SuggestedName ?? Http.FileNameFromUrl(new Uri(Url));
     public string? TargetPath => FileName is null || Folder.Length == 0 ? null : Path.Combine(Folder, FileName);
     private string PartPath => TargetPath + ".part";
@@ -161,6 +211,17 @@ public sealed partial class DownloadItem
     public bool IsRunning { get { lock (_sync) return _running is { IsCompleted: false }; } }
     public bool IsActive => Status is DownloadStatus.Connecting or DownloadStatus.Downloading;
     public int ActiveConnections { get { lock (_sync) return _active.Count; } }
+
+    /// <summary>True while this download is a reason to keep the PC awake: it runs (also just started by the queue),
+    /// and it has not been waiting for the network or the server for longer than <see cref="AwakeGrace"/>.</summary>
+    public bool KeepsAwake
+    {
+        get
+        {
+            if (!IsRunning || !(IsActive || Status == DownloadStatus.Queued)) return false;
+            lock (_sync) return Waiting == WaitReason.None || DateTime.UtcNow - _waitStartedUtc < AwakeGrace;
+        }
+    }
     public double? EtaSeconds => Size is long size && Speed > 1 ? Math.Max(0, (size - Received) / Speed) : null;
     public double? Fraction => Status == DownloadStatus.Completed ? 1 : Size is long size && size > 0 ? Math.Min(1, (double)Received / size) : null;
 
@@ -320,16 +381,22 @@ public sealed partial class DownloadItem
         }
     }
 
-    /// <summary>Once a second: speeds, stall recycling, connection-limit recovery, progress events.</summary>
+    /// <summary>Once a second: speeds, stall recycling, connection-limit recovery, waking up, progress events.</summary>
     private void Tick()
     {
         try
         {
+            var utc = DateTime.UtcNow; // the wall clock on purpose: it counts time asleep on every .NET version
+            var slept = _lastTickUtc != default && utc - _lastTickUtc > WakeGap;
+            _lastTickUtc = utc;
+            if (slept) OnWake();
+            var net = NetworkWatch.State; // before _sync: it may ask Windows
             var now = Environment.TickCount64;
             var seconds = (now - _lastTick) / 1000.0;
             if (seconds <= 0) return;
             var reschedule = _reschedule;
             var stalled = new List<CancellationTokenSource>();
+            bool park;
             lock (_sync)
             {
                 var flowing = _windowBytes > 0;
@@ -350,7 +417,16 @@ public sealed partial class DownloadItem
                     }
                     var quiet = now - Math.Max(Math.Max(seg.LastDataAt, seg.LastReadAt), seg.AttemptStart);
                     var othersCanHelp = flowing || _active.Count < _limit;
-                    if (seg.Attempt is { } attempt && !seg.IsDone && ((othersCanHelp && quiet > StallMs) || quiet > DeadMs))
+                    // A connection that predates a network change and has been silent since: replace it, without counting a failure.
+                    var heardAt = Math.Max(seg.LastDataAt, seg.LastReadAt);
+                    var hurry = _netChangedAt != 0 && now - _netChangedAt < HurryMs && now - _netChangedAt > ChangeStallMs
+                        && seg.AttemptStart < _netChangedAt && heardAt < _netChangedAt;
+                    if (seg.Attempt is { } old && !seg.IsDone && hurry)
+                    {
+                        seg.Recycled = true;
+                        stalled.Add(old);
+                    }
+                    else if (seg.Attempt is { } attempt && !seg.IsDone && ((othersCanHelp && quiet > StallMs) || quiet > DeadMs))
                     {
                         seg.Stalled = true;
                         stalled.Add(attempt);
@@ -367,16 +443,237 @@ public sealed partial class DownloadItem
                     _limit++; // probe whether the server accepts one more connection now
                     _lastCappedAt = now;
                 }
+                // Every socket went silent while Windows says there is no network: wait for it instead of DeadMs.
+                var heard = _lastProgressAt;
+                foreach (var seg in _active) heard = Math.Max(heard, seg.LastReadAt);
+                park = _park is not null && _gate is null && _active.Count > 0 && now - heard > StallMs
+                    && net is NetState.Offline or NetState.NoInternet;
             }
             foreach (var attempt in stalled) TryCancel(attempt);
+            if (park) Park(WaitReason.Network, new DownloadError(NoNetwork, retryable: true));
+            // The free space, as a task of its own: a network drive that doesn't answer must not hold this timer.
+            if (_thin && Status == DownloadStatus.Downloading && now - _lastDiskCheck >= DiskCheckMs
+                && Interlocked.CompareExchange(ref _diskChecking, 1, 0) == 0)
+            {
+                _lastDiskCheck = now;
+                _ = Task.Run(() =>
+                {
+                    try { CheckSpaceWhileRunning(); }
+                    catch (Exception ex) { ErrorLog.Write(ex, "Disk space check"); }
+                    finally { Volatile.Write(ref _diskChecking, 0); }
+                });
+            }
             reschedule?.Invoke();
-            if (Status == DownloadStatus.Downloading) _ = SaveStateAsync();
+            if (Status == DownloadStatus.Downloading && Waiting == WaitReason.None) _ = SaveStateAsync(); // nothing changes while waiting
             Raise(Progress, "Progress handler");
         }
         catch (Exception ex)
         {
             ErrorLog.Write(ex, "Download timer"); // a timer callback must never take the application down
         }
+    }
+
+    /// <summary>Stop when what is left of this file no longer fits in what is free. No margin here: at this point it is certain.
+    /// Free space drops as soon as bytes are written into a sparse file, so "free" already counts what this download wrote.</summary>
+    private void CheckSpaceWhileRunning()
+    {
+        var left = Size is long total ? total - Received : (long?)null;
+        if (DiskSpace.Free(Folder) is not long free || !(left is long l ? free < l : free < DiskSpace.OtherDriveReserve)) return;
+        var volume = DiskSpace.Volume(Folder);
+        var error = new StorageError(left is long need
+            ? $"Not enough free space on {volume}: {Dsm.Ui.Format.Bytes(need)} of this download is still to come and {Dsm.Ui.Format.Bytes(free)} is free. Free up space, then resume."
+            : $"The drive {volume} is almost full. Free up space, then start the download again.");
+        Action<Exception>? abort;
+        lock (_sync) abort = _abort;
+        if (abort is not null) abort(error);
+        else _diskError = error;
+    }
+
+    private void OnNetworkChanged() => Nudge(everything: false);
+
+    /// <summary>Called by <see cref="Tick"/> when it sees a gap; tests call it directly.</summary>
+    internal void OnWake() => Nudge(everything: true);
+
+    /// <summary>The network changed, or the PC woke: end every back-off wait, and a wait for the network looks at once.
+    /// After a wake every connection is replaced, because every socket is dead after sleep.</summary>
+    private void Nudge(bool everything)
+    {
+        var release = new List<CancellationTokenSource>();
+        TaskCompletionSource poke;
+        lock (_sync)
+        {
+            var now = Environment.TickCount64;
+            _netChangedAt = now;
+            _lastProgressAt = now; // what was silent before says nothing about now
+            foreach (var seg in _active)
+            {
+                if (seg.Wake is { } wake) release.Add(wake);   // try now instead of sitting out a wait of up to 30 s
+                if (everything && seg.Attempt is { } attempt)  // after sleep every socket is dead: replace them all at once
+                {
+                    seg.Recycled = true;
+                    release.Add(attempt);
+                }
+            }
+            poke = _poke;
+        }
+        foreach (var cts in release) TryCancel(cts);
+        poke.TrySetResult(); // a waiting download looks at once; kept until a wait consumes it, so none is lost
+    }
+
+    /// <summary>Wait until the download's own server answers again. Returns its answer, or null when it answers
+    /// with an HTTP error (the usual rules then deal with that). Throws when the limit is reached.
+    /// <paramref name="expect"/>: the file the progress on disk belongs to; null when there is none.</summary>
+    private async Task<ProbeResult?> WaitUntilReachableAsync(WaitReason reason, Exception cause, Expected? expect, CancellationToken ct)
+    {
+        var last = cause;
+        var delay = WaitProbeBase;
+        long waited = 0, sinceReason = 0;
+        var mismatches = 0;
+        try
+        {
+            lock (_sync)
+            {
+                Waiting = reason;
+                WaitingSince = DateTime.Now;
+                _waitStartedUtc = DateTime.UtcNow;
+                Speed = 0;
+            }
+            await SaveStateAsync(force: true);
+            var seen = NetworkWatch.State; // what Windows said when the last look was decided
+            while (true)
+            {
+                // Sit out the delay in short steps. A network event, a wake, or a change in what Windows reports ends it early.
+                var left = Jitter(delay);
+                while (left > TimeSpan.Zero)
+                {
+                    var step = left < WaitStep ? left : WaitStep;
+                    var started = Stopwatch.GetTimestamp();
+                    var poked = await PokedAsync(step, ct);
+                    // Time asleep is not time waited: each step counts at most its planned length.
+                    var took = (long)Math.Min(Stopwatch.GetElapsedTime(started).TotalMilliseconds, step.TotalMilliseconds);
+                    waited += took;
+                    sinceReason += took;
+                    left -= step;
+                    if (poked || NetworkWatch.State != seen) break;
+                }
+
+                var net = NetworkWatch.State;
+                seen = net; // a change while the look runs is noticed at the next step, not lost
+                var now = reason;
+                var looking = Stopwatch.GetTimestamp();
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(WaitProbeTimeout);
+                    var info = await Http.ProbeAsync(new Uri(Url), Headers, timeout.Token);
+                    if (expect is null ? !LooksLikeSignIn(info, net) : Continues(expect, info)) return info;
+                    // The server answered, but not with this file. A web page while Windows reports no internet is a
+                    // sign-in page, most likely: keep what is on disk and keep waiting. Anything else is believed.
+                    if (expect is null || (net is NetState.Offline or NetState.NoInternet && IsWebPageReply(info)))
+                    {
+                        now = WaitReason.Network;
+                        last = new DownloadError(SignInPage);
+                    }
+                    else if (++mismatches >= 2)
+                    {
+                        throw new DownloadError(IsWebPageReply(info) && !IsWebPageName(DisplayName) ? WebPageInstead : FileChanged);
+                    }
+                }
+                catch (HttpStatusError) when (!ct.IsCancellationRequested)
+                {
+                    return null; // the server answers again
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested && Http.IsTransport(ex))
+                {
+                    last = ex;
+                    now = net is NetState.Offline or NetState.NoInternet || Http.IsNoRoute(ex) ? WaitReason.Network : WaitReason.Server;
+                }
+                // The look counts too, at most its own limit: otherwise "10 minutes" could take 15.
+                var spent = (long)Math.Min(Stopwatch.GetElapsedTime(looking).TotalMilliseconds, WaitProbeTimeout.TotalMilliseconds);
+                waited += spent;
+                sinceReason += spent;
+                if (now != reason)
+                {
+                    reason = now;
+                    sinceReason = 0;
+                    lock (_sync) Waiting = reason;
+                }
+                var limit = reason == WaitReason.Network ? NetworkWaitLimitMs : ServerWaitLimitMs;
+                if (sinceReason >= limit || waited >= NetworkWaitLimitMs) throw GaveUp(reason, last);
+                delay = TimeSpan.FromMilliseconds(Math.Min(WaitProbeCap.TotalMilliseconds, delay.TotalMilliseconds * 2));
+            }
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                Waiting = WaitReason.None;
+                WaitingSince = null;
+            }
+        }
+    }
+
+    /// <summary>True when a poke arrived (now, or since the last one was consumed); false after <paramref name="step"/>.
+    /// A poke is consumed by exactly one call: the completed source is swapped for a fresh one under the lock.</summary>
+    private async Task<bool> PokedAsync(TimeSpan step, CancellationToken ct)
+    {
+        TaskCompletionSource poke;
+        lock (_sync) poke = _poke;
+        if (!poke.Task.IsCompleted)
+        {
+            try { await poke.Task.WaitAsync(step, ct); }
+            catch (TimeoutException) { return false; }
+        }
+        lock (_sync)
+        {
+            if (ReferenceEquals(_poke, poke)) _poke = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        return true;
+    }
+
+    /// <summary>The rule Resume uses (<see cref="LoadSegments"/>), plus "ranges are still supported".</summary>
+    private static bool Continues(Expected expect, ProbeResult info) =>
+        info.Resumable && info.Size == expect.Size && Http.SameValidators(expect.ETag, expect.LastModified, info.ETag, info.LastModified);
+
+    /// <summary>Behind a sign-in page (Windows reports a network without internet) a web page answers every request.</summary>
+    private bool LooksLikeSignIn(ProbeResult info, NetState net) =>
+        net is NetState.NoInternet && IsWebPageReply(info) && !IsWebPageName(DisplayName);
+
+    private static bool IsWebPageReply(ProbeResult info) => string.Equals(info.ContentType, "text/html", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A name a web page is saved under: .htm, .html, .xhtml, .php, .asp, .aspx, or none.</summary>
+    private static bool IsWebPageName(string name) =>
+        Path.GetExtension(name).ToLowerInvariant() is ".htm" or ".html" or ".xhtml" or ".php" or ".asp" or ".aspx" or "";
+
+    private DownloadError GaveUp(WaitReason reason, Exception last) => reason == WaitReason.Network
+        ? new DownloadError($"The network didn't come back within {Span(NetworkWaitLimitMs)}. Resume to continue the download.")
+        : new DownloadError($"The server can't be reached. {Sentence(Http.Describe(last))} Resume to try again.");
+
+    /// <summary>A reason as a sentence of its own: with a full stop.</summary>
+    private static string Sentence(string text)
+    {
+        text = text.Trim();
+        return text.Length == 0 || text[^1] is '.' or '!' or '?' ? text : text + ".";
+    }
+
+    /// <summary>"24 hours", "10 minutes", or "the time allowed" below a minute (tests).</summary>
+    private static string Span(long ms) =>
+        ms >= 3_600_000 && ms % 3_600_000 == 0 ? $"{ms / 3_600_000} hours" : ms >= 60_000 ? $"{ms / 60_000} minutes" : "the time allowed";
+
+    private static TimeSpan Jitter(TimeSpan delay) => delay * (0.8 + Random.Shared.NextDouble() * 0.4); // many downloads must not all look in the same instant
+
+    /// <summary>Stop every connection and wait, if the segmented transfer is running.</summary>
+    private void Park(WaitReason reason, Exception cause)
+    {
+        Action<WaitReason, Exception>? park;
+        lock (_sync) park = _park;
+        park?.Invoke(reason, cause);
+    }
+
+    /// <summary>No connection wrote a byte for more than <paramref name="ms"/>.</summary>
+    private bool QuietFor(long ms)
+    {
+        lock (_sync) return Environment.TickCount64 - _lastProgressAt > ms;
     }
 
     private double HelperSpeed() =>
@@ -434,6 +731,64 @@ public sealed partial class DownloadItem
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>What the progress on disk belongs to, or null when there is none worth keeping.</summary>
+    private Expected? ReadSaved()
+    {
+        try
+        {
+            if (TargetPath is null || !File.Exists(PartPath)) return null;
+            var state = Json.Read<ResumeState>(MetaPath);
+            return state is not null && state.Size > 0 && state.Segments.Sum(s => s.Received) > 0
+                ? new Expected(state.Size, state.ETag, state.LastModified)
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The first request of a run. A hiccup (a busy server, a name that doesn't resolve for a moment) is tried
+    /// again a few times; with no network, or with progress on disk, the download waits instead of failing.
+    /// Progress on disk is never traded for a web page.</summary>
+    private async Task<ProbeResult> ProbeWithPatienceAsync(Expected? saved, CancellationToken ct)
+    {
+        var failures = 0;
+        while (true)
+        {
+            try
+            {
+                var info = await Http.ProbeAsync(new Uri(Url), Headers, ct);
+                if (saved is null || Continues(saved, info)) return info;
+                // There is progress on disk and this reply can't continue it. A web page while Windows reports no
+                // internet is a sign-in page, most likely: wait for the network instead.
+                if (IsWebPageReply(info) && NetworkWatch.State is NetState.Offline or NetState.NoInternet)
+                {
+                    if (await WaitUntilReachableAsync(WaitReason.Network, new DownloadError(SignInPage), saved, ct) is { } back) return back;
+                    continue; // the server answers with an HTTP error: ask it the normal way
+                }
+                if (IsWebPageReply(info) && !IsWebPageName(DisplayName))
+                    throw new DownloadError(WebPageInstead); // keeps the partial file: nothing was touched yet
+                return info; // the file changed on the server: the caller starts over, as before
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested && (Http.IsTransport(ex) || ex is HttpStatusError { Retryable: true }))
+            {
+                var transport = Http.IsTransport(ex);
+                var reason = !transport ? WaitReason.None
+                    : NetworkWatch.State is NetState.Offline or NetState.NoInternet || (saved is not null && Http.IsNoRoute(ex)) ? WaitReason.Network
+                    : WaitReason.Server;
+                if (reason != WaitReason.Network && ++failures <= StartRetries)
+                {
+                    await Task.Delay(Backoff(failures), ct); // a DNS hiccup, a 502, a busy server: try again shortly
+                    continue;
+                }
+                if (reason == WaitReason.None || (reason == WaitReason.Server && saved is null)) throw; // a new download that can't reach its server fails after a few tries
+                if (await WaitUntilReachableAsync(reason, ex, saved, ct) is { } info) return info;
+                failures = 0; // the server answers again, with an HTTP error: ask it the normal way
+            }
         }
     }
 

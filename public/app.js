@@ -7,6 +7,7 @@ const addUrl = $("#add-url");
 const rows = new Map();
 let lastDownloads = [];
 let settingsDirty = false;
+let lastSettings = null; // the settings as the server last sent them: limits the page doesn't show are kept
 let snapshots = 0; // live updates received
 
 // Same colours as the desktop app: green = running or done, yellow = paused or waiting, red = failed.
@@ -129,6 +130,17 @@ function saveSettings() {
         globalSpeedLimit: Math.max(0, Number($("#set-limit").value) || 0) * 1024,
         maxConcurrent: Number($("#set-concurrent").value) || 1,
         downloadDir: $("#set-dir").value,
+        schedule: {
+          start: $("#set-start").value || null,
+          stop: $("#set-stop").value || null,
+          // The page edits the first limit. Others, set through the API, are kept as they are.
+          limits: [
+            ...($("#set-from").value && $("#set-to").value
+              ? [{ from: $("#set-from").value, to: $("#set-to").value, bytesPerSecond: Math.max(0, Number($("#set-rate").value) || 0) * 1024 }]
+              : []),
+            ...(lastSettings?.schedule?.limits ?? []).slice(1),
+          ],
+        },
       });
     } catch (err) {
       showFormError(err.message);
@@ -137,14 +149,24 @@ function saveSettings() {
     }
   }, 500);
 }
-for (const id of ["#set-limit", "#set-concurrent", "#set-dir"]) $(id).addEventListener("input", saveSettings);
+for (const id of ["#set-limit", "#set-concurrent", "#set-dir", "#set-start", "#set-stop", "#set-from", "#set-to", "#set-rate"]) {
+  $(id).addEventListener("input", saveSettings);
+}
 
 function applySettings(settings) {
   if (settingsDirty || !settings) return;
+  lastSettings = settings;
+  const schedule = settings.schedule ?? {};
+  const first = schedule.limits?.[0];
   const fields = [
     ["#set-limit", Math.round(settings.globalSpeedLimit / 1024)],
     ["#set-concurrent", settings.maxConcurrent],
     ["#set-dir", settings.downloadDir],
+    ["#set-start", schedule.start ?? ""],
+    ["#set-stop", schedule.stop ?? ""],
+    ["#set-from", first?.from ?? ""],
+    ["#set-to", first?.to ?? ""],
+    ["#set-rate", first ? Math.round(first.bytesPerSecond / 1024) : 0],
   ];
   for (const [id, value] of fields) {
     if (document.activeElement !== $(id)) $(id).value = value;
@@ -461,5 +483,9 @@ source.onmessage = (event) => {
   render(data.downloads);
   snapshots++;
   applySettings(data.settings);
+  // The limit in force, when it is the schedule's: the limit box keeps showing the overall limit.
+  const scheduled = $("#limit-state");
+  scheduled.hidden = !data.limitScheduled;
+  setText(scheduled, data.limitScheduled ? (data.speedLimit > 0 ? `limit ${formatBytes(data.speedLimit)}/s (schedule)` : "no limit (schedule)") : "");
 };
 source.onerror = () => setConnection("offline", "Reconnecting… is the app still running?");

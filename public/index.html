@@ -21,6 +21,7 @@
     <div class="totals">
       <span id="total-speed">0 B/s</span>
       <span class="muted" id="total-active">0 active</span>
+      <span class="muted" id="limit-state" hidden></span>
     </div>
   </header>
 
@@ -52,6 +53,14 @@
         <span>Save to folder</span>
         <input id="set-dir" type="text" spellcheck="false">
       </label>
+      <fieldset class="schedule">
+        <legend>Schedule</legend>
+        <label class="field"><span>Start at</span><input id="set-start" type="time"></label>
+        <label class="field"><span>Pause at</span><input id="set-stop" type="time"></label>
+        <label class="field"><span>Limit from</span><input id="set-from" type="time"></label>
+        <label class="field"><span>until</span><input id="set-to" type="time"></label>
+        <label class="field"><span>to (KB/s, 0 = unlimited)</span><input id="set-rate" type="number" min="0" step="64" value="0"></label>
+      </fieldset>
     </section>
 
     <section aria-labelledby="downloads-heading">

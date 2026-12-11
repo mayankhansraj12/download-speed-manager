@@ -1713,3 +1713,39 @@ test("a finished file is compared with its checksum before it gets its name", as
     await srv.close();
   }
 });
+
+test("a check that is stopped leaves a finished download; it can be made later", async () => {
+  const body = randomBytes(4 * MB);
+  const srv = await serve(body);
+  try {
+    await withTemp(async (dir) => {
+      let blocks = 0;
+      const slow = { tuning: { afterHashBlock: async () => { blocks++; await wait(300); } } };
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4, checksum: `sha256:${sha(body)}`, checksumFrom: "you" }, slow);
+      const run = d.start();
+      await waitFor(() => d.verifying && blocks > 0, "the check");
+      assert.equal(d.status, "downloading");
+      assert.ok(d.toJSON().verifyProgress > 0 && d.toJSON().verifyProgress < 1);
+      const started = Date.now();
+      await d.pause();
+      await run;
+      assert.ok(Date.now() - started < 1000, `stopping took ${Date.now() - started} ms`);
+      assert.equal(d.status, "completed");
+      assert.equal(d.verify, "unknown");
+      assert.match(d.verifyNote, /stopped/);
+      assert.deepEqual(await readdir(dir), ["test file.bin"]);
+      d.tuning.afterHashBlock = undefined;
+      assert.equal(await d.checkNow(), "verified");
+
+      // The file changes on disk afterwards.
+      await writeFile(d.targetPath, Buffer.concat([body, Buffer.from("x")]));
+      assert.equal(await d.hashIsCurrent(), false);
+      assert.equal(await d.checkNow(), "mismatch");
+      await rm(d.targetPath);
+      assert.equal(await d.checkNow(), "unknown");
+      assert.match(d.verifyNote, /no longer/);
+    });
+  } finally {
+    await srv.close();
+  }
+});

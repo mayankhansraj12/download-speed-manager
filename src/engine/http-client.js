@@ -2,7 +2,7 @@
 import dns from "node:dns";
 import http from "node:http";
 import https from "node:https";
-import { posix } from "node:path";
+import { posix, resolve } from "node:path";
 import { VERSION } from "../version.js";
 
 // Try IPv4 addresses first; it is often the faster, more reliable route. IPv6 stays
@@ -189,14 +189,89 @@ export function fileNameFrom(disposition, url) {
   return sanitizeFileName(name);
 }
 
-/** Make a name safe for Windows and POSIX file systems. */
+// File names from servers, links and the user. The rules match Http.FileNames.cs in the Windows app;
+// test/file-names.json holds the cases both engines must agree on.
+export const MAX_NAME_LENGTH = 200;
+const DROP = /[\u{AD}\u{34F}\u{61C}\u{115F}\u{1160}\u{17B4}\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{2028}-\u{202E}\u{2060}-\u{206F}\u{2800}\u{3164}\u{FEFF}\u{FFA0}\u{FFF9}-\u{FFFB}\u{FDD0}-\u{FDEF}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E007F}]/u;
+const SPACE = /[ \u{A0}\u{1680}\u{2000}-\u{200A}\u{202F}\u{205F}\u{3000}]/u;
+const REPLACE = /[\u{0}-\u{1F}\u{7F}-\u{9F}<>:"/\\|?*\u{D800}-\u{DFFF}]/u;
+const RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|clock\$|(com|lpt)[0-9\u{B9}\u{B2}\u{B3}])$/iu;
+
+/** Make a name safe for Windows and POSIX file systems and honest on screen. */
 export function sanitizeFileName(name) {
-  let clean = String(name ?? "")
-    .replace(/[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/g, "") // these can hide a file's real extension
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_")
-    .trim()
-    .replace(/[. ]+$/, "");
+  let out = "";
+  for (const ch of String(name ?? "")) { // by code point; half a surrogate pair arrives alone
+    if (DROP.test(ch) || (ch.codePointAt(0) & 0xfffe) === 0xfffe) continue;
+    if (SPACE.test(ch)) {
+      if (out && !out.endsWith(" ")) out += " "; // runs of any kind of space become one; none at the start
+    } else out += REPLACE.test(ch) ? "_" : ch;
+  }
+  let clean = out.replace(/[ .]+$/, "");
   if (!clean) clean = "download";
-  if (/^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$/i.test(clean)) clean = `_${clean}`;
-  return clean.slice(0, 200);
+  if (isReservedName(clean)) clean = `_${clean}`;
+  return fitName(clean, MAX_NAME_LENGTH);
+}
+
+/** Names Windows keeps for devices and for its own folder files. */
+export function isReservedName(name) {
+  const dot = name.indexOf(".");
+  const stem = (dot < 0 ? name : name.slice(0, dot)).replace(/ +$/, "");
+  return RESERVED.test(stem) || /^(desktop\.ini|thumbs\.db)$/i.test(name);
+}
+
+/** Shorten to `max` UTF-16 units (and `maxBytes` of UTF-8), keeping the extension and whole characters. */
+export function fitName(name, max, maxBytes = Infinity) {
+  if (name.length <= max && Buffer.byteLength(name) <= maxBytes) return name;
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 && name.length - dot <= 16 ? name.slice(dot) : "";
+  const stem = ext ? name.slice(0, -ext.length) : name;
+  let keep = Math.min(stem.length, Math.max(0, max - ext.length));
+  const cut = () => {
+    const last = stem.charCodeAt(keep - 1);
+    if (keep > 0 && last >= 0xd800 && last <= 0xdbff) keep--; // never leave half a pair
+    return stem.slice(0, keep);
+  };
+  let short = cut();
+  while (keep > 0 && Buffer.byteLength(short + ext) > maxBytes) {
+    keep--;
+    short = cut();
+  }
+  short = short.replace(/[ .]+$/, "");
+  return (short || "download") + ext;
+}
+
+/** Fit a name to the folder it will be saved in, leaving room for " (999)" and ".part.dsm.tmp". */
+export function fitToDir(dir, name) {
+  const helpers = " (999)".length + ".part.dsm.tmp".length;
+  if (process.platform === "win32") {
+    const room = 259 - (resolve(dir).length + 1) - helpers; // the whole path within 259 characters where it can
+    return fitName(name, Math.min(MAX_NAME_LENGTH, Math.max(32, room)));
+  }
+  return fitName(name, MAX_NAME_LENGTH, 255 - helpers); // Linux and macOS count bytes
+}
+
+// Types that run code when opened, and the types a name might pose as. Keep both lists equal to
+// Programs and Decoys in windows/DSM/Engine/Http.FileNames.cs; the tests compare them.
+export const PROGRAMS = new Set(
+  ("exe com scr pif cpl msi msp msix msixbundle appx appxbundle appinstaller bat cmd ps1 psm1 vbs vbe js jse wsf wsh hta " +
+    "jar lnk url scf reg msc inf dll chm application docm dotm xlsm xltm xlam pptm ppam").split(" "),
+);
+export const DECOYS = new Set(
+  ("mp4 mkv avi mov wmv flv webm m4v mpg mpeg 3gp ts m2ts vob mp3 flac wav aac m4a ogg opus wma aiff " +
+    "pdf doc docx xls xlsx ppt pptx txt rtf odt ods odp epub csv zip rar 7z tar gz tgz bz2 xz zst iso cab " +
+    "jpg jpeg png gif webp bmp tif tiff svg heic psd").split(" "),
+);
+
+/** "exe" for "Setup.EXE"; "" when there is no dot. */
+export function extensionOf(name) {
+  const dot = name.lastIndexOf(".");
+  return dot < 0 ? "" : name.slice(dot + 1).trim().toLowerCase();
+}
+
+/** "program": the type runs code when opened. "disguised": the name also poses as another type. */
+export function nameRisk(name) {
+  const ext = extensionOf(name);
+  if (!PROGRAMS.has(ext)) return "none";
+  const rest = name.slice(0, name.lastIndexOf(".")).replace(/[ .]+$/, "");
+  return DECOYS.has(extensionOf(rest)) ? "disguised" : "program";
 }

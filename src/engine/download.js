@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  HttpError, RangeReplyError, checkRange, isRetryable, probe, request, sameValidators, sanitizeFileName,
+  HttpError, RangeReplyError, checkRange, fitToDir, isRetryable, nameRisk, probe, request, sameValidators, sanitizeFileName,
 } from "./http-client.js";
 import { Throttle, sleep } from "./throttle.js";
 import {
@@ -27,6 +27,11 @@ const MIN_HELPER_SPEED = 32 * 1024;
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 const exists = (path) => stat(path).then(() => true, () => false);
 const fail = (message, retryable) => Object.assign(new Error(message), { retryable });
+const SECRET_HEADERS = ["cookie", "authorization"];
+
+/** The headers without cookie and Authorization: what a finished download keeps. */
+export const withoutSecrets = (headers) =>
+  Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => !SECRET_HEADERS.includes(name.toLowerCase())));
 
 export class Download extends EventEmitter {
   #abort = null;
@@ -155,13 +160,14 @@ export class Download extends EventEmitter {
       error: this.error,
       createdAt: this.createdAt,
       completedAt: this.completedAt,
+      risk: nameRisk(this.fileName ?? this.suggestedName ?? ""), // "program" or "disguised": the web page says so
       segments: this.resumable ? serializeSegments(this.segments) : [],
     };
   }
 
   /** What the manager persists to recreate this download after a restart. */
   toRecord() {
-    const { segments, speed, eta, activeConnections, ...rest } = this.toJSON();
+    const { segments, speed, eta, activeConnections, risk, ...rest } = this.toJSON();
     return { ...rest, fileName: this.fileName, suggestedName: this.suggestedName, headers: this.headers };
   }
 
@@ -185,7 +191,7 @@ export class Download extends EventEmitter {
         segments = this.resumable ? await this.#loadSegments() : null;
         fh = await open(this.partPath, segments ? "r+" : "w+");
       } else {
-        ({ name: this.fileName, fh } = await claimName(this.dir, this.suggestedName ?? info.fileName));
+        ({ name: this.fileName, fh } = await claimName(this.dir, fitToDir(this.dir, this.suggestedName ?? info.fileName)));
       }
 
       try {
@@ -211,6 +217,7 @@ export class Download extends EventEmitter {
       await this.#saving;
       await rename(this.partPath, this.targetPath);
       await rm(this.metaPath, { force: true });
+      this.headers = withoutSecrets(this.headers); // a finished download needs no sign-in: gone from memory and the next save
       this.completedAt = Date.now();
       this.#setStatus("completed");
     } catch (err) {

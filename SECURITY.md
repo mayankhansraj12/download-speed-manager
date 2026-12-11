@@ -22,7 +22,8 @@ reproduce it.
   native-messaging host without the user's action.
 - The installer and uninstaller: writing outside the chosen folder, or removing files they didn't create.
 - File handling: a server that can make the app write outside the download folder (for example through
-  a crafted file name or redirect).
+  a crafted file name or redirect), a name that hides a file's real type, a finished file left without
+  the internet mark while the option is on, and cookies that can be read from the saved download list.
 
 ## How releases are protected
 

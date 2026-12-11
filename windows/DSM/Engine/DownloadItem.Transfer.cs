@@ -12,6 +12,8 @@ public sealed partial class DownloadItem
         _lastTick = Environment.TickCount64;
         _windowBytes = 0;
         _fatal = null;
+        lock (_sync) _finishing = false;
+        Mark = null;
         LastTryAt = DateTime.Now;
         using var timer = new System.Threading.Timer(_ => Tick(), null, 1000, 1000);
         try
@@ -34,7 +36,7 @@ public sealed partial class DownloadItem
             System.IO.Directory.CreateDirectory(Folder);
 
             List<Segment>? segments = null;
-            if (FileName is null) FileName = ClaimName(Folder, name);
+            if (FileName is null) FileName = ClaimName(Folder, Http.FitToFolder(Folder, name));
             else if (Resumable) segments = LoadSegments();
             if (segments is null) PreparePartFile(PartPath, Resumable ? Size : null);
 
@@ -61,17 +63,40 @@ public sealed partial class DownloadItem
                 }
             }
 
+            lock (_sync) _finishing = true;
             await _saveLock.WaitAsync(CancellationToken.None); // let an in-flight resume save finish
             _saveLock.Release();
+
+            // Mark of the Web: stamped before the final name exists, then checked by Windows under that name.
+            var source = (FinalUrl ?? new Uri(Url)).AbsoluteUri;
+            Headers.TryGetValue("referer", out var referrer);
+            var stamp = MarkOfTheWeb.Stamp(PartPath, [Url, source, referrer], source, referrer);
             MoveIntoPlace();
+
+            Checking = true;
+            var (blocked, result) = await MarkOfTheWeb.CheckAsync(TargetPath!, source, referrer, ct);
+            Checking = false;
+            if (blocked)
+            {
+                Mark = MarkResult.Blocked;
+                throw new DownloadError(MarkOfTheWeb.Describe(result));
+            }
+            Mark = stamp is MarkResult.NotSupported or MarkResult.Failed && MarkOfTheWeb.Read(TargetPath!) is not null
+                ? MarkResult.Marked // Windows managed what our own write could not
+                : stamp;
+
+            ForgetSecrets();
             CompletedAt = DateTime.Now;
             Speed = 0;
             SetStatus(DownloadStatus.Completed);
         }
         catch (Exception ex)
         {
+            Checking = false;
             var stopped = ct.IsCancellationRequested;
             if (!stopped) Error = Http.Describe(ex);
+            if (!stopped && SecretsUnreadable && ex is HttpStatusError { Status: 401 or 403 })
+                Error += ". The sign-in saved with this download can't be read on this PC or Windows account. Start it again from the browser.";
             // Discard before the status event, so every listener and the saved list see the reset values.
             if (stopped && _cancelRequested) await DiscardAsync();
             else await SaveStateAsync(force: true);

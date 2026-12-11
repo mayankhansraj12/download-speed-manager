@@ -169,6 +169,9 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: progress; transition: opac
 .row-top, .row-bottom { display: flex; align-items: center; gap: 12px; }
 .row-top { justify-content: space-between; margin-bottom: 8px; }
 .name { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* "program" next to the name, pushed against it so the status stays on the right. */
+.risk { flex: none; margin-right: auto; margin-left: -4px; font-size: 12px; font-weight: 600; color: var(--warn-text); }
+.risk[data-risk="disguised"] { color: var(--danger-text); }
 .status {
   flex: none; padding: 1px 8px; border: 1px solid transparent; border-radius: 999px;
   font-size: 12px; font-weight: 600; text-transform: capitalize;

@@ -13,6 +13,7 @@ internal sealed class AddDownloadForm : Form
     private readonly ComboBox _category = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly NumericUpDown _connections = new() { Minimum = 1, Maximum = 32, Width = 60 };
     private readonly Label _info = UiKit.Caption("", muted: true);
+    private readonly Label _nameNote = UiKit.Caption("", muted: true); // "This file is a program" under the name
     private readonly PictureBox _icon = new() { SizeMode = PictureBoxSizeMode.CenterImage };
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 600 };
     private CancellationTokenSource? _probe;
@@ -31,6 +32,8 @@ internal sealed class AddDownloadForm : Form
         _url.Width = width;
         _name.Width = width;
         _info.MaximumSize = new Size(width, 0); // a long error wraps instead of widening the dialog
+        _nameNote.MaximumSize = new Size(width, 0);
+        _nameNote.Visible = false;
         _folder.Width = width - LogicalToDeviceUnits(100);
         _category.Items.AddRange(Categories.All);
         _connections.Value = Math.Clamp(prefill.Connections ?? settings.DefaultConnections, 1, 32);
@@ -47,13 +50,15 @@ internal sealed class AddDownloadForm : Form
         grid.Controls.Add(UiKit.Caption("File name"), 0, 2);
         grid.Controls.Add(_name, 1, 2);
         grid.SetColumnSpan(_name, 2);
-        grid.Controls.Add(UiKit.Caption("Save to"), 0, 3);
-        grid.Controls.Add(_folder, 1, 3);
-        grid.Controls.Add(UiKit.Button("Browse…", (_, _) => BrowseFolder()), 2, 3);
-        grid.Controls.Add(UiKit.Caption("Category"), 0, 4);
+        grid.Controls.Add(_nameNote, 1, 3);
+        grid.SetColumnSpan(_nameNote, 2);
+        grid.Controls.Add(UiKit.Caption("Save to"), 0, 4);
+        grid.Controls.Add(_folder, 1, 4);
+        grid.Controls.Add(UiKit.Button("Browse…", (_, _) => BrowseFolder()), 2, 4);
+        grid.Controls.Add(UiKit.Caption("Category"), 0, 5);
         var options = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, WrapContents = false };
         options.Controls.AddRange([_category, UiKit.Caption("   Connections"), _connections]);
-        grid.Controls.Add(options, 1, 4);
+        grid.Controls.Add(options, 1, 5);
         grid.SetColumnSpan(options, 2);
 
         var start = UiKit.Button("Start download", (_, _) => Finish(startNow: true));
@@ -71,9 +76,11 @@ internal sealed class AddDownloadForm : Form
         _folderEdited = !string.IsNullOrEmpty(prefill.Folder);
         SelectCategory(Categories.For(prefill.FileName ?? Shell.FileNameFromUrl(prefill.Url)));
         if (_folderEdited) _folder.Text = prefill.Folder!;
+        ShowNameNote();
 
         _url.TextChanged += (_, _) => { _debounce.Stop(); _debounce.Start(); };
         _name.TextChanged += (_, _) => { if (!_updating) _nameEdited = true; };
+        _name.TextChanged += (_, _) => ShowNameNote(); // also for names the link check fills in
         _folder.TextChanged += (_, _) => { if (!_updating) _folderEdited = true; };
         _category.SelectedIndexChanged += (_, _) => { if (!_folderEdited) SetFolder(_settings.FolderFor((string)_category.SelectedItem!)); };
         _debounce.Tick += (_, _) => { _debounce.Stop(); _ = CheckLinkAsync(); };
@@ -125,6 +132,16 @@ internal sealed class AddDownloadForm : Form
     {
         _info.Text = text;
         _info.ForeColor = color;
+    }
+
+    /// <summary>Say plainly when the file is a program, and warn when its name poses as another type.</summary>
+    private void ShowNameNote()
+    {
+        var name = Http.Sanitize(_name.Text);
+        var risk = _name.Text.Trim().Length == 0 ? NameRisk.None : Http.RiskOf(name);
+        _nameNote.Text = risk == NameRisk.None ? "" : Http.DescribeRisk(name) ?? "";
+        _nameNote.ForeColor = risk == NameRisk.Disguised ? Theme.DangerText : Theme.WarningText;
+        _nameNote.Visible = risk != NameRisk.None;
     }
 
     private void SetName(string name)

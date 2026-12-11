@@ -19,6 +19,12 @@ const TONE = {
   cancelled: "danger",
 };
 
+// What the engine found in a file name (d.risk): the type runs code, or the name poses as another type.
+const RISK_TEXT = {
+  program: "program",
+  disguised: "looks like another type, is a program",
+};
+
 function formatEta(seconds) {
   if (seconds === null || seconds === undefined) return "";
   const h = Math.floor(seconds / 3600);
@@ -206,7 +212,14 @@ function renderRow(d) {
   const label = displayName(d);
   const name = row.querySelector(".name");
   setText(name, label);
-  name.title = label === d.url ? d.url : `${label}\n${d.url}`;
+  // Say what the file really is: a program, or a program whose name poses as another type.
+  const risk = RISK_TEXT[d.risk] ?? "";
+  const riskNote = row.querySelector(".risk");
+  setText(riskNote, risk);
+  riskNote.hidden = !risk;
+  riskNote.dataset.risk = d.risk ?? "none";
+  const title = label === d.url ? d.url : `${label}\n${d.url}`;
+  name.title = risk ? `${risk[0].toUpperCase()}${risk.slice(1)}\n${title}` : title;
   const status = row.querySelector(".status");
   setText(status, d.status);
   status.dataset.status = d.status;

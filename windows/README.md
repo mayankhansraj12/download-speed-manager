@@ -86,6 +86,9 @@ if needed. No local web server is involved.
 | Notification area | Keeps running when the window is closed; tray menu for add, pause all, speed limit, exit |
 | Start with Windows | Optional, per user |
 | IPv4 first | Like IDM; IPv6 is used automatically when IPv4 fails |
+| Marked like browser downloads | Finished files get the `Zone.Identifier` mark (Mark of the Web) before they take their final name, then Windows and the antivirus check them; a file they remove is shown as blocked. Intranet and trusted sites are left unmarked, as browsers do. **Options → Save to** turns it off |
+| Honest file names | Hidden and direction characters are removed, runs of spaces close up, reserved names get a `_`, and long names are shortened to fit the folder without losing the extension. *New download* and *Download complete* say when a file is a program, or a program named to look like another type |
+| Private sign-ins | Cookies and Authorization headers saved with unfinished downloads are encrypted for your Windows account (DPAPI) and tied to the site; they are removed when the download finishes |
 | Dark and light themes | Windows 11-style colours with a blue accent; dark title bars, menus, lists and dialogs |
 
 ## Updates

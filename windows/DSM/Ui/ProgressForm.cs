@@ -147,7 +147,7 @@ internal sealed class ProgressForm : Form
 
         _status.Text = d.Status switch
         {
-            DownloadStatus.Downloading => $"Downloading with {d.ActiveConnections} of {d.Connections} connections",
+            DownloadStatus.Downloading => d.Checking ? "Checking the file…" : $"Downloading with {d.ActiveConnections} of {d.Connections} connections",
             DownloadStatus.Error => $"Error: {d.Error}",
             _ => Format.Status(d),
         };

@@ -22,6 +22,9 @@ AppPaths.Isolated = true;
 var testData = Path.Combine(Path.GetTempPath(), "dsm-test-data-" + Guid.NewGuid().ToString("N"));
 AppPaths.DataDir = Path.Combine(testData, "data");
 AppPaths.LocalDir = Path.Combine(testData, "local");
+// Finished test downloads must not call the real Windows attachment API; the mark tests turn it on through WithMark.
+MarkOfTheWeb.Enabled = false;
+MarkOfTheWeb.HeldOff = true;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -49,6 +52,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("shutdown pauses running downloads and starts nothing new", ShutdownStartsNothing),
     ("segment takeover math", SegmentMath),
     ("file names are safe on Windows", FileNames),
+    ("a server can't disguise or hide a file's type", ServerNames),
     ("sizes and speeds keep a steady width", Formats),
     ("clipboard: links restored by dictation tools aren't offered again", ClipboardRestores),
     ("browser status says what is known, and no more", BrowserStatusRules),
@@ -62,6 +66,15 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a test data folder keeps the app away from the registry", IsolatedCopy),
     ("errors on background threads are written to errors.log", BackgroundErrorsLogged),
     ("a failing listener doesn't change a download's result", ListenerErrorsContained),
+    ("cookies in the download list are encrypted and leave it when a download finishes", SecretsAtRest),
+    ("a download list from an older version is converted when it is opened", SecretsMigration),
+    ("secrets from another account, another site or a damaged list are ignored, not fatal", SecretsUnreadableElsewhere),
+    ("finished downloads carry the Mark of the Web before they get their final name", MarkApplied),
+    ("the mark follows the setting, Windows zones and policy", MarkRules),
+    ("a file removed by security software is reported as blocked, not complete", MarkBlocked),
+    ("a slow security check doesn't hold a finished download", MarkSlowCheck),
+    ("Windows accepts an ordinary file and never loses one to a long address or path", MarkWithWindows),
+    ("the download folder's drive is asked whether it can keep the mark", MarkDrive),
 };
 
 var only = args.Length > 0 ? args[0] : null;
@@ -564,7 +577,87 @@ static Task FileNames()
     Check(Http.Sanitize("a\u200Bb\u2066c\uFEFF.txt") == "abc.txt", "zero-width and isolate characters are dropped");
     Check(Http.FileNameFromUrl(new Uri("http://x/a/setup%20v2.exe?token=1")) == "setup v2.exe", "URL names");
     Check(Categories.For("movie.mkv") == "Video" && Categories.For("x.unknown") == "Other", "categories");
+
+    // The cases shared with the Node.js tests (test/file-names.json): both cleaners must give the same names.
+    using var cases = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "file-names.json")));
+    static string Escaped(string text) => string.Concat(text.Select(c => c is >= ' ' and < (char)0x7F ? c.ToString() : $"\\u{(int)c:X4}"));
+    foreach (var pair in cases.RootElement.GetProperty("clean").EnumerateArray())
+    {
+        var (input, expected) = (pair[0].GetString()!, pair[1].GetString()!);
+        var once = Http.Sanitize(input);
+        Check(once == expected, $"'{Escaped(input)}' became '{Escaped(once)}', expected '{Escaped(expected)}'");
+        Check(Http.Sanitize(expected) == expected, $"'{Escaped(expected)}' changes when cleaned again");
+    }
+    static string Build(JsonElement spec) =>
+        string.Concat(Enumerable.Repeat(spec.GetProperty("repeat")[0].GetString()!, spec.GetProperty("repeat")[1].GetInt32()))
+        + spec.GetProperty("tail").GetString();
+    foreach (var spec in cases.RootElement.GetProperty("long").EnumerateArray())
+    {
+        var (input, expected) = (Build(spec), Build(spec.GetProperty("expect")));
+        var once = Http.Sanitize(input);
+        Check(once == expected, $"a {input.Length}-unit name became {once.Length} units ending '{Escaped(once[^Math.Min(8, once.Length)..])}'");
+        Check(Http.Sanitize(expected) == expected, $"the shortened {expected.Length}-unit name changes when cleaned again");
+    }
+    foreach (var pair in cases.RootElement.GetProperty("risk").EnumerateArray())
+    {
+        var (name, expected) = (pair[0].GetString()!, pair[1].GetString()!);
+        var risk = Http.RiskOf(name).ToString().ToLowerInvariant();
+        Check(risk == expected, $"{name}: {risk}, expected {expected}");
+    }
+    Check(Http.Sanitize("a" + (char)0xD800 + "b.txt") == "a_b.txt", "half a surrogate pair is replaced");
+
+    Check(Http.FitToFolder(@"C:\d", "short.txt") == "short.txt", "a short name is left alone");
+    var folder36 = @"C:\" + new string('f', 33);
+    var name202 = new string('n', 198) + ".bin";
+    var fitted = Http.FitToFolder(folder36, name202);
+    Check(fitted.Length == 200 && fitted.EndsWith(".bin"), $"{fitted.Length} units in a 36-character folder");
+    Check(Path.Combine(folder36, fitted).Length + " (999)".Length + ".part.dsm.tmp".Length == 256, "the longest helper path is 256 characters");
+    var deep = Http.FitToFolder(@"C:\" + new string('f', 247), new string('n', 100) + ".pdf");
+    Check(deep.Length == 32 && deep.EndsWith(".pdf"), $"a deep folder gives '{deep}'");
+
+    Check(Http.DescribeRisk("report.pdf.exe") is { } warning && warning.Contains(".pdf") && warning.Contains(".exe"), "the disguise is named");
+    Check(Http.DescribeRisk("setup.exe")?.Contains("program") == true, "a program is named");
+    Check(Http.DescribeRisk("notes.txt") is null, "a document gets no warning");
     return Task.CompletedTask;
+}
+
+static async Task ServerNames()
+{
+    var body = RandomNumberGenerator.GetBytes(64 * KB);
+    var rows = new (string Disposition, Func<string, bool> Expected, string Why)[]
+    {
+        ("attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe", n => n == "invoicefdp.exe", "an RFC 5987 name with a right-to-left override"),
+        ("attachment; filename=\"=?UTF-8?B?aW52b2ljZeKArmZkcC5leGU=?=\"", n => n == "invoicefdp.exe", "a MIME-encoded name with a right-to-left override"),
+        ("attachment; filename=\"report.pdf" + new string(' ', 40) + ".exe\"", n => n == "report.pdf .exe", "spaces that push the extension out of view"),
+        ("attachment; filename=\"" + new string('a', 300) + ".pdf\"", n => n.EndsWith(".pdf") && n.Length < 300, "a name too long for the folder"),
+        ("attachment; filename=CON.txt", n => n == "_CON.txt", "a reserved device name"),
+        ("attachment; filename=\"trailing.exe. . \"", n => n == "trailing.exe", "dots and spaces Windows would drop"),
+    };
+    foreach (var (disposition, expected, why) in rows)
+    {
+        using var server = new RangeServer(body) { Disposition = disposition };
+        await WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/file", dir, 2);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, $"{why}: {d.Error}");
+            Check(expected(d.FileName!), $"{why}: saved as '{d.FileName}'");
+            Check(d.TargetPath!.Length + " (999)".Length + ".part.dsm.tmp".Length <= 259, $"{why}: a {d.TargetPath.Length}-character path");
+            Check(Names(dir).SequenceEqual([d.FileName!]), $"{why}: files " + string.Join(", ", Names(dir)));
+        });
+    }
+
+    using (var server = new RangeServer(body) { Disposition = "inline" })
+    {
+        await WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/%E2%80%AEevil%2F..%5Cb.exe", dir, 2);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, d.Error);
+            Check(d.FileName == "evil_.._b.exe", $"the name from the link was '{d.FileName}'");
+            Check(Names(dir).SequenceEqual(["evil_.._b.exe"]), "files: " + string.Join(", ", Names(dir)));
+        });
+    }
 }
 
 static Task Formats()
@@ -959,6 +1052,417 @@ static async Task ListenerErrorsContained()
             AppPaths.DataDir = previous;
         }
     });
+}
+
+static async Task SecretsAtRest()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body) { Accepts = head => head.Contains("Cookie: session=SECRET-COOKIE") };
+    await WithDataDir(async dir =>
+    {
+        var list = Path.Combine(dir, "data", "downloads.json");
+        await SaveSignedInDownload(server, dir);
+        var text = File.ReadAllText(list);
+        Check(!text.Contains("SECRET-COOKIE") && !text.Contains("SECRET-TOKEN"), "the list holds a readable secret:\n" + text);
+        Check(text.Contains("\"secrets\": \"dpapi:") && text.Contains("https://example.com/page"), "the list lacks the protected text or the referer:\n" + text);
+
+        var queue = SecretsQueue(dir);
+        queue.Load();
+        var bytes = File.ReadAllBytes(list);
+        queue.Flush();
+        Check(File.ReadAllBytes(list).SequenceEqual(bytes), "an unchanged list is written byte for byte the same");
+        var item = queue.Items.Single();
+        Check(item.Headers.GetValueOrDefault("cookie") == "session=SECRET-COOKIE", "the cookie is back after loading");
+        Check(item.Headers.GetValueOrDefault("authorization") == "Bearer SECRET-TOKEN", "Authorization is back after loading");
+        Check(!item.SecretsUnreadable, "readable on this account");
+
+        queue.Resume(item);
+        await WaitUntil(() => item.Status is DownloadStatus.Completed or DownloadStatus.Error, "the download to finish");
+        Check(item.Status == DownloadStatus.Completed, $"the server wanted the cookie: {item.Error}");
+        await queue.ShutdownAsync();
+        text = File.ReadAllText(list);
+        Check(text.Contains("\"secrets\": null") && !text.Contains("SECRET"), "a finished download keeps its sign-in:\n" + text);
+        Check(item.Headers.ContainsKey("referer") && !item.Headers.ContainsKey("cookie") && !item.Headers.ContainsKey("authorization"),
+            "headers in memory: " + string.Join(", ", item.Headers.Keys));
+    });
+}
+
+static async Task SecretsMigration()
+{
+    await WithDataDir(dir =>
+    {
+        var list = Path.Combine(dir, "data", "downloads.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(list)!);
+        File.WriteAllText(list, $$"""
+            [
+              { "id": "paused", "url": "http://127.0.0.1:9/a.bin", "folder": {{JsonSerializer.Serialize(dir)}}, "status": "Paused",
+                "headers": { "cookie": "session=OLD-PLAIN", "referer": "http://127.0.0.1:9/page" } },
+              { "id": "done", "url": "http://127.0.0.1:9/b.bin", "fileName": "b.bin", "folder": {{JsonSerializer.Serialize(dir)}}, "status": "Completed",
+                "headers": { "cookie": "session=OLD-PLAIN", "authorization": "Basic OLD-PLAIN" } }
+            ]
+            """);
+        var queue = SecretsQueue(dir);
+        queue.Load();
+        var text = File.ReadAllText(list);
+        Check(!text.Contains("OLD-PLAIN"), "the converted list still holds the cookie:\n" + text);
+        Check(text.Contains("\"secrets\": \"dpapi:") && text.Contains("http://127.0.0.1:9/page"), "the paused download keeps its sign-in and referer:\n" + text);
+        Check(queue.Find("paused")!.Headers.GetValueOrDefault("cookie") == "session=OLD-PLAIN", "the paused download has its cookie in memory");
+        var done = queue.Find("done")!;
+        Check(!done.Headers.ContainsKey("cookie") && !done.Headers.ContainsKey("authorization"), "the finished download dropped its sign-in");
+        return Task.CompletedTask;
+    });
+}
+
+static async Task SecretsUnreadableElsewhere()
+{
+    var body = RandomNumberGenerator.GetBytes(256 * KB);
+    using var server = new RangeServer(body) { Accepts = head => head.Contains("Cookie: session=SECRET-COOKIE") };
+    var variants = new (string Name, Action<DownloadRecord> Change)[]
+    {
+        ("a damaged list", r => r.Secrets = Damage(r.Secrets!)),
+        ("a record moved to another site", r => r.Url = r.Url.Replace("127.0.0.1", "localhost")),
+    };
+    foreach (var (name, change) in variants)
+    {
+        await WithDataDir(async dir =>
+        {
+            var list = Path.Combine(dir, "data", "downloads.json");
+            await SaveSignedInDownload(server, dir);
+            var records = Json.Read<List<DownloadRecord>>(list)!;
+            change(records[0]);
+            Json.WriteAtomic(list, records);
+
+            var queue = SecretsQueue(dir);
+            queue.Load();
+            var item = queue.Items.Single();
+            Check(item.Headers.ContainsKey("referer") && !item.Headers.ContainsKey("cookie"), $"{name}: headers " + string.Join(", ", item.Headers.Keys));
+            Check(item.SecretsUnreadable, $"{name}: the sign-in is reported unreadable");
+            queue.Flush();
+            Check(Json.Read<List<DownloadRecord>>(list)![0].Secrets == records[0].Secrets, $"{name}: the protected text is kept as it was");
+
+            if (records[0].Url.Contains("127.0.0.1"))
+            {
+                queue.Resume(item);
+                await WaitUntil(() => item.Status is DownloadStatus.Completed or DownloadStatus.Error, "the download to stop");
+                Check(item.Status == DownloadStatus.Error && item.Error?.Contains("403") == true && item.Error.Contains("can't be read on this PC"),
+                    $"{name}: {item.Status}: {item.Error}");
+            }
+            await queue.ShutdownAsync();
+        });
+    }
+
+    await WithDataDir(async dir =>
+    {
+        Secrets.ProtectOverride = (_, _) => throw new CryptographicException("no profile");
+        try
+        {
+            await SaveSignedInDownload(server, dir);
+            var text = File.ReadAllText(Path.Combine(dir, "data", "downloads.json"));
+            Check(!text.Contains("SECRET") && text.Contains("\"secrets\": null"), "when Windows can't encrypt, nothing secret is written:\n" + text);
+            Check(File.Exists(ErrorLog.FilePath) && !File.ReadAllText(ErrorLog.FilePath).Contains("SECRET"), "one log line, without the value");
+        }
+        finally
+        {
+            Secrets.ProtectOverride = null;
+        }
+    });
+
+    Check(Secrets.Protect(new Dictionary<string, string> { ["referer"] = "https://example.com/" }, "https://example.com/a") is null, "no secrets, nothing to protect");
+    foreach (var text in new[] { null, "plain", "dpapi:", "dpapi:not base64!" })
+        Check(Secrets.Unprotect(text, "https://example.com/a") is null, $"'{text}' is not readable");
+
+    static string Damage(string text)
+    {
+        var chars = text.ToCharArray();
+        for (int i = chars.Length / 2, changed = 0; changed < 8; i++)
+        {
+            if (!char.IsAsciiLetter(chars[i])) continue;
+            chars[i] = chars[i] == 'A' ? 'B' : 'A';
+            changed++;
+        }
+        return new string(chars);
+    }
+}
+
+/// <summary>A paused download with a cookie, Authorization and a referer, saved to the list in <paramref name="dir"/>\data.</summary>
+static async Task SaveSignedInDownload(RangeServer server, string dir)
+{
+    var queue = SecretsQueue(dir);
+    queue.Add(new AddRequest(server.BaseUrl + "/file", Headers: new Dictionary<string, string>
+    {
+        ["cookie"] = "session=SECRET-COOKIE",
+        ["authorization"] = "Bearer SECRET-TOKEN",
+        ["referer"] = "https://example.com/page",
+    }, StartNow: false));
+    await queue.ShutdownAsync(); // saves the list and stops its save timer
+}
+
+static DownloadQueue SecretsQueue(string dir) =>
+    new(new AppSettings { DownloadFolder = Path.Combine(dir, "files"), SortByCategory = false, MaxConcurrent = 2 });
+
+/// <summary>A temporary folder that is also the data folder (dir\data), put back afterwards.</summary>
+static async Task WithDataDir(Func<string, Task> run)
+{
+    var previous = AppPaths.DataDir;
+    await WithTemp(async dir =>
+    {
+        AppPaths.DataDir = Path.Combine(dir, "data");
+        try { await run(dir); }
+        finally { AppPaths.DataDir = previous; }
+    });
+}
+
+static async Task MarkRules()
+{
+    Check(MarkOfTheWeb.CleanUrl("https://user:pw@example.com/a/b.zip?token=SECRET#part") == "https://example.com/a/b.zip", "user name, query and fragment are left out");
+    Check(MarkOfTheWeb.CleanUrl("http://example.com:80/x.bin") == "http://example.com/x.bin", "a default port is left out");
+    Check(MarkOfTheWeb.CleanUrl("http://example.com:8080/x.bin") == "http://example.com:8080/x.bin", "another port is kept");
+    Check(MarkOfTheWeb.CleanUrl("http://[::1]:8080/x.bin") == "http://[::1]:8080/x.bin", "IPv6: " + MarkOfTheWeb.CleanUrl("http://[::1]:8080/x.bin"));
+    var international = $"https://b{(char)0xFC}cher.example/{(char)0x444}.zip";
+    Check(MarkOfTheWeb.CleanUrl(international) == "https://xn--bcher-kva.example/%D1%84.zip", "IDN: " + MarkOfTheWeb.CleanUrl(international));
+    foreach (var bad in new[] { "ftp://example.com/a.zip", "javascript:alert(1)", "not a link", null, "https://example.com/" + new string('a', 3000) })
+        Check(MarkOfTheWeb.CleanUrl(bad) is null, $"'{bad?[..Math.Min(bad.Length, 40)]}' is not used");
+
+    Check(Encoding.ASCII.GetString(MarkOfTheWeb.Text(3, "https://h.example/f.zip", "https://r.example/page"))
+        == "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://r.example/page\r\nHostUrl=https://h.example/f.zip\r\n", "zone 3 with a referrer");
+    Check(Encoding.ASCII.GetString(MarkOfTheWeb.Text(3, "https://h.example/f.zip", null))
+        == "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://h.example/f.zip\r\n", "zone 3 without a referrer");
+    Check(Encoding.ASCII.GetString(MarkOfTheWeb.Text(4, "about:internet", null))
+        == "[ZoneTransfer]\r\nZoneId=4\r\nHostUrl=about:internet\r\n", "zone 4");
+
+    await MarkDownloads();
+}
+
+static async Task MarkApplied()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 5 };
+    var calls = new List<(string Path, string? Mark)>();
+    await WithMark(() => WithTemp(async dir =>
+    {
+        var streams = MarkOfTheWeb.SupportedOn(dir);
+        var d = new DownloadItem(new DownloadRecord
+        {
+            Url = server.BaseUrl + "/file?token=SECRET", Folder = dir, Connections = 4,
+            Headers = new() { ["referer"] = "https://user:pw@example.com/page?session=SECRET" },
+        });
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(d.Mark == (streams ? MarkResult.Marked : MarkResult.NotSupported), $"mark: {d.Mark}");
+        lock (calls) Check(calls.Count == 1 && calls[0].Path == Path.GetFullPath(d.TargetPath!), "Windows checks the file once, under its final name: " + string.Join(", ", calls.Select(c => c.Path)));
+        if (streams)
+        {
+            var expected = $"[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/page\r\nHostUrl={server.BaseUrl}/file\r\n";
+            Check(MarkOfTheWeb.Read(d.TargetPath!) == expected, "the stream: " + MarkOfTheWeb.Read(d.TargetPath!));
+            lock (calls) Check(calls[0].Mark == expected, "the file was marked before Windows was asked: " + calls[0].Mark);
+            var mark = MarkOfTheWeb.Read(d.TargetPath!)!;
+            Check(!mark.Contains("SECRET") && !mark.Contains("user:pw"), "the mark holds a token or a password");
+        }
+        Check(Names(dir).SequenceEqual([d.FileName!]), "files: " + string.Join(", ", Names(dir)));
+    }), services: (path, _, _) =>
+    {
+        lock (calls) calls.Add((path, MarkOfTheWeb.Read(path)));
+        return 0;
+    });
+}
+
+static async Task MarkDownloads()
+{
+    var body = RandomNumberGenerator.GetBytes(64 * KB);
+    using var server = new RangeServer(body);
+    async Task<(DownloadItem Item, string? Mark, int Calls)> Run(string path = "/file", Action? setup = null, int zone = 3, bool policy = true)
+    {
+        var calls = 0;
+        (DownloadItem, string?, int) outcome = default;
+        await WithMark(() => WithTemp(async dir =>
+        {
+            setup?.Invoke();
+            var d = New(server.BaseUrl + path, dir, 2);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, d.Error);
+            outcome = (d, MarkOfTheWeb.Read(d.TargetPath!), Volatile.Read(ref calls));
+        }), zone, policy, (_, _, _) => { Interlocked.Increment(ref calls); return 0; });
+        return outcome;
+    }
+
+    string? folderCheck = null;
+    await WithTemp(dir => { folderCheck = MarkOfTheWeb.SupportedOn(dir) ? "yes" : "no"; return Task.CompletedTask; });
+    var streams = folderCheck == "yes";
+
+    var off = await Run(setup: () => MarkOfTheWeb.Enabled = false);
+    Check(off.Item.Mark == MarkResult.Off && off.Mark is null && off.Calls == 0, $"setting off: {off.Item.Mark}, {off.Calls} calls");
+
+    var intranet = await Run(zone: 1);
+    Check(intranet.Item.Mark == MarkResult.TrustedSource && intranet.Mark is null && intranet.Calls == 1, $"intranet: {intranet.Item.Mark}, {intranet.Calls} calls");
+
+    var policy = await Run(policy: false);
+    Check(policy.Item.Mark == MarkResult.PolicyOff && policy.Mark is null, $"policy: {policy.Item.Mark}");
+
+    var redirected = await Run("/redirect", () => MarkOfTheWeb.ZoneOf = url => url.Contains("/redirect") ? 3 : 1);
+    Check(redirected.Item.Mark == (streams ? MarkResult.Marked : MarkResult.NotSupported), $"the least trusted address decides: {redirected.Item.Mark}");
+
+    var restricted = await Run(zone: 4);
+    if (streams) Check(restricted.Mark?.Contains("ZoneId=4\r\n") == true, "restricted sites: " + restricted.Mark);
+}
+
+static async Task MarkBlocked()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    async Task<DownloadItem> Run(int result, bool remove, int sleepMs = 0)
+    {
+        DownloadItem? item = null;
+        await WithMark(() => WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/file", dir, 4);
+            var statuses = new List<DownloadStatus>();
+            d.StatusChanged += i => { lock (statuses) statuses.Add(i.Status); };
+            await d.StartAsync();
+            item = d;
+            if (remove)
+            {
+                lock (statuses) Check(!statuses.Contains(DownloadStatus.Completed), "a removed file was reported complete");
+                await Task.Delay(2500); // a resume save would have happened by now
+                Check(Names(dir).Length == 0, "files after the block: " + string.Join(", ", Names(dir)));
+            }
+        }), services: (path, _, _) =>
+        {
+            if (sleepMs > 0) Thread.Sleep(sleepMs);
+            if (remove) File.Delete(path);
+            return result;
+        });
+        return item!;
+    }
+
+    var antivirus = await Run(unchecked((int)0x80004005), remove: true, sleepMs: 1200); // long enough for a progress tick
+    Check(antivirus.Status == DownloadStatus.Error && antivirus.Error?.Contains("antivirus") == true, $"{antivirus.Status}: {antivirus.Error}");
+    Check(antivirus.Mark == MarkResult.Blocked, $"mark: {antivirus.Mark}");
+
+    var policy = await Run(unchecked((int)0x800C000E), remove: true);
+    Check(policy.Status == DownloadStatus.Error && policy.Error?.Contains("policy") == true, $"{policy.Status}: {policy.Error}");
+
+    var kept = await Run(unchecked((int)0x80004005), remove: false);
+    Check(kept.Status == DownloadStatus.Completed, $"a file that is still there is complete, whatever the answer: {kept.Status}");
+}
+
+static async Task MarkSlowCheck()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    Func<string, string, string?, int> slow = (_, _, _) =>
+    {
+        entered.TrySetResult();
+        Thread.Sleep(5000);
+        return 0;
+    };
+
+    await WithMark(() => WithTemp(async dir =>
+    {
+        // Longer than the 2 s between resume saves, so a progress tick that would save falls inside the check.
+        MarkOfTheWeb.ServicesTimeout = TimeSpan.FromMilliseconds(3500);
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && watch.Elapsed.TotalSeconds < 5.5, $"{d.Status} after {watch.Elapsed.TotalSeconds:F1} s");
+        if (MarkOfTheWeb.SupportedOn(dir)) Check(MarkOfTheWeb.Read(d.TargetPath!)?.Contains("ZoneId=3") == true, "the stamp stands");
+        await Task.Delay(2500); // no resume file may appear next to the finished one
+        Check(Names(dir).SequenceEqual([d.FileName!]), "files: " + string.Join(", ", Names(dir)));
+    }), services: slow);
+
+    entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    await WithMark(() => WithTemp(async dir =>
+    {
+        MarkOfTheWeb.ServicesTimeout = TimeSpan.FromSeconds(30);
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var run = d.StartAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        Check(d.Checking, "the download says it is being checked");
+        var watch = Stopwatch.StartNew();
+        await d.PauseAsync();
+        await run;
+        Check(watch.Elapsed.TotalSeconds < 1, $"pause took {watch.Elapsed.TotalSeconds:F1} s");
+        Check(d.Status == DownloadStatus.Completed && !d.Checking, $"pausing during the check: {d.Status}");
+        Check(Names(dir).SequenceEqual([d.FileName!]), "files: " + string.Join(", ", Names(dir)));
+    }), services: slow);
+}
+
+
+static async Task MarkWithWindows()
+{
+    var enabled = MarkOfTheWeb.Enabled;
+    MarkOfTheWeb.Enabled = true; // the real Windows APIs, with every default seam
+    try
+    {
+        await WithTemp(async dir =>
+        {
+            var streams = MarkOfTheWeb.SupportedOn(dir);
+            // Stream contents are checked only where this PC lets them be written: NTFS, Internet zone, no policy against it.
+            var expectMark = streams && MarkOfTheWeb.ZoneOf("https://example.com/") >= 3 && MarkOfTheWeb.PolicyAllows();
+
+            async Task<string?> Finish(string folder, string name, byte[] content, string source)
+            {
+                Directory.CreateDirectory(folder);
+                var part = Path.Combine(folder, name + ".part");
+                var target = Path.Combine(folder, name);
+                File.WriteAllBytes(part, content);
+                var stamp = MarkOfTheWeb.Stamp(part, [source], source, null);
+                Check(!expectMark || stamp == MarkResult.Marked, $"{name}: stamped {stamp}");
+                File.Move(part, target);
+                var watch = Stopwatch.StartNew();
+                var (blocked, result) = await MarkOfTheWeb.CheckAsync(target, source, null);
+                Check(!blocked && File.Exists(target), $"{name}: the file is gone (0x{result:X8})");
+                if (content.Length == 0 || target.Length > 259) Check(watch.ElapsedMilliseconds < 500 && result == 0, $"{name}: the check should be skipped");
+                return MarkOfTheWeb.Read(target);
+            }
+
+            var mark = await Finish(dir, "sample.bin", RandomNumberGenerator.GetBytes(64 * KB), "https://example.com/sample.bin");
+            if (expectMark) Check(mark?.Contains("ZoneId=3") == true && mark.Contains("HostUrl=https://example.com/sample.bin"), "the mark: " + mark);
+
+            var longSource = "https://example.com/" + new string('a', 3000) + ".bin";
+            mark = await Finish(dir, "long address.bin", RandomNumberGenerator.GetBytes(64 * KB), longSource);
+            if (expectMark) Check(mark?.Contains("HostUrl=about:internet") == true && !mark.Contains("aaaa"), "a long address is recorded as about:internet: " + mark);
+
+            var deep = Path.Combine(dir, new string('d', 120), new string('e', 120));
+            mark = await Finish(deep, "deep.bin", RandomNumberGenerator.GetBytes(64 * KB), "https://example.com/deep.bin");
+            if (expectMark) Check(mark?.Contains("ZoneId=3") == true && mark.Contains("HostUrl=https://example.com/deep.bin"), "a long path is stamped: " + mark);
+
+            mark = await Finish(dir, "empty.bin", [], "https://example.com/empty.bin");
+            if (expectMark) Check(mark?.Contains("ZoneId=3") == true, "an empty file is stamped: " + mark);
+        });
+    }
+    finally
+    {
+        MarkOfTheWeb.Enabled = enabled;
+    }
+}
+
+static Task MarkDrive()
+{
+    _ = MarkOfTheWeb.SupportedOn(Path.GetTempPath());
+    Check(MarkOfTheWeb.SupportedOn(@"Q:\nowhere") || DriveInfo.GetDrives().Any(d => d.Name.StartsWith('Q')), "a missing drive counts as able");
+    Check(MarkOfTheWeb.SupportedOn(""), "no folder counts as able");
+    return Task.CompletedTask;
+}
+
+/// <summary>Turn the mark on with fake Windows answers, and put every seam back afterwards.</summary>
+static async Task WithMark(Func<Task> run, int zone = 3, bool policy = true, Func<string, string, string?, int>? services = null)
+{
+    var (enabled, zoneOf, policyAllows, real, timeout) =
+        (MarkOfTheWeb.Enabled, MarkOfTheWeb.ZoneOf, MarkOfTheWeb.PolicyAllows, MarkOfTheWeb.Services, MarkOfTheWeb.ServicesTimeout);
+    MarkOfTheWeb.Enabled = true;
+    MarkOfTheWeb.ZoneOf = _ => zone;
+    MarkOfTheWeb.PolicyAllows = () => policy;
+    MarkOfTheWeb.Services = services ?? ((_, _, _) => 0);
+    try { await run(); }
+    finally
+    {
+        MarkOfTheWeb.Enabled = enabled;
+        MarkOfTheWeb.ZoneOf = zoneOf;
+        MarkOfTheWeb.PolicyAllows = policyAllows;
+        MarkOfTheWeb.Services = real;
+        MarkOfTheWeb.ServicesTimeout = timeout;
+    }
 }
 
 static async Task Throws<T>(Func<Task> run, string message) where T : Exception

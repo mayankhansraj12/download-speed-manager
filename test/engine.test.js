@@ -2,13 +2,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Download, FILE_CHANGED } from "../src/engine/download.js";
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
-import { RangeReplyError, checkRange, fileNameFrom, sameValidators, sanitizeFileName } from "../src/engine/http-client.js";
+import {
+  DECOYS, PROGRAMS, RangeReplyError, checkRange, fileNameFrom, fitName, nameRisk, sameValidators, sanitizeFileName,
+} from "../src/engine/http-client.js";
 
 const MB = 1024 * 1024;
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
@@ -23,8 +26,13 @@ const TUNED = { tuning: { retryBaseMs: 5, retryCapMs: 40, recoverMs: 100 } };
  * "no-content-range", "ignore-range", "forbidden" (403), "server-error" (500) or "headers-only"; and
  * `replaceAfter(requests, body, etag)` changes the file on the server: requests numbered above
  * `requests` see the new one, while transfers already running keep sending the old body.
+ * `disposition` is the Content-Disposition sent with every file reply, and `accepts(req)` returning
+ * false answers 403 to that request, probes included.
  */
-async function serve(body, { delayFor = () => 0, stallFor = () => false, faultFor = () => "none" } = {}) {
+async function serve(
+  body,
+  { delayFor = () => 0, stallFor = () => false, faultFor = () => "none", disposition = 'attachment; filename="test file.bin"', accepts = () => true } = {},
+) {
   const stats = { open: 0, maxOpen: 0, bytes: 0, requests: 0, faults: 0, log: [] };
   let replacement = null;
   const server = http.createServer(async (req, res) => {
@@ -40,6 +48,10 @@ async function serve(body, { delayFor = () => 0, stallFor = () => false, faultFo
       ifRange,
     };
     stats.log.push(request);
+    if (!accepts(req)) {
+      res.writeHead(403, { "content-length": 0 });
+      return res.end();
+    }
     if (req.url === "/redirect") {
       res.writeHead(302, { location: "/file" });
       return res.end();
@@ -56,7 +68,7 @@ async function serve(body, { delayFor = () => 0, stallFor = () => false, faultFo
     const honour = ranges && range && fault !== "ignore-range" && (!ifRange || ifRange === etag);
     const headers = {
       "content-type": "application/octet-stream",
-      "content-disposition": 'attachment; filename="test file.bin"',
+      "content-disposition": disposition,
       etag,
     };
     let start = 0;
@@ -302,6 +314,62 @@ test("file names from headers and URLs are safe", () => {
   assert.equal(sanitizeFileName("con.txt"), "_con.txt");
   assert.equal(sanitizeFileName("invoice\u202efdp.exe"), "invoicefdp.exe", "a right-to-left override can't disguise the extension");
   assert.equal(sanitizeFileName("a\u200bb\u2066c\ufeff.txt"), "abc.txt");
+
+  // The cases shared with the Windows app's tests: both cleaners must give the same names.
+  const cases = JSON.parse(readFileSync(new URL("./file-names.json", import.meta.url), "utf8"));
+  const escaped = (text) => text.replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`);
+  for (const [input, expected] of cases.clean) {
+    assert.equal(escaped(sanitizeFileName(input)), escaped(expected), escaped(input));
+    assert.equal(sanitizeFileName(expected), expected, `${escaped(expected)} changes when cleaned again`);
+  }
+  const build = ({ repeat: [text, count], tail }) => text.repeat(count) + tail;
+  for (const spec of cases.long) {
+    const [input, expected] = [build(spec), build(spec.expect)];
+    assert.equal(sanitizeFileName(input), expected, `a ${input.length}-unit name`);
+    assert.equal(sanitizeFileName(expected), expected, `the shortened ${expected.length}-unit name changes when cleaned again`);
+  }
+  for (const [name, expected] of cases.risk) assert.equal(nameRisk(name), expected, name);
+  assert.equal(sanitizeFileName(`a${String.fromCharCode(0xd800)}b.txt`), "a_b.txt", "half a surrogate pair is replaced");
+
+  const cjk = fitName(`${"\u{6587}".repeat(250)}.zip`, 200, 236);
+  assert.ok(Buffer.byteLength(cjk) <= 236 && cjk.endsWith(".zip"), `${Buffer.byteLength(cjk)} bytes`);
+  assert.equal(fileNameFrom("attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe", "http://x/y"), "invoicefdp.exe");
+});
+
+test("the program and look-alike lists are the same in both engines", () => {
+  const source = readFileSync(new URL("../windows/DSM/Engine/Http.FileNames.cs", import.meta.url), "utf8");
+  const list = (name) => {
+    const block = new RegExp(`HashSet<string> ${name} =\\s*\\[([\\s\\S]*?)\\];`).exec(source);
+    assert.ok(block, `${name} not found in Http.FileNames.cs`);
+    return [...block[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).join("").trim().split(" ").sort();
+  };
+  assert.deepEqual(list("Programs"), [...PROGRAMS].sort());
+  assert.deepEqual(list("Decoys"), [...DECOYS].sort());
+});
+
+test("a server can't disguise or hide a file's type", async () => {
+  const body = randomBytes(64 * 1024);
+  const rows = [
+    ["attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe", (n) => n === "invoicefdp.exe", "a right-to-left override"],
+    [`attachment; filename="report.pdf${" ".repeat(40)}.exe"`, (n) => n === "report.pdf .exe", "spaces that push the extension out of view"],
+    [`attachment; filename="${"a".repeat(300)}.pdf"`, (n) => n.endsWith(".pdf") && n.length < 300, "a name too long for the folder"],
+    ["attachment; filename=CON.txt", (n) => n === "_CON.txt", "a reserved device name"],
+  ];
+  for (const [disposition, expected, why] of rows) {
+    const srv = await serve(body, { disposition });
+    try {
+      await withTemp(async (dir) => {
+        const d = new Download({ url: `${srv.base}/file`, dir, connections: 2 });
+        await d.start();
+        assert.equal(d.status, "completed", `${why}: ${d.error}`);
+        assert.ok(expected(d.fileName), `${why}: saved as ${d.fileName}`);
+        assert.deepEqual(await readdir(dir), [d.fileName], why);
+        if (process.platform === "win32") assert.ok(d.targetPath.length + 19 <= 259, `${why}: a ${d.targetPath.length}-character path`);
+      });
+    } finally {
+      await srv.close();
+    }
+  }
 });
 
 test("shutdown pauses running downloads and starts nothing new", async () => {
@@ -326,6 +394,60 @@ test("shutdown pauses running downloads and starts nothing new", async () => {
 
       const saved = JSON.parse(await readFile(join(dir, "data", "downloads.json"), "utf8"));
       assert.deepEqual(saved.downloads.map((d) => d.status), ["paused", "queued", "queued"]);
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("cookies leave the saved list when a download finishes, and the list is private to its owner", async () => {
+  const body = randomBytes(256 * 1024);
+  const srv = await serve(body, { accepts: (req) => req.headers.cookie === "session=SECRET-COOKIE" });
+  try {
+    await withTemp(async (dir) => {
+      const manager = new DownloadManager({ dataDir: join(dir, "data"), downloadDir: join(dir, "files") });
+      const d = manager.add({
+        url: `${srv.base}/file`,
+        headers: { cookie: "session=SECRET-COOKIE", referer: "https://example.com/page" },
+        start: false,
+      });
+      await manager.flush();
+      if (process.platform !== "win32") {
+        assert.equal((await stat(manager.file)).mode & 0o777, 0o600, "downloads.json");
+        assert.equal((await stat(manager.dataDir)).mode & 0o777, 0o700, "the data folder");
+      }
+
+      manager.resume(d.id);
+      while (d.status !== "completed" && d.status !== "error") await wait(20);
+      assert.equal(d.status, "completed", `the server wanted the cookie: ${d.error}`);
+      await manager.flush();
+      const text = await readFile(manager.file, "utf8");
+      assert.ok(!text.includes("SECRET-COOKIE"), "a finished download keeps its cookie");
+      const saved = JSON.parse(text).downloads.find((r) => r.id === d.id);
+      assert.equal(saved?.headers?.referer, "https://example.com/page", "the referer stays");
+      assert.deepEqual(d.headers, { referer: "https://example.com/page" });
+      await manager.shutdown();
+    });
+
+    await withTemp(async (dir) => {
+      // A list from before 1.3.0: a finished download that still has its cookie.
+      const dataDir = join(dir, "data");
+      await mkdir(dataDir);
+      const record = { id: "done", url: `${srv.base}/file`, fileName: "file.bin", dir, status: "completed" };
+      await writeFile(join(dataDir, "downloads.json"), JSON.stringify({
+        version: 1,
+        downloads: [
+          { ...record, headers: { cookie: "session=OLD-PLAIN", authorization: "Basic OLD-PLAIN", referer: "https://example.com/" } },
+          { ...record, id: "paused", fileName: "other.bin", status: "paused", headers: { cookie: "session=KEPT" } },
+        ],
+      }));
+      const manager = new DownloadManager({ dataDir, downloadDir: dir });
+      await manager.load();
+      const text = await readFile(manager.file, "utf8");
+      assert.ok(!text.includes("OLD-PLAIN"), "loading rewrites the list without the finished download's cookie");
+      assert.ok(text.includes("session=KEPT"), "an unfinished download keeps its cookie to resume");
+      assert.deepEqual(manager.get("done").headers, { referer: "https://example.com/" });
+      await manager.shutdown();
     });
   } finally {
     await srv.close();

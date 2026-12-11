@@ -10,6 +10,7 @@ public sealed class AppSettings
     public int MaxConcurrent { get; set; } = 3;
     public long GlobalSpeedLimit { get; set; } // bytes per second, 0 = unlimited
     public bool PreferIPv4 { get; set; } = true;
+    public bool MarkDownloads { get; set; } = true; // Mark of the Web on finished files
     public bool MonitorClipboard { get; set; } = true;
     public bool LaunchOnStartup { get; set; }
     public bool ShowProgressWindow { get; set; } = true;

@@ -181,6 +181,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("checksums are read the way they are copied, from lists and from headers", ChecksumReading),
     ("a file is hashed in one pass, stops when asked, and is tried again while in use", FileHashing),
     ("a checksum and its result are read from the list leniently", ChecksumRecord),
+    ("a finished file that matches its checksum is verified before it gets its name", VerifyMatches),
+    ("a file that doesn't match is kept, finished, and marked", VerifyMismatch),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5605,6 +5607,58 @@ static Task ChecksumRecord() => WithDataDir(async dir =>
         $"a result this version doesn't know is worked out again; a source it doesn't know is the least trusted: {loaded.Verify}, {loaded.ExpectedFrom}");
     await queue.ShutdownAsync();
 });
+
+/// <summary>A download whose file should hash to this, said by the user.</summary>
+static DownloadItem Expecting(string url, string dir, int connections, string checksum) => new(new DownloadRecord
+{
+    Url = url, Folder = dir, Connections = connections, Checksum = Checksums.Parse(checksum, out _)!.ToString(), ChecksumFrom = "You",
+});
+
+static async Task VerifyMatches()
+{
+    var body = RandomNumberGenerator.GetBytes(6 * MB);
+    using var server = new RangeServer(body);
+    await WithTemp(async dir =>
+    {
+        var d = Expecting(server.BaseUrl + "/file", dir, 4, Sha(body));
+        var seen = new List<(DownloadStatus Status, bool Verifying, string[] Files)>();
+        d.DetailsChanged += i => { lock (seen) seen.Add((i.Status, i.Verifying, Names(dir))); };
+        var early = false;
+        d.StatusChanged += i => { if (i.Status == DownloadStatus.Completed && i.Verify != VerifyState.Verified) early = true; };
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && d.Error is null, $"{d.Status}: {d.Error}");
+        Check(d.Verify == VerifyState.Verified && d.Sha256 == Sha(body), $"{d.Verify}, {d.Sha256}");
+        Check(!early, "the download was complete before the check had its answer");
+        lock (seen) Check(seen.Any(s => s is { Status: DownloadStatus.Downloading, Verifying: true } && s.Files.Contains("test file.bin.part")),
+            "the file is checked under its .part name, while the download still runs");
+        Check(!d.Verifying && d.VerifyFraction is null, "nothing is left running");
+        Check(d.HashIsCurrent(), "the hash belongs to the file as it is now");
+        Check(Names(dir).SequenceEqual(["test file.bin"]), "files: " + string.Join(", ", Names(dir)));
+        var record = d.ToRecord();
+        Check(record.Verify == "Verified" && record.Hashes?["sha256"] == Sha(body) && record.Checksum == "sha256:" + Sha(body)
+            && record.ChecksumFrom == "You" && record.CheckedSize == body.Length, "what is saved");
+    });
+}
+
+static async Task VerifyMismatch()
+{
+    var body = RandomNumberGenerator.GetBytes(3 * MB);
+    using var server = new RangeServer(body);
+    await WithTemp(async dir =>
+    {
+        var d = Expecting(server.BaseUrl + "/file", dir, 4, Sha("another file"u8));
+        var statuses = Record(d);
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && d.Error is null, $"a mismatch is a result, not a failure: {d.Status}: {d.Error}");
+        NeverFailed(statuses, "mismatch");
+        Check(d.Verify == VerifyState.Mismatch && d.Sha256 == Sha(body), $"{d.Verify}");
+        Check(Names(dir).SequenceEqual(["test file.bin"]) && Same(body, d.TargetPath!), "the file is kept, whole, under its name");
+        d.Expect(new Checksum("sha256", Sha(body))); // the user pasted the wrong value, and corrects it
+        Check(d.Verify == VerifyState.Verified, "a corrected value is compared at once, without reading the file again");
+        d.Expect(null);
+        Check(d.Verify == VerifyState.None && d.Expected is null && d.Sha256 == Sha(body), "nothing expected: nothing to say, the hash stays");
+    });
+}
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

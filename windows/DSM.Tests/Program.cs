@@ -3176,7 +3176,9 @@ static Task ContrastSwitchRebuilds() => OnUi(async (shell, queue, _) =>
 static Task TextSizes()
 {
     Check(Math.Abs(UiKit.TextScale - Control.DefaultFont.SizeInPoints / 9f) < 0.001f, $"text scale {UiKit.TextScale}");
+    var context = SynchronizationContext.Current; // making a control gives this thread a Windows Forms context, and nothing here pumps messages
     using var control = new Control();
+    SynchronizationContext.SetSynchronizationContext(context);
     if (UiKit.TextScale == 1f)
     {
         Check(control.Em(100) == control.LogicalToDeviceUnits(100), $"Em(100) is {control.Em(100)} at the default text size");

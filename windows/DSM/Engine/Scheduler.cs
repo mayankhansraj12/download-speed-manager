@@ -11,6 +11,9 @@ namespace Dsm.Engine;
 /// </summary>
 public sealed class Scheduler : IDisposable
 {
+    /// <summary>The PC is woken this long before a start, so the network is up when the start comes.</summary>
+    internal static readonly TimeSpan WakeLead = TimeSpan.FromSeconds(30);
+
     /// <summary>A clock that went back by more than this was wrong, or the PC travelled: what was dealt with "later than now" is forgotten.
     /// Less than this is a daylight-saving hour or a correction, and nothing runs twice because of it (cron's rule).</summary>
     internal static readonly TimeSpan ClockJump = TimeSpan.FromHours(3);
@@ -53,6 +56,9 @@ public sealed class Scheduler : IDisposable
 
     /// <summary>True while downloads the schedule started are under way.</summary>
     public bool Running => _run is not null;
+
+    /// <summary>When Windows was last asked to wake the PC (UTC), or null. For Options and tests.</summary>
+    public DateTime? WakeAtUtc { get; private set; }
 
     private DateTime Now => _queue.Now;
 
@@ -175,6 +181,17 @@ public sealed class Scheduler : IDisposable
             }
         }
 
+        // Ask Windows to wake the PC for the next start, when that was asked for: the schedule's, or a download's own.
+        DateTime? wake = null;
+        if (s.Wake)
+        {
+            var next = Schedule.NextStart(s, now);
+            foreach (var item in _queue.Items)
+                if (item.StartAt is { } at && at > now && (next is null || at < next)) next = at;
+            if (next is { } local) wake = Schedule.ToUtc(local, _queue.Clock.LocalTimeZone) - WakeLead;
+        }
+        WakeAtUtc = WakeTimer.Request(wake, _queue.Clock.GetUtcNow().UtcDateTime);
+
         // Saved, so that a run survives a restart of Windows.
         if (s.RunOpen != (_run is not null)) (s.RunOpen, changed) = (_run is not null, true);
         if (changed) _save();
@@ -252,5 +269,10 @@ public sealed class Scheduler : IDisposable
         _ => "do nothing",
     };
 
-    public void Dispose() => _queue.ItemChanged -= OnItemChanged;
+    /// <summary>Takes the wake timer back: a PC must not wake for an app that isn't running.</summary>
+    public void Dispose()
+    {
+        _queue.ItemChanged -= OnItemChanged;
+        WakeAtUtc = WakeTimer.Request(null, _queue.Clock.GetUtcNow().UtcDateTime);
+    }
 }

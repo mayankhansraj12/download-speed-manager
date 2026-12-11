@@ -166,6 +166,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the speed limit follows the time of day", ScheduledLimit),
     ("the action after the last download: when it is due and when not", WhenDoneRules),
     ("a run cut short by a restart of Windows continues; one ended by Exit does not", SchedulerRunSurvivesRestart),
+    ("the scheduler asks to wake the PC for its next start, and only then", SchedulerWakes),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4854,6 +4855,50 @@ static Task PowerActionRules()
         (PowerActions.CanOverride, PowerActions.OtherUsersOverride, PowerActions.BatteryOverride) = (can, users, battery);
     }
     return Task.CompletedTask;
+}
+
+static async Task SchedulerWakes()
+{
+    var apply = WakeTimer.Apply;
+    var calls = new List<DateTime?>();
+    WakeTimer.Apply = at => { calls.Add(at); return true; };
+    WakeTimer.Reset();
+    try
+    {
+        // 30 seconds before the next start, in UTC, and only with the box ticked.
+        var zone = TimeZoneInfo.FindSystemTimeZoneById("Central European Standard Time"); // in summer two hours ahead of UTC
+        var schedule = new ScheduleSettings { StartEnabled = true, StartTime = new(1, 0), LastStart = new DateTime(2027, 6, 1, 1, 0, 0) };
+        await WithScheduler(schedule, new DateTime(2027, 6, 1, 22, 0, 0), async (queue, scheduler, clock, _, _) =>
+        {
+            scheduler.Tick();
+            Check(scheduler.WakeAtUtc is null && calls.Count == 0, "not asked for");
+            schedule.Wake = true;
+            scheduler.Tick();
+            Check(scheduler.WakeAtUtc == new DateTime(2027, 6, 1, 22, 59, 30) && calls.Count == 1, $"woken at {scheduler.WakeAtUtc:u}");
+            scheduler.Tick();
+            Check(calls.Count == 1, "asked once");
+            var timed = queue.Add(new AddRequest("http://127.0.0.1:9/never", FileName: "timed.bin", StartAt: new DateTime(2027, 6, 1, 23, 30, 0)));
+            scheduler.Tick();
+            Check(scheduler.WakeAtUtc == new DateTime(2027, 6, 1, 21, 29, 30), $"a download's own time comes first: {scheduler.WakeAtUtc:u}");
+            await queue.SetStartAtAsync(timed, null);
+            clock.Set(new DateTime(2027, 6, 2, 1, 0, 0));
+            scheduler.Tick();
+            Check(scheduler.WakeAtUtc == new DateTime(2027, 6, 2, 22, 59, 30), $"after a start, the next one: {scheduler.WakeAtUtc:u}");
+            schedule.StartEnabled = false;
+            scheduler.Tick();
+            Check(scheduler.WakeAtUtc is null && calls[^1] is null, "nothing scheduled, nothing armed");
+            schedule.StartEnabled = true;
+            scheduler.Tick();
+            Check(WakeTimer.Armed is not null, "armed again");
+            scheduler.Dispose();
+            Check(WakeTimer.Armed is null && calls[^1] is null, "an app that exits takes its wake timer back");
+        }, zone);
+    }
+    finally
+    {
+        WakeTimer.Apply = apply;
+        WakeTimer.Reset();
+    }
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

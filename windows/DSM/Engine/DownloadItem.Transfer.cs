@@ -397,6 +397,11 @@ public sealed partial class DownloadItem
                 }
                 if (done) return;       // another connection took over the rest of this segment
                 if (parked) return;     // the download is waiting: this range goes back to the pool and nothing is counted
+                if (lane is not null)   // an extra network's trouble is its own: none of the rules below is asked
+                {
+                    if (GuestTrouble(lane, seg, ex, stalled, recycled, before)) return;
+                    continue;
+                }
                 if (recycled) continue; // replaced after a network change or a wake: reconnect at once, nothing is counted
 
                 if (stalled)

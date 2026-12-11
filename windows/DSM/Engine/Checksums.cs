@@ -176,4 +176,43 @@ public static partial class Checksums
         if (named.Count == 1) return new Checksum(algorithm, named.First());
         return named.Count == 0 && ownFile && all.Count == 1 ? new Checksum(algorithm, all.First()) : null;
     }
+
+    /// <summary>
+    /// The checksum a reply's headers give for the whole file, or null. Repr-Digest and Digest describe the whole file also
+    /// in a reply that carries one part of it; x-goog-hash too. Content-Digest and Content-MD5 describe what this reply
+    /// carries, so they count only when that is the whole file (<paramref name="whole"/>).
+    /// </summary>
+    internal static Checksum? FromHeaders(HttpResponseMessage reply, bool whole)
+    {
+        var found = new List<Checksum>();
+        void Take(string header)
+        {
+            foreach (var item in Values(reply, header).SelectMany(v => v.Split(',')))
+            {
+                var at = item.IndexOf('=');
+                if (at <= 0 || Name(item[..at]) is not { } algorithm) continue; // crc32c, unixsum and the like
+                if (FromBase64(algorithm, item[(at + 1)..].Trim().Trim(':', '"')) is { } sum) found.Add(sum);
+            }
+        }
+        Take("Repr-Digest");
+        Take("Digest");
+        Take("x-goog-hash");
+        if (whole)
+        {
+            Take("Content-Digest");
+            foreach (var value in Values(reply, "Content-MD5"))
+                if (FromBase64("md5", value.Trim()) is { } md5) found.Add(md5);
+        }
+        // SHA-256 first: it is the one shown and the fastest here; then the other strong ones; the old ones last.
+        return found.OrderBy(s => Array.FindIndex(Known, k => k.Name == s.Algorithm)).FirstOrDefault();
+    }
+
+    private static IEnumerable<string> Values(HttpResponseMessage reply, string header) =>
+        reply.Headers.TryGetValues(header, out var values) ? values
+        : reply.Content.Headers.TryGetValues(header, out var content) ? content : [];
+
+    /// <summary>The value an HTTP digest would have if it described nothing, or only these bytes: a server that misreads
+    /// the Digest header describes its reply instead of the file.</summary>
+    internal static string Of(string algorithm, ReadOnlySpan<byte> bytes) =>
+        Convert.ToHexString(CryptographicOperations.HashData(Hash(algorithm), bytes)).ToLowerInvariant();
 }

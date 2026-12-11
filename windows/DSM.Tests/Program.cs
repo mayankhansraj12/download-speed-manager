@@ -5472,6 +5472,24 @@ static Task ChecksumReading()
     Check(Checksums.FromSumsFile($"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{sha}  tool.zip\n-----BEGIN PGP SIGNATURE-----\nabc\n", name, "sha256", false) == want, "a signed list");
     Check(Checksums.FromSumsFile("<html><body>Not found</body></html>", name, "sha256", true) is null, "a web page");
     Check(Checksums.FromSumsFile($"SHA256 hash of tool.zip:\r\n{sha}\r\nCertUtil: -hashfile command completed successfully.\r\n", name, "sha256", true) == want, "certutil's output as the file's own");
+
+    static HttpResponseMessage Reply(int code, params (string Name, string Value)[] headers)
+    {
+        var reply = new HttpResponseMessage((HttpStatusCode)code) { Content = new ByteArrayContent([]) };
+        foreach (var (header, value) in headers)
+            if (!reply.Headers.TryAddWithoutValidation(header, value)) reply.Content.Headers.TryAddWithoutValidation(header, value);
+        return reply;
+    }
+    var md5Base64 = Convert.ToBase64String(MD5.HashData("test"u8));
+    Check(Checksums.FromHeaders(Reply(206, ("Repr-Digest", $"sha-512=:{Convert.ToBase64String(SHA512.HashData("test"u8))}:, sha-256=:{base64}:")), false) == want, "Repr-Digest, SHA-256 first");
+    Check(Checksums.FromHeaders(Reply(206, ("Digest", $"MD5={md5Base64}"), ("Digest", $"SHA-256={base64}")), false) == want, "Digest on two lines");
+    Check(Checksums.FromHeaders(Reply(206, ("x-goog-hash", "crc32c=O77zAQ=="), ("x-goog-hash", $"md5={md5Base64}")), false) is { Algorithm: "md5" }, "x-goog-hash: its MD5, not its CRC");
+    Check(Checksums.FromHeaders(Reply(206, ("Content-Digest", $"sha-256=:{base64}:"), ("Content-MD5", md5Base64)), false) is null, "what describes one part's content says nothing about the file");
+    Check(Checksums.FromHeaders(Reply(200, ("Content-MD5", md5Base64)), true) is { Algorithm: "md5" }, "Content-MD5 on a reply with the whole file");
+    Check(Checksums.FromHeaders(Reply(200, ("Content-Digest", $"sha-256=:{base64}:")), true) == want, "Content-Digest on a reply with the whole file");
+    Check(Checksums.FromHeaders(Reply(206, ("Repr-Digest", "sha-256=:AAAA:")), false) is null, "a value of the wrong length");
+    Check(Checksums.FromHeaders(Reply(206), false) is null, "no such header");
+    Check(Checksums.Of("sha256", "test"u8) == sha, "the value of some bytes");
     return Task.CompletedTask;
 }
 

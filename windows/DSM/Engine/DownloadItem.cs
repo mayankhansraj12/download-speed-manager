@@ -242,6 +242,9 @@ public sealed partial class DownloadItem
     public bool IsActive => Status is DownloadStatus.Connecting or DownloadStatus.Downloading;
     public int ActiveConnections { get { lock (_sync) return _active.Count; } }
 
+    /// <summary>Connections over the route Windows chooses: the ones the download's own limit counts.</summary>
+    private int OwnConnections { get { lock (_sync) return ActiveOn(null); } }
+
     /// <summary>True while this download is a reason to keep the PC awake: it runs (also just started by the queue),
     /// and it has not been waiting for the network or the server for longer than <see cref="AwakeGrace"/>.</summary>
     public bool KeepsAwake
@@ -477,10 +480,10 @@ public sealed partial class DownloadItem
                     if (now - seg.ActiveSince >= 1500)
                     {
                         seg.Speed = seg.Speed is double previous ? previous * 0.5 + segInstant * 0.5 : segInstant;
-                        measured.Add(seg.Speed.Value);
+                        if (seg.Lane is null) measured.Add(seg.Speed.Value); // an extra network keeps its own figure
                     }
                     var quiet = now - Math.Max(Math.Max(seg.LastDataAt, seg.LastReadAt), seg.AttemptStart);
-                    var othersCanHelp = flowing || _active.Count < _limit;
+                    var othersCanHelp = flowing || ActiveOn(null) < _limit;
                     // A connection that predates a network change and has been silent since: replace it, without counting a failure.
                     var heardAt = Math.Max(seg.LastDataAt, seg.LastReadAt);
                     var hurry = _netChangedAt != 0 && now - _netChangedAt < HurryMs && now - _netChangedAt > ChangeStallMs
@@ -941,7 +944,7 @@ public sealed partial class DownloadItem
     {
         lock (_sync)
         {
-            _limit = Math.Max(1, _active.Count - 1);
+            _limit = Math.Max(1, ActiveOn(null) - 1); // the own route's connections: an extra network has its own limit
             _lastCappedAt = Environment.TickCount64;
         }
     }

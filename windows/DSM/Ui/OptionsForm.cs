@@ -70,7 +70,7 @@ internal sealed class OptionsForm : Form
         AddSection(nav, "General", Glyphs.Settings, Page([_startup, _clipboard, _progress, _completed, _tray, _keepAwake,
             Note("The screen can still turn off. Closing the lid or pressing the power button still puts the PC to sleep, " +
                  "and a laptop on battery may sleep after a few minutes anyway. Downloads continue when the PC wakes up."),
-            Row("&Theme", _theme), Note("A new theme is used the next time the app starts."), .. IsolatedNote()]));
+            Row("&Theme", _theme), Note("A new theme is used the next time the app starts. A Windows contrast theme always uses its own colours."), .. IsolatedNote()]));
         AddSection(nav, "Connection", Glyphs.Speed, Page(
             Row("&Connections per download", _connections),
             Row("&Downloads at the same time", _concurrent),
@@ -229,14 +229,14 @@ internal sealed class OptionsForm : Form
         {
             if (button.Checked)
             {
-                using var marker = new SolidBrush(Theme.Accent);
+                using var marker = new SolidBrush(Theme.OnSelection(Theme.Accent));
                 var height = button.Height / 2;
                 e.Graphics.FillRectangle(marker, 0, (button.Height - height) / 2, LogicalToDeviceUnits(3), height);
             }
             // Keyboard focus: an accent frame, as on the main window's sidebar (the flat button's own dotted one is faint there).
             if (button.Focused && button.FocusCuesVisible)
             {
-                using var outline = new Pen(Theme.Accent);
+                using var outline = new Pen(button.Checked ? Theme.OnSelection(Theme.Accent) : Theme.Accent);
                 e.Graphics.DrawRectangle(outline, 0, 0, button.Width - 1, button.Height - 1);
             }
         };
@@ -245,7 +245,9 @@ internal sealed class OptionsForm : Form
         var index = _sections.Count;
         button.CheckedChanged += (_, _) =>
         {
-            button.Image = Glyphs.Render(glyph, LogicalToDeviceUnits(16), button.Checked ? Theme.Accent : null);
+            // The selected section's text and icon follow the selection (its own colours in a contrast theme).
+            button.Image = Glyphs.Render(glyph, LogicalToDeviceUnits(16), button.Checked ? Theme.OnSelection(Theme.Accent) : null);
+            button.ForeColor = button.Checked ? Theme.OnSelection(Theme.Text) : Theme.Text;
             if (button.Checked) Select(index);
         };
         page.Visible = false;

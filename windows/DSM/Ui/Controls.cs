@@ -214,7 +214,7 @@ internal sealed partial class SmoothListView : ListView
         if (textWidth <= 0 || area.Height <= 0) return;
         _titleFont ??= new Font(Font.FontFamily, 11f, FontStyle.Bold);
         const TextFormatFlags Flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
-        var icon = Glyphs.Render(empty.Glyph, LogicalToDeviceUnits(40), Theme.Blend(Theme.Window, Theme.Muted, 0.75f));
+        var icon = Glyphs.Render(empty.Glyph, LogicalToDeviceUnits(40), Theme.HighContrast ? Theme.Text : Theme.Blend(Theme.Window, Theme.Muted, 0.75f));
         var gap = LogicalToDeviceUnits(10);
         var titleSize = TextRenderer.MeasureText(g, empty.Title, _titleFont, new Size(textWidth, 0), Flags);
         var hintSize = TextRenderer.MeasureText(g, empty.Hint, Font, new Size(textWidth, 0), Flags);

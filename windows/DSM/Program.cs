@@ -31,6 +31,13 @@ internal static class Program
         Application.ThreadException += (_, e) => ReportCrash(e.Exception);
 
         var settings = AppSettings.Load();
+#if DEBUG
+        // Screenshots in a contrast theme or at a larger Windows Text size, without changing either setting:
+        // DSM_CAPTURE_CONTRAST=1 and DSM_CAPTURE_TEXT=150 (percent). The text size is what Windows Forms applies by itself.
+        if (Environment.GetEnvironmentVariable("DSM_CAPTURE_CONTRAST") == "1") Theme.HighContrastOverride = true;
+        if (int.TryParse(Environment.GetEnvironmentVariable("DSM_CAPTURE_TEXT"), out var percent) && percent is >= 100 and <= 225)
+            Application.SetDefaultFont(new Font("Segoe UI", 9f * percent / 100f));
+#endif
         ApplyTheme(settings.Theme); // must happen before any window is created
         var queue = new DownloadQueue(settings);
         queue.Load();
@@ -57,9 +64,10 @@ internal static class Program
     }
 
 #pragma warning disable WFO5001 // WinForms dark mode is marked experimental
-    private static void ApplyTheme(string theme)
+    internal static void ApplyTheme(string theme)
     {
-        Application.SetColorMode(theme switch
+        // A contrast theme decides every colour, whatever theme was chosen in Options.
+        Application.SetColorMode(Theme.HighContrastOverride ?? SystemInformation.HighContrast ? SystemColorMode.Classic : theme switch
         {
             "Light" => SystemColorMode.Classic,
             "System" => SystemColorMode.System,

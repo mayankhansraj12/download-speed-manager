@@ -36,7 +36,7 @@ internal static class Glyphs
     private static readonly Dictionary<(char, int, int), Bitmap> Cache = [];
     private static readonly string FontName = InstalledFont("Segoe Fluent Icons") ?? "Segoe MDL2 Assets";
 
-    public static Color Accent => Theme.Accent;
+    public static Color Accent => Theme.HighContrast ? Theme.Text : Theme.Accent; // icons are drawn like text in a contrast theme
     public static Color Ink => Theme.Icon;
 
     private static string? InstalledFont(string name)

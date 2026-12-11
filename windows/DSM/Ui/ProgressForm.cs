@@ -182,7 +182,7 @@ internal sealed class ProgressForm : Form
         var canPause = running || d.Status == DownloadStatus.Queued;
         var pauseText = canPause ? "&Pause" : "&Resume";
         if (_pause.Text != pauseText) _pause.Text = pauseText;
-        _pause.ForeColor = canPause ? Theme.WarningText : Theme.SuccessText; // yellow pauses, green resumes
+        _pause.ForeColor = Theme.HighContrast ? Theme.ButtonText : canPause ? Theme.WarningText : Theme.SuccessText; // yellow pauses, green resumes
         var done = d.Status == DownloadStatus.Completed;
         _pause.Visible = _stop.Visible = !done;
         _openFolder.Visible = _close.Visible = done;

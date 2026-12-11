@@ -191,12 +191,17 @@ internal sealed partial class MainForm : Form
         using (var back = new SolidBrush(fill)) g.FillRectangle(back, row);
         if (selected)
         {
-            using var marker = new SolidBrush(Theme.Accent);
+            using var marker = new SolidBrush(Theme.OnSelection(Theme.Accent));
             g.FillRectangle(marker, 0, row.Y + row.Height / 4, LogicalToDeviceUnits(3), row.Height / 2);
             if (_tree.Focused && _tree.FocusCuesVisible)
             {
-                using var outline = new Pen(Theme.Accent); // keyboard focus, as in the download list
-                g.DrawRectangle(outline, row.X, row.Y, row.Width - 1, row.Height - 1);
+                // Keyboard focus, as in the download list. In a contrast theme dotted and one pixel in, as Windows draws it.
+                using var outline = new Pen(Theme.OnSelection(Theme.Accent))
+                {
+                    DashStyle = Theme.HighContrast ? System.Drawing.Drawing2D.DashStyle.Dot : System.Drawing.Drawing2D.DashStyle.Solid,
+                };
+                var inset = Theme.HighContrast ? 1 : 0;
+                g.DrawRectangle(outline, row.X + inset, row.Y + inset, row.Width - 1 - 2 * inset, row.Height - 1 - 2 * inset);
             }
         }
         var x = LogicalToDeviceUnits(12) + node.Level * _tree.Indent;
@@ -206,10 +211,11 @@ internal sealed partial class MainForm : Form
             "Finished" => Theme.Success,   // done = green
             _ => selected ? Theme.Accent : (Color?)null,
         };
-        var icon = Glyphs.Render(TreeGlyph((string)node.Tag!), LogicalToDeviceUnits(16), tint);
+        var ink = selected ? Theme.OnSelection(Theme.Text) : Theme.Text;
+        var icon = Glyphs.Render(TreeGlyph((string)node.Tag!), LogicalToDeviceUnits(16), Theme.HighContrast ? ink : tint);
         g.DrawImage(icon, x, row.Y + (row.Height - icon.Height) / 2);
         x += icon.Width + LogicalToDeviceUnits(10);
-        TextRenderer.DrawText(g, _navLabels.GetValueOrDefault((string)node.Tag!, node.Text), _tree.Font, new Rectangle(x, row.Y, Math.Max(0, row.Width - x), row.Height), Theme.Text,
+        TextRenderer.DrawText(g, _navLabels.GetValueOrDefault((string)node.Tag!, node.Text), _tree.Font, new Rectangle(x, row.Y, Math.Max(0, row.Width - x), row.Height), ink,
             TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
@@ -349,6 +355,7 @@ internal sealed partial class MainForm : Form
         var back = Theme.RowBack(row.Selected, focused, row.Index == _hoverRow, _list.BackColor);
         using (var brush = new SolidBrush(back)) g.FillRectangle(brush, cell);
         var pad = LogicalToDeviceUnits(6);
+        Color On(Color normal) => row.Selected ? Theme.OnSelection(normal) : normal; // the selection's own text colour in a contrast theme
         const TextFormatFlags Line = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
 
         switch (e.ColumnIndex)
@@ -357,24 +364,24 @@ internal sealed partial class MainForm : Form
                 if (row.Selected)
                 {
                     // The marker stays while the list doesn't have the keyboard: the grey tint alone is too faint to see.
-                    using var marker = new SolidBrush(focused ? Theme.Accent : Theme.Muted);
+                    using var marker = new SolidBrush(On(focused ? Theme.Accent : Theme.Muted));
                     g.FillRectangle(marker, cell.X, cell.Y + cell.Height / 4, LogicalToDeviceUnits(3), cell.Height / 2);
                 }
-                var icon = Glyphs.Render(Glyphs.ForCategory(d.Category), LogicalToDeviceUnits(16), Glyphs.Accent);
+                var icon = Glyphs.Render(Glyphs.ForCategory(d.Category), LogicalToDeviceUnits(16), Theme.HighContrast ? On(Theme.Text) : Glyphs.Accent);
                 var x = cell.X + LogicalToDeviceUnits(10);
                 g.DrawImage(icon, x, cell.Y + (cell.Height - icon.Height) / 2);
                 x += icon.Width + LogicalToDeviceUnits(6);
                 var nameArea = new Rectangle(x, cell.Y, Math.Max(0, cell.Right - x - pad), cell.Height);
-                TextRenderer.DrawText(g, FitMiddle(g, e.SubItem?.Text ?? "", nameArea.Width), _list.Font, nameArea, Theme.Text, Line);
+                TextRenderer.DrawText(g, FitMiddle(g, e.SubItem?.Text ?? "", nameArea.Width), _list.Font, nameArea, On(Theme.Text), Line);
                 break;
             case ProgressColumn:
                 var textWidth = LogicalToDeviceUnits(44);
                 var height = LogicalToDeviceUnits(6);
                 var bar = new Rectangle(cell.X + pad, cell.Y + (cell.Height - height) / 2,
                     Math.Max(LogicalToDeviceUnits(10), cell.Width - 2 * pad - textWidth - LogicalToDeviceUnits(6)), height);
-                Theme.DrawBar(g, bar, d.Fraction ?? 0, Theme.ForStatus(d), Theme.TrackOn(back));
+                Theme.DrawBar(g, bar, d.Fraction ?? 0, On(Theme.ForStatus(d)), Theme.TrackOn(back));
                 TextRenderer.DrawText(g, e.SubItem?.Text, _list.Font, new Rectangle(cell.Right - pad - textWidth, cell.Y, textWidth, cell.Height),
-                    Theme.Text, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                    On(Theme.Text), TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
                 break;
             default:
                 var color = e.ColumnIndex switch
@@ -384,14 +391,16 @@ internal sealed partial class MainForm : Form
                     _ => Theme.Text,
                 };
                 var align = _list.Columns[e.ColumnIndex].TextAlign == HorizontalAlignment.Right ? TextFormatFlags.Right : TextFormatFlags.Left;
-                TextRenderer.DrawText(g, e.SubItem?.Text, _list.Font, Rectangle.Inflate(cell, -pad, 0), color, Line | align);
+                TextRenderer.DrawText(g, e.SubItem?.Text, _list.Font, Rectangle.Inflate(cell, -pad, 0), On(color), Line | align);
                 break;
         }
 
         // Keyboard focus: an accent outline around the focused row, each cell drawing its part.
         if (focused && row.Focused && _list.FocusCuesVisible)
         {
-            using var pen = new Pen(Theme.Accent);
+            using var pen = new Pen(On(Theme.Accent));
+            // On the selection colour a solid line in its text colour reads as a border; dots read as focus, as Windows draws it.
+            if (Theme.HighContrast) pen.DashStyle = System.Drawing.Drawing2D.DashStyle.Dot;
             var bottom = cell.Bottom - 1;
             g.DrawLine(pen, cell.Left, cell.Top, cell.Right - 1, cell.Top);
             g.DrawLine(pen, cell.Left, bottom, cell.Right - 1, bottom);

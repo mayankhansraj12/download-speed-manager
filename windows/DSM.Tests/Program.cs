@@ -122,6 +122,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("one notice when downloads end, none while they run", Notices),
     ("the update bar says each thing once", UpdateBarSaysOnce),
     ("a link check is said once", LinkCheckSaidOnce),
+    ("text and focus marks keep their contrast in both themes", ThemeContrast),
+    ("a contrast theme draws with the system's colours only", ContrastTheme),
+    ("no colour outside the palette", NoColourOutsideThePalette),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -2978,4 +2981,101 @@ static Task LinkCheckSaidOnce()
             server.Dispose();
         }
     });
+}
+
+/// <summary>WCAG contrast ratio of two colours, 1 to 21.</summary>
+static double Contrast(Color a, Color b)
+{
+    static double Light(Color c)
+    {
+        static double Linear(int v) => v / 255.0 <= 0.04045 ? v / 255.0 / 12.92 : Math.Pow((v / 255.0 + 0.055) / 1.055, 2.4);
+        return 0.2126 * Linear(c.R) + 0.7152 * Linear(c.G) + 0.0722 * Linear(c.B);
+    }
+    var (x, y) = (Light(a), Light(b));
+    return (Math.Max(x, y) + 0.05) / (Math.Min(x, y) + 0.05);
+}
+
+static Task ThemeContrast()
+{
+    var problems = new List<string>();
+    try
+    {
+        foreach (var dark in new[] { false, true })
+        {
+            Theme.Use(dark);
+            Color[] backs = [Theme.Window, Theme.Sidebar, Theme.Chrome, Theme.RowHover, Theme.RowSelected, Theme.Selected, Theme.Input];
+            string[] backNames = ["window", "sidebar", "toolbar", "hovered row", "selected row", "selected row without focus", "text field"];
+            (string Name, Color Color, double Needed)[] inks =
+            [
+                ("text", Theme.Text, 4.5), ("muted text", Theme.Muted, 4.5), ("green text", Theme.SuccessText, 4.5), ("yellow text", Theme.WarningText, 4.5),
+                ("red text", Theme.DangerText, 4.5), ("focus outline", Theme.Accent, 3), ("icon", Theme.Icon, 3),
+            ];
+            for (var i = 0; i < backs.Length; i++)
+                foreach (var (name, color, needed) in inks)
+                {
+                    // Selected rows draw their details in the text colour.
+                    if (name == "muted text" && backNames[i].StartsWith("selected", StringComparison.Ordinal)) continue;
+                    var ratio = Contrast(color, backs[i]);
+                    if (ratio < needed) problems.Add($"{(dark ? "dark" : "light")}: {name} on {backNames[i]} is {ratio:0.00}, needs {needed}");
+                }
+            // The marker of a selection while the list doesn't have the keyboard: the grey tint alone is too faint.
+            if (Contrast(Theme.Muted, Theme.Selected) < 3) problems.Add($"{(dark ? "dark" : "light")}: the marker of a selection without focus is {Contrast(Theme.Muted, Theme.Selected):0.00}, needs 3");
+            if (Contrast(Theme.InputEdge, Theme.Input) < 3) problems.Add($"{(dark ? "dark" : "light")}: the edge of a text field is {Contrast(Theme.InputEdge, Theme.Input):0.00}, needs 3");
+            // A menu or toolbar item reached by the keyboard gets an accent edge on its highlight.
+            if (Contrast(Theme.Accent, Theme.Hover) < 3) problems.Add($"{(dark ? "dark" : "light")}: the keyboard edge of a menu item is {Contrast(Theme.Accent, Theme.Hover):0.00}, needs 3");
+        }
+    }
+    finally
+    {
+        Theme.Use(false);
+    }
+    Check(problems.Count == 0, string.Join("; ", problems));
+    return Task.CompletedTask;
+}
+
+static Task ContrastTheme()
+{
+    Theme.HighContrastOverride = true;
+    try
+    {
+        Theme.Use(dark: true);
+        Check(Theme.HighContrast && !Theme.IsDark, "a contrast theme wins over the dark theme");
+        var colours = typeof(Theme).GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static).Where(p => p.PropertyType == typeof(Color));
+        foreach (var property in colours)
+            Check(((Color)property.GetValue(null)!).IsSystemColor, $"Theme.{property.Name} is not one of the system's colours");
+        foreach (var status in Enum.GetValues<DownloadStatus>())
+            Check(Theme.ForStatus(status).IsSystemColor && Theme.TextForStatus(status).IsSystemColor, $"{status} has its own colour");
+        Check(Theme.OnSelection(Theme.Text) == SystemColors.HighlightText && Theme.Selected == SystemColors.Highlight, "selection colours");
+        Check(Theme.TrackOn(SystemColors.Highlight) == SystemColors.Highlight, "the track of a bar on a selected row");
+        Check(Glyphs.Accent.IsSystemColor, "icons keep the brand colour");
+    }
+    finally
+    {
+        Theme.HighContrastOverride = null;
+        Theme.Use(false);
+    }
+    Check(!Theme.HighContrast && !Theme.Window.IsSystemColor, "the override was left on");
+    return Task.CompletedTask;
+}
+
+/// <summary>
+/// Every colour of the windows comes from Theme (which has a system colour for each, for contrast themes). Drawing code
+/// with a colour of its own would stay that colour in a contrast theme. Glyphs.cs draws the logo, which keeps its blue.
+/// </summary>
+static Task NoColourOutsideThePalette()
+{
+    var folder = new DirectoryInfo(AppContext.BaseDirectory);
+    while (folder is not null && !Directory.Exists(Path.Combine(folder.FullName, "windows", "DSM", "Ui"))) folder = folder.Parent;
+    Check(folder is not null, "the repository's windows/DSM/Ui folder was not found above " + AppContext.BaseDirectory);
+    var banned = new Regex(@"Color\.FromArgb\(|Color\.White\b|Color\.Black\b|\bBrushes\.|\bPens\.|SystemColors\.");
+    var found = new List<string>();
+    foreach (var file in Directory.GetFiles(Path.Combine(folder!.FullName, "windows", "DSM", "Ui"), "*.cs"))
+    {
+        if (Path.GetFileName(file) is "Theme.cs" or "Glyphs.cs") continue;
+        var lines = File.ReadAllLines(file);
+        for (var i = 0; i < lines.Length; i++)
+            if (banned.IsMatch(lines[i])) found.Add($"{Path.GetFileName(file)}:{i + 1}");
+    }
+    Check(found.Count == 0, "colours outside Theme.cs: " + string.Join(", ", found));
+    return Task.CompletedTask;
 }

@@ -258,6 +258,16 @@ public sealed class DownloadQueue
         }
     }
 
+    /// <summary>Download a finished file once more, from its address, with what it should hash to. With
+    /// <paramref name="replace"/> the old file and its entry go first, so the new one takes the same name.</summary>
+    public async Task<DownloadItem> DownloadAgainAsync(DownloadItem item, bool replace)
+    {
+        var request = new AddRequest(item.Url, item.FileName ?? item.SuggestedName, item.Folder, item.Connections, item.Headers.ToDictionary(),
+            Checksum: item.ExpectedFrom == ChecksumFrom.You ? item.Expected?.ToString() : null);
+        if (replace) await RemoveAsync(item, deleteFile: true);
+        return Add(request);
+    }
+
     /// <summary>Pause what is running, start nothing new, and save the list. Queued downloads stay queued.</summary>
     public async Task ShutdownAsync()
     {

@@ -5955,6 +5955,12 @@ static async Task ChecksumsInTheList()
         Check(good2.Verify == VerifyState.Verified && good2.Sha256 == Sha(body) && good2.HashIsCurrent(), $"after a restart: {good2.Verify}");
         Check(bad2.Verify == VerifyState.Mismatch && bad2.ExpectedFrom == ChecksumFrom.File,
             $"a result this version doesn't know is worked out again from what is saved; a source it doesn't know is the least trusted: {bad2.Verify}, {bad2.ExpectedFrom}");
+
+        bad2.Expect(bad2.Expected); // the user's own again
+        var replaced = await again.DownloadAgainAsync(bad2, replace: true);
+        await WaitUntil(() => replaced.Status == DownloadStatus.Completed, "the second try");
+        Check(again.Items.Count == 2 && replaced.FileName == "bad.bin" && replaced.Verify == VerifyState.Mismatch && replaced.ExpectedFrom == ChecksumFrom.You,
+            $"downloaded again under the same name, with the user's value: {replaced.FileName}, {replaced.Verify}, {replaced.ExpectedFrom}");
         await again.ShutdownAsync();
     });
 }

@@ -3,6 +3,12 @@
 var DSM =
   globalThis.DSM ??
   (globalThis.DSM = (() => {
+    // The version of the extension's files. The build stamps it together with manifest.json, and a test keeps
+    // the two equal in the source. An extension page reads this file from the folder every time it opens; the
+    // background worker keeps the copy it was registered with. So a worker whose VERSION differs from
+    // chrome.runtime.getManifest().version is older code than the manifest the browser has loaded.
+    const VERSION = "1.5.0";
+
     // Same categories as the Windows app.
     const CATEGORIES = {
       Video: "mp4 mkv avi mov wmv flv webm m4v mpg mpeg 3gp ts m2ts vob",
@@ -42,9 +48,73 @@ var DSM =
       }
     };
 
+    // ---- Is the browser running the files that are on disk? ---------------------------------------
+    const MAX_RELOADS = 3; // reloads tried for one version before the extension stops and says so
+    const RELOAD_GAP_MS = 60 * 1000; // and never two of them within a minute
+
+    /** [1, 4, 0, 0] for "1.4" or "1.4.0"; null for anything but one to four whole numbers (all a manifest allows). */
+    const parseVersion = (text) => {
+      if (typeof text !== "string" || !/^\d{1,9}(\.\d{1,9}){0,3}$/.test(text)) return null;
+      const parts = text.split(".").map(Number);
+      while (parts.length < 4) parts.push(0);
+      return parts;
+    };
+
+    /** -1, 0 or 1 by number, so "1.10.0" is newer than "1.9.0" and "1.4" equals "1.4.0". null when either isn't a version. */
+    const compareVersions = (a, b) => {
+      const x = parseVersion(a);
+      const y = parseVersion(b);
+      if (!x || !y) return null;
+      for (let i = 0; i < 4; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
+      return 0;
+    };
+    const differs = (a, b) => (compareVersions(a, b) ?? 0) !== 0; // two real versions that are not the same
+
+    /**
+     * What the background worker should do about its own version. Pure: every fact is passed in.
+     *   running   chrome.runtime.getManifest().version, the manifest the browser has loaded
+     *   code      VERSION of the code that is asking
+     *   disk      { manifest, code } read from the extension's folder just now; null when it can't be read
+     *   bundled   the version of the extension in the app's folder, from the native host (null: an older app)
+     *   app       the app's version, from the native host's ping (null: no app)
+     *   unpacked  loaded from a folder ("Load unpacked", a temporary add-on); false for a store copy
+     *   tries     { target, count, lastAt }: reloads already tried, or null
+     * Returns { state, target }:
+     *   current    nothing to do
+     *   reload     the folder holds other files than the browser runs: reload to load them
+     *   copying    the folder is being written (its files disagree with each other): look again shortly
+     *   waiting    a reload for this version was tried less than a minute ago
+     *   stuck      reloading did not help three times: the user has to reload it, or restart the browser
+     *   elsewhere  the app ships a newer extension than this folder holds: it was added from another folder
+     *   store      a store copy older than the app: the browser updates it by itself
+     */
+    function selfUpdate({ running, code, disk = null, bundled = null, app = null, unpacked = true, tries = null, now = Date.now() }) {
+      const expected = parseVersion(bundled) ? bundled : parseVersion(app) ? app : null;
+      const behind = expected !== null && compareVersions(expected, running) > 0;
+      if (!unpacked) return { state: behind ? "store" : "current", target: behind ? expected : null };
+
+      const mixed = disk !== null && disk.code != null && compareVersions(disk.code, disk.manifest) !== 0;
+      let target = null;
+      if (differs(code, running)) target = running; // the browser took the new manifest but kept the old worker
+      else if (disk !== null && differs(disk.manifest, running)) target = disk.manifest;
+      if (target !== null) {
+        if (mixed) return { state: "copying", target };
+        if (tries && compareVersions(tries.target, target) === 0) {
+          if (tries.count >= MAX_RELOADS) return { state: "stuck", target };
+          if (now - tries.lastAt < RELOAD_GAP_MS) return { state: "waiting", target };
+        }
+        return { state: "reload", target };
+      }
+      return behind ? { state: "elsewhere", target: expected } : { state: "current", target: null };
+    }
+
     return {
+      VERSION,
       CATEGORIES,
       DEFAULTS,
+      parseVersion,
+      compareVersions,
+      selfUpdate,
       isHttp: (url) => /^https?:\/\//i.test(url ?? ""),
       baseName: (path) => (path ? path.split(/[\\/]/).pop() || "" : ""),
       extensionOf,

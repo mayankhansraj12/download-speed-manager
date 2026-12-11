@@ -73,7 +73,9 @@ jobs:
               const version = JSON.parse(fs.readFileSync(file, 'utf8')).version;
               if (version !== newest[1]) throw new Error(file + ' says ' + version + ', but the newest CHANGELOG section is ' + newest[1]);
             }
-            console.log('package.json and extension/manifest.json match CHANGELOG.md: ' + newest[1]);
+            const shared = /const VERSION = \"([^\"]*)\";/.exec(fs.readFileSync('extension/shared.js', 'utf8'));
+            if (shared?.[1] !== newest[1]) throw new Error('extension/shared.js says ' + shared?.[1] + ', but the newest CHANGELOG section is ' + newest[1]);
+            console.log('package.json, extension/manifest.json and extension/shared.js match CHANGELOG.md: ' + newest[1]);
           "
 
       # The engine has no runtime dependencies, so nothing needs installing to test it.

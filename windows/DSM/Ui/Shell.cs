@@ -28,6 +28,12 @@ internal sealed class Shell : ApplicationContext
     private string? _notifiedVersion;
     private bool _rebuildPending;
     private float _textSize = Control.DefaultFont.SizeInPoints;
+    private readonly Scheduler _scheduler;
+    private CountdownForm? _countdown;
+    private int _ticks;
+
+    /// <summary>How long the last word before sleep, shut down or exit stays up. Tests shorten it.</summary>
+    internal static int CountdownSeconds = 60;
 
     /// <summary>Tests: no notification-area icon and no clipboard listener.</summary>
     internal static bool Headless;
@@ -40,6 +46,14 @@ internal sealed class Shell : ApplicationContext
         Settings = settings;
         Queue = queue;
         AppIcon = LoadIcon();
+        // Before the main window, which shows what the schedule will do next.
+        _scheduler = new Scheduler(queue, () =>
+        {
+            try { Settings.Save(); }
+            catch (Exception ex) { ErrorLog.Write(ex, "Saving the schedule"); } // kept in memory; saved with the next change
+        });
+        _scheduler.Said += OnScheduleSaid;
+        _scheduler.ActionDue += OnActionDue;
         _main = new MainForm(this);
         _ = _main.Handle; // lets background events reach the UI thread while the window is hidden
         // Downloads that end within a moment of each other make one notice ("3 downloads complete: …"), not one each.
@@ -55,7 +69,15 @@ internal sealed class Shell : ApplicationContext
         }
         queue.ItemChanged += item => Post(() => OnItemChanged(item));
         queue.ItemCompleted += item => Post(() => OnItemCompleted(item));
-        _trayTimer.Tick += (_, _) => UpdateTray();
+        _trayTimer.Tick += (_, _) =>
+        {
+            UpdateTray();
+            // Windows' time zone may have been changed, and .NET keeps the old one until it is told. Once a minute costs half a millisecond.
+            if (++_ticks % 60 == 0) TimeZoneInfo.ClearCachedData();
+            // Once a second, on this thread, which also owns the settings: the schedule needs no lock and no timer of its own.
+            try { _scheduler.Tick(); }
+            catch (Exception ex) { ErrorLog.Write(ex, "Scheduler"); } // a timer must never take the app down
+        };
         _trayTimer.Start();
         _updateTimer.Tick += async (_, _) => await AutoCheckForUpdatesAsync();
         if (settings.CheckForUpdates) _updateTimer.Start();
@@ -171,7 +193,7 @@ internal sealed class Shell : ApplicationContext
         var check = await RunCheckAsync();
         if (check.State != UpdateState.Available) return;
         var portable = UpdateService.InstalledFolder() is null;
-        if (Settings.AutoInstallUpdates && !portable && !Queue.Items.Any(d => d.IsActive))
+        if (Settings.AutoInstallUpdates && !portable && !Queue.Items.Any(d => d.IsActive) && _countdown is null)
         {
             await InstallUpdateAsync();
             return;
@@ -307,6 +329,83 @@ internal sealed class Shell : ApplicationContext
         });
 
     public AppSettings Settings { get; }
+
+    public Scheduler Scheduler => _scheduler;
+
+    /// <summary>Tests: the countdown that is showing, if one is.</summary>
+    internal CountdownForm? Countdown => _countdown;
+
+    // ---- Schedule ------------------------------------------------------------------------------
+
+    /// <summary>What the schedule did. A start, a stop and a download's own start time are worth a notification when no
+    /// window of the app is in front; a changed limit and a missed start are only said to someone who is in the app.</summary>
+    private void OnScheduleSaid(string text, bool notice)
+    {
+        if (_main.InvokeRequired)
+        {
+            Post(() => OnScheduleSaid(text, notice));
+            return;
+        }
+        if (notice) Notice(("Schedule", text), ToolTipIcon.Info);
+        else if (Form.ActiveForm is not null) Announcer.Say(text);
+    }
+
+    /// <summary>The downloads have ended and something is to follow: ask whether it may, then count down.</summary>
+    private void OnActionDue(WhenDone action, string why)
+    {
+        if (_main.InvokeRequired)
+        {
+            Post(() => OnActionDue(action, why));
+            return;
+        }
+        if (IsExiting || _countdown is not null) return;
+        if (_installingUpdate)
+        {
+            Notice(("Schedule", $"{why} An update is being installed, so nothing else was done."), ToolTipIcon.Info);
+            return;
+        }
+        var verdict = PowerActions.Check(action);
+        if (verdict.Refused is { } refused)
+        {
+            Notice(("Schedule", $"{why} {refused}"), ToolTipIcon.Warning);
+            return;
+        }
+        var form = _countdown = new CountdownForm(this, verdict.Action, why, verdict.Note, CountdownSeconds, Queue.Clock);
+        form.Ended += confirmed =>
+        {
+            _countdown = null;
+            if (confirmed) Perform(verdict.Action);
+            else if (!IsExiting) Announcer.Say(verdict.Action == WhenDone.ExitApp ? "Cancelled. Download Speed Manager stays open." : "Cancelled. The PC stays on.", important: true);
+        };
+        if (!Headless) form.Show(); // tests show it off screen themselves
+    }
+
+    private async void Perform(WhenDone action)
+    {
+        try
+        {
+            if (action == WhenDone.ExitApp)
+            {
+                Exit();
+                return;
+            }
+            Queue.Flush(); // the list as it is now, whatever Windows does next
+            if (PowerActions.Simulated)
+            {
+                Inform("A test copy leaves the PC alone", $"This is where the PC would {Scheduler.Name(action)}. This copy uses a test data folder, so it only says so.");
+                return;
+            }
+            // Sleep and hibernate come back from the call when the PC is awake again: not on this thread.
+            if (!await Task.Run(() => PowerActions.Do(action)))
+                Notice(("Schedule", $"Windows didn't let the PC {Scheduler.Name(action)}."), ToolTipIcon.Warning);
+            else if (action == WhenDone.ShutDown)
+                Exit(); // Windows is closing everything: leave in good order
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex, "After the downloads");
+        }
+    }
 
     /// <summary>Tests: the main window, which is otherwise only reached through commands.</summary>
     internal MainForm MainWindow => _main;
@@ -543,6 +642,9 @@ internal sealed class Shell : ApplicationContext
         IsExiting = true;
         _trayTimer.Stop();
         _updateTimer.Stop();
+        _countdown?.Close();
+        if (!_installingUpdate) _scheduler.EndRun(); // an update brings the app straight back, and the run goes on; any other exit ends it
+        _scheduler.Dispose(); // takes the wake timer back: a PC must not wake for an app that isn't running
         foreach (var form in _progress.Values.ToList()) form.Close();
         foreach (var form in _properties.Values.ToList()) form.Close();
         foreach (var form in _refresh.Values.ToList()) form.Close();
@@ -685,6 +787,7 @@ internal sealed class Shell : ApplicationContext
             if (!Headless) SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
             _tray.Dispose();
             _trayTimer.Dispose();
+            _scheduler.Dispose();
             _updateTimer.Dispose();
             _clipboard?.Dispose();
             _finished.Dispose();

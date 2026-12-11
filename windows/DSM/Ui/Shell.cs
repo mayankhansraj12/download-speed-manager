@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.Win32;
 using Dsm.Engine;
 using Dsm.Integration;
 using Dsm.Platform;
@@ -9,7 +10,7 @@ namespace Dsm.Ui;
 /// <summary>Runs the app: main window, notification-area icon, dialogs, clipboard and incoming commands.</summary>
 internal sealed class Shell : ApplicationContext
 {
-    private readonly MainForm _main;
+    private MainForm _main; // built again when Windows switches a contrast theme or the text size while the app runs
     private readonly NotifyIcon _tray = new();
     private readonly ClipboardWatcher? _clipboard = Headless ? null : new();
     private readonly Dictionary<string, ProgressForm> _progress = [];
@@ -25,6 +26,8 @@ internal sealed class Shell : ApplicationContext
     private UpdateCheck? _update;
     private bool _installingUpdate;
     private string? _notifiedVersion;
+    private bool _rebuildPending;
+    private float _textSize = Control.DefaultFont.SizeInPoints;
 
     /// <summary>Tests: no notification-area icon and no clipboard listener.</summary>
     internal static bool Headless;
@@ -56,7 +59,76 @@ internal sealed class Shell : ApplicationContext
         _trayTimer.Start();
         _updateTimer.Tick += async (_, _) => await AutoCheckForUpdatesAsync();
         if (settings.CheckForUpdates) _updateTimer.Start();
+        Attach(_main);
+        if (!Headless) SystemEvents.UserPreferenceChanged += OnPreferenceChanged; // a static event: removed again in Dispose
         if (!startHidden) ShowMain();
+    }
+
+    // ---- Contrast themes and text size ------------------------------------------------------------
+
+    private void Attach(MainForm main)
+    {
+        Announcer.Home(main);
+        main.Activated += (_, _) =>
+        {
+            if (_rebuildPending) Post(RebuildWhenFree); // a dialog that held the rebuild back has closed
+        };
+    }
+
+    /// <summary>
+    /// Windows switched a contrast theme on or off, or changed the text size, while the app runs. Colours and sizes are
+    /// given to controls when they are built, so repainting isn't enough: the windows are built again.
+    /// </summary>
+    private void OnPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e) => Post(() =>
+    {
+        var contrast = Theme.HighContrastOverride ?? SystemInformation.HighContrast;
+        var textSize = Control.DefaultFont.SizeInPoints;
+        if (contrast == Theme.HighContrast && textSize == _textSize) return; // this event comes for many other settings too
+        _textSize = textSize;
+        Program.ApplyTheme(Settings.Theme);
+        RebuildWhenFree();
+    });
+
+    private void RebuildWhenFree()
+    {
+        if (IsExiting || _installingUpdate) return;
+        // A dialog open on the main window (Options, a question) would go with it: wait until it closes.
+        if (_main.Visible && !Native.IsWindowEnabled(_main.Handle))
+        {
+            _rebuildPending = true;
+            return;
+        }
+        _rebuildPending = false;
+        RebuildWindows();
+    }
+
+    /// <summary>
+    /// Build the main window and the open progress windows again, in the colours and sizes that apply now. The list loses
+    /// its selection, search text and scroll position; open dialogs keep their old colours until they are closed.
+    /// </summary>
+    internal void RebuildWindows()
+    {
+        var (visible, bounds, state) = (_main.Visible, _main.Bounds, _main.WindowState);
+        var open = _progress.Values.Where(f => !f.IsDisposed).Select(f => (f.Item, f.Bounds, f.Visible)).ToList();
+        foreach (var form in _progress.Values.ToList()) form.Close();
+        var old = _main;
+        _main = new MainForm(this);
+        _ = _main.Handle;
+        Attach(_main);
+        if (_update is { } check) _main.ShowUpdate(check, UpdateService.InstalledFolder() is null);
+        if (visible)
+        {
+            _main.StartPosition = FormStartPosition.Manual;
+            _main.Bounds = bounds;
+            _main.WindowState = state;
+            _main.Show();
+        }
+        old.Dispose(); // takes its queue handlers and timers with it
+        foreach (var (item, place, shown) in open)
+        {
+            if (!shown) continue;
+            ShowProgress(item, activate: false).Location = place.Location;
+        }
     }
 
     // ---- Updates ------------------------------------------------------------------------------
@@ -311,7 +383,7 @@ internal sealed class Shell : ApplicationContext
         }
     }
 
-    public void ShowProgress(DownloadItem item)
+    public ProgressForm ShowProgress(DownloadItem item, bool activate = true)
     {
         if (!_progress.TryGetValue(item.Id, out var form) || form.IsDisposed)
         {
@@ -324,7 +396,8 @@ internal sealed class Shell : ApplicationContext
         }
         form.Show();
         if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal;
-        form.Activate();
+        if (activate) form.Activate();
+        return form;
     }
 
     public void CloseProgress(DownloadItem item)
@@ -521,6 +594,7 @@ internal sealed class Shell : ApplicationContext
     {
         if (disposing)
         {
+            if (!Headless) SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
             _tray.Dispose();
             _trayTimer.Dispose();
             _updateTimer.Dispose();

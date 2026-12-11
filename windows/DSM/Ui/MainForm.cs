@@ -81,15 +81,14 @@ internal sealed partial class MainForm : Form
         _menu.AccessibleName = "Menu bar";
         _toolbar.AccessibleName = "Toolbar";
         _status.AccessibleName = "Status bar";
-        Announcer.Home(this);
         _updateBar.InstallClicked += async (_, _) => await _shell.InstallUpdateAsync();
         _updateBar.NotesClicked += (_, _) => _shell.OpenReleaseNotes();
         MainMenuStrip = _menu;
 
         var queue = shell.Queue;
-        queue.ItemAdded += _ => MarkDirty();
-        queue.ItemRemoved += _ => MarkDirty();
-        queue.ItemChanged += _ => MarkDirty();
+        queue.ItemAdded += OnQueueChanged;
+        queue.ItemRemoved += OnQueueChanged;
+        queue.ItemChanged += OnQueueChanged;
         _refresh.Tick += (_, _) => RefreshView();
         _refresh.Start();
     }
@@ -108,6 +107,22 @@ internal sealed partial class MainForm : Form
     public void ShowUpdateProgress(string text) => _updateBar.ShowProgress(text);
 
     public void ShowUpdateError(string text) => _updateBar.ShowError(text);
+
+    private void OnQueueChanged(DownloadItem item) => MarkDirty();
+
+    /// <summary>The window can be built again (a contrast theme was switched on): the old one lets go of the queue.</summary>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _shell.Queue.ItemAdded -= OnQueueChanged;
+            _shell.Queue.ItemRemoved -= OnQueueChanged;
+            _shell.Queue.ItemChanged -= OnQueueChanged;
+            _refresh.Dispose();
+            _searchSettled.Dispose();
+        }
+        base.Dispose(disposing);
+    }
 
     private void MarkDirty()
     {

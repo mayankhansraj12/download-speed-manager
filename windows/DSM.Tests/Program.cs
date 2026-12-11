@@ -125,6 +125,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("text and focus marks keep their contrast in both themes", ThemeContrast),
     ("a contrast theme draws with the system's colours only", ContrastTheme),
     ("no colour outside the palette", NoColourOutsideThePalette),
+    ("a contrast switch builds the main window again", ContrastSwitchRebuilds),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -3079,3 +3080,35 @@ static Task NoColourOutsideThePalette()
     Check(found.Count == 0, "colours outside Theme.cs: " + string.Join(", ", found));
     return Task.CompletedTask;
 }
+
+static Task ContrastSwitchRebuilds() => OnUi(async (shell, queue, _) =>
+{
+    var old = shell.MainWindow;
+    Theme.HighContrastOverride = true;
+    try
+    {
+        Theme.Use(false);
+        shell.RebuildWindows(); // what a switch of Windows' contrast theme leads to
+        var main = shell.MainWindow;
+        Check(main != old && old.IsDisposed, "the main window was not built again");
+        ShowOffScreen(main);
+        await Task.Delay(700); // the window fills its list from a 500 ms timer
+        var list = Only<ListView>(main);
+        Check(list.Items.Count == 4 && list.BackColor == SystemColors.Window, $"{list.Items.Count} rows, back {list.BackColor}");
+
+        // The old window let go of the queue: only the new one hears about changes.
+        foreach (var name in new[] { "ItemAdded", "ItemRemoved", "ItemChanged" })
+        {
+            var handlers = (Delegate?)typeof(DownloadQueue).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(queue);
+            Check(handlers?.GetInvocationList().All(h => h.Target != old) != false, $"the old window still listens to {name}");
+        }
+        await queue.RemoveAsync(queue.Find("a4")!, deleteFile: false);
+        await Task.Delay(700);
+        Check(list.Items.Count == 3, $"{list.Items.Count} rows after a removal");
+    }
+    finally
+    {
+        Theme.HighContrastOverride = null;
+        Theme.Use(false);
+    }
+}, SampleList());

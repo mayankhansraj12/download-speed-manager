@@ -1003,12 +1003,83 @@ test("a server that answers but never delivers is given up on, not waited for", 
 
 // ---- A new address for a download (1.6.0) ----
 
+const REBIND = { tuning: { ...TUNED.tuning, rebindRetryMs: 20 } };
+const query = (req, name) => new URL(req.url, "http://127.0.0.1").searchParams.get(name);
+
+/**
+ * 8 MiB at four connections from `server` until about 2 MiB are on disk, paused; then `expire()` makes the address
+ * refuse, and a start ends in an error. Returns the download.
+ */
+async function expiredDownload(dir, server, expire, { headers, path = "/file" } = {}) {
+  const d = new Download({ url: `${server.base}${path}`, dir, connections: 4, headers }, REBIND);
+  const run = d.start();
+  await waitFor(() => d.received >= 2 * MB, "about 2 MiB");
+  await d.pause();
+  await run;
+  expire();
+  await d.start();
+  assert.equal(d.status, "error");
+  assert.match(d.error, /403/);
+  assert.equal(d.linkExpired, true);
+  return d;
+}
+
 /** Every downloaded range of the .part holds the same bytes as `body`. */
 async function partMatches(d, body) {
   const part = await readFile(d.partPath);
   const { segments } = JSON.parse(await readFile(d.metaPath, "utf8"));
   return segments.every((s) => part.subarray(s.start, s.start + s.received).equals(body.subarray(s.start, s.start + s.received)));
 }
+
+test("a new address continues the download from the saved progress", async (t) => {
+  const body = randomBytes(8 * MB);
+  let expired = false;
+  const a = await serve(body, { delayFor: () => 25, accepts: () => !expired });
+  const b = await serve(body);
+  try {
+    await withTemp(async (dir) => {
+      const d = await expiredDownload(dir, a, () => {
+        expired = true;
+      }, { path: "/file?sig=old" });
+      const statuses = [];
+      d.on("status", (status) => statuses.push(status));
+      assert.deepEqual((await readdir(dir)).sort(), ["test file.bin.part", "test file.bin.part.dsm"], "the progress is kept");
+      const askedA = a.stats.requests;
+
+      const started = Date.now();
+      const check = await d.rebind({ url: `${b.base}/file` });
+      t.diagnostic(`check: ${Date.now() - started} ms, ${JSON.stringify(check)}`);
+      assert.equal(check.validators, "same");
+      assert.equal(check.progress, true);
+      assert.ok(check.samples >= 1 && check.samples <= 8, `${check.samples} samples`);
+      const samples = b.stats.log.filter((r) => !r.probe);
+      assert.equal(samples.length, check.samples, "one request per sample");
+      assert.ok(samples.every((r) => r.ifRange === '"v1"'), "samples ask If-Range with the strong ETag");
+      assert.equal(d.status, "paused");
+      assert.equal(d.url, `${b.base}/file`);
+      assert.equal(d.firstAddress, `${a.base}/file`, "the first address, without its query");
+      assert.equal(d.linkExpired, false);
+      assert.equal(d.error, null);
+      assert.ok(d.refreshedAt > 0);
+      assert.equal(JSON.parse(await readFile(d.metaPath, "utf8")).url, `${b.base}/file`, "the sidecar has the new address");
+      const json = d.toJSON();
+      assert.deepEqual([json.firstAddress, json.linkExpired, typeof json.refreshedAt], [`${a.base}/file`, false, "number"]);
+      assert.equal(d.toRecord().firstAddress, `${a.base}/file`);
+
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+      assert.ok(b.stats.bytes < body.length - MB, `B served ${b.stats.bytes} bytes, samples included`);
+      assert.equal(a.stats.requests, askedA, "the old address was not asked again");
+      assert.deepEqual(await readdir(dir), ["test file.bin"], "nothing is left over");
+      assert.deepEqual(statuses, ["paused", "connecting", "downloading", "completed"]);
+      await assert.rejects(d.rebind({ url: `${b.base}/file` }), { status: 409, reason: "completed" });
+    });
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
 
 test("a resume that finds another file asks before starting over", async () => {
   for (const what of ["another size", "another version", "no more ranges"]) {

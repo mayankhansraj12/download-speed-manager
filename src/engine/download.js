@@ -6,8 +6,8 @@ import * as fsp from "node:fs/promises"; // a namespace import: a Node without s
 import { join } from "node:path";
 import { formatBytes } from "../../public/format.js";
 import {
-  HttpError, RangeReplyError, checkRange, describe, fitToDir, isNoRoute, isRetryable, isTransport, nameRisk, probe, request,
-  sameValidators, sanitizeFileName,
+  HttpError, RangeReplyError, checkRange, compareValidators, describe, fileNameFrom, fitToDir, isNoRoute, isRetryable, isTransport,
+  nameRisk, probe, request, sameValidators, sanitizeFileName,
 } from "./http-client.js";
 import { Throttle, sleep } from "./throttle.js";
 import {
@@ -31,6 +31,12 @@ const TUNING = {
   serverWaitMs: 600_000, // give up on a server that can't be reached
   startRetries: 4, // extra tries of the first request before a new download fails
   wakeGapMs: 20_000, // the one-second timer was silent this long: the machine slept
+  rebindSampleBytes: 16 * 1024, // one sample of the part already downloaded, compared with a new address
+  rebindSamplesSame: 8, // samples when both addresses' validators say "same"
+  rebindSamplesNone: 24, // samples when they have nothing in common to compare
+  rebindRetries: 2, // extra tries of one check request after a hiccup, a 429 or a 503
+  rebindRetryMs: 500, // pause before such a try
+  rebindTimeoutMs: 20_000, // one check request may be silent this long
 };
 export const FILE_CHANGED =
   "The file on the server changed while it was downloading. Refresh the address if the link expired, or restart the download from the beginning.";
@@ -74,6 +80,30 @@ const linkTrouble = (err) =>
   (err instanceof HttpError && !err.retryable) || [WEB_PAGE_INSTEAD, FILE_CHANGED, ADDRESS_CHANGED, NO_RESUME].includes(err?.message);
 /** A refusal the API passes on: `status` 400 or 409, and a `reason` the page can act on. */
 const refuse = (reason, message, status = 409) => Object.assign(new Error(message), { status, reason });
+/** Header names in lower case, without empty values. */
+const lowerKeys = (headers) =>
+  Object.fromEntries(Object.entries(headers ?? {}).filter(([, value]) => value).map(([name, value]) => [name.toLowerCase(), String(value)]));
+
+/** An http or https link, or a 400 that says what is wrong with it. */
+export function parseLink(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw refuse("bad-url", "That isn't a valid link", 400);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw refuse("bad-url", "Only http and https links are supported", 400);
+  return parsed;
+}
+
+/** Fill `buffer` from `fh` at `position`; a file that ends first is an error. */
+async function readAt(fh, buffer, position) {
+  for (let done = 0; done < buffer.length; ) {
+    const { bytesRead } = await fh.read(buffer, done, buffer.length - done, position + done);
+    if (!bytesRead) throw new Error("The part file is shorter than its progress says");
+    done += bytesRead;
+  }
+}
 
 /**
  * Which bytes of the part on disk to compare with a new address, at most `count` pieces of up to `length` bytes, each
@@ -138,6 +168,7 @@ export class Download extends EventEmitter {
   #poke = null; // ends the current sleep of a wait
   #poked = false; // a nudge arrived while no wait was sleeping
   #epoch = 0; // counts start(), cancel() and startOver(): a check of a new address applies only if none came since
+  #rebinding = false; // a new address is being checked
   #startOver = false; // the next run ignores the progress on disk
 
   constructor(options = {}, { globalThrottle = null, tuning = {} } = {}) {
@@ -160,6 +191,8 @@ export class Download extends EventEmitter {
     this.createdAt = options.createdAt ?? Date.now();
     this.completedAt = options.completedAt ?? null;
     this.linkExpired = options.linkExpired ?? false; // the last run ended because the address no longer gives this file
+    this.firstAddress = options.firstAddress ?? null; // the address before the first refresh, without its query
+    this.refreshedAt = options.refreshedAt ?? null; // when the address was last replaced
     this.finalUrl = null;
     this.etag = null;
     this.lastModified = null;
@@ -257,6 +290,8 @@ export class Download extends EventEmitter {
       linkExpired: this.linkExpired,
       createdAt: this.createdAt,
       completedAt: this.completedAt,
+      refreshedAt: this.refreshedAt,
+      firstAddress: this.firstAddress,
       risk: nameRisk(this.fileName ?? this.suggestedName ?? ""), // "program" or "disguised": the web page says so
       segments: this.resumable ? serializeSegments(this.segments) : [],
     };
@@ -276,12 +311,192 @@ export class Download extends EventEmitter {
     this.#startOver = true;
   }
 
+  /**
+   * Continue with another address, but only when it gives the file whose part is on disk: the same size, no validator
+   * that disagrees, and the same bytes wherever the part is sampled. `headers`: what the browser sent with it. Resolves
+   * with what was compared; rejects with a `reason` (see refuse) and then nothing has changed.
+   */
+  async rebind({ url, headers = {} } = {}) {
+    const link = parseLink(url);
+    if (this.status === "completed") throw refuse("completed", "The download is complete: it needs no new address.");
+    if (this.#running || this.#rebinding) throw refuse("busy", "The download is running. Pause it before changing its address.");
+    const epoch = this.#epoch;
+    // A run that started, or a cancel or a restart that came, while the address was checked: the answer no longer fits.
+    const idle = () => {
+      if (this.#running || this.#epoch !== epoch) {
+        throw refuse("busy", "The download started or changed while the new address was checked. Try again.");
+      }
+    };
+    this.#rebinding = true;
+    try {
+      const next = this.#headersFor(link, lowerKeys(headers));
+      const info = await this.#checkStep(() => probe(link.href, { headers: next, timeoutMs: this.tuning.rebindTimeoutMs }));
+      idle();
+      await this.#saving; // a save from the run that just ended is read whole
+      const saved = this.fileName ? await this.#readSaved() : null;
+      idle();
+      const name = this.fileName ?? this.suggestedName ?? (URL.canParse(this.url) ? fileNameFrom(undefined, this.url) : null);
+      if (isWebPageReply(info) && !isWebPageName(name)) {
+        throw refuse("web-page", "The new address gives a web page instead of the file. It may need a sign-in.");
+      }
+      let check = { validators: "none", samples: 0, sampledBytes: 0, progress: false }; // nothing on disk a wrong file could join
+      if (saved) {
+        if (!info.resumable) throw refuse("not-resumable", "The new address can't continue the download where it stopped.");
+        if (info.size !== saved.size) {
+          throw refuse("different-size", `The new address gives a file of ${formatBytes(info.size)}, not ${formatBytes(saved.size)}.`);
+        }
+        const validators = compareValidators(saved.etag, saved.lastModified, info.etag, info.lastModified);
+        if (validators === "differ") throw refuse("different-version", "The new address gives another version of the file.");
+        const count = validators === "same" ? this.tuning.rebindSamplesSame : this.tuning.rebindSamplesNone;
+        const plan = samplePlan(saved.segments, { count, length: this.tuning.rebindSampleBytes });
+        const sampledBytes = await this.#compareSamples(link.href, next, info, plan, idle);
+        check = { validators, samples: plan.length, sampledBytes, progress: true };
+      }
+      idle();
+
+      // The same file. Applied in memory at once, so a run that starts from here on uses the new address; it reads the
+      // sidecar only after the write below (#run waits for #saving).
+      const before = {
+        url: this.url, headers: this.headers, finalUrl: this.finalUrl, etag: this.etag, lastModified: this.lastModified,
+        error: this.error, linkExpired: this.linkExpired, firstAddress: this.firstAddress, refreshedAt: this.refreshedAt,
+      };
+      const startOver = this.#startOver;
+      if (URL.canParse(this.url)) {
+        const { origin, pathname } = new URL(this.url);
+        this.firstAddress ??= origin + pathname; // without the query: a signed link's token is not kept twice
+      }
+      this.url = link.href;
+      this.headers = next;
+      this.finalUrl = null;
+      this.etag = info.etag ?? saved?.etag ?? this.etag; // what was known stays when the new address doesn't say
+      this.lastModified = info.lastModified ?? saved?.lastModified ?? this.lastModified;
+      this.error = null;
+      this.linkExpired = false;
+      this.refreshedAt = Date.now();
+      this.#startOver = false; // the progress was just found good: continue it
+      if (saved) {
+        try {
+          await this.#writeSaved({ ...saved, url: this.url, etag: this.etag, lastModified: this.lastModified });
+        } catch (err) {
+          if (!this.#running && this.#epoch === epoch) {
+            Object.assign(this, before);
+            this.#startOver = startOver;
+          }
+          throw refuse("unwritable", `The new address couldn't be saved: ${describe(err)}`);
+        }
+      }
+      if (this.status === "error" && !this.#running) this.#setStatus("paused");
+      return check;
+    } finally {
+      this.#rebinding = false;
+    }
+  }
+
+  /** Headers for a new address. A fresh sign-in replaces everything; otherwise the saved one never goes to another site. */
+  #headersFor(link, given) {
+    if (given.cookie || given.authorization) return { ...given };
+    const sameSite = URL.canParse(this.url) && new URL(this.url).origin === link.origin;
+    const kept = Object.entries(lowerKeys(this.headers)).filter(([name]) => sameSite || !SECRET_HEADERS.includes(name));
+    return { ...Object.fromEntries(kept), ...given };
+  }
+
+  /** One request of a check, tried again after a hiccup, a 429 or a 503; its failure as a refusal. */
+  async #checkStep(attempt) {
+    for (let tries = 0; ; tries++) {
+      try {
+        return await attempt();
+      } catch (err) {
+        if (err.reason) throw err;
+        const again = isTransport(err) || (err instanceof HttpError && (err.status === 429 || err.status === 503));
+        if (again && tries < this.tuning.rebindRetries) {
+          await sleep(this.tuning.rebindRetryMs);
+          continue;
+        }
+        if (err instanceof HttpError) throw refuse("refused", `The new address answers HTTP ${err.status}.`);
+        if (err instanceof RangeReplyError) {
+          throw err.total !== null
+            ? refuse("different-size", sentence(err.message))
+            : refuse("not-resumable", `The new address can't continue the download where it stopped. ${sentence(err.message)}`);
+        }
+        throw refuse("unreachable", sentence(describe(err)));
+      }
+    }
+  }
+
+  /** Compare each sample of the .part with the same bytes from the new address, one request after the other. */
+  async #compareSamples(url, headers, info, plan, idle) {
+    // The local bytes first, and the file closed again before the network is asked: a run that starts meanwhile
+    // must not find its part file held open.
+    const local = [];
+    let fh = null;
+    try {
+      fh = await open(this.partPath, "r");
+      for (const { start, length } of plan) {
+        const bytes = Buffer.alloc(length);
+        await readAt(fh, bytes, start);
+        local.push(bytes);
+      }
+    } catch (err) {
+      throw refuse("unreadable", `The part already downloaded can't be read: ${describe(err)}`);
+    } finally {
+      await fh?.close().catch(() => {});
+    }
+    idle();
+    const ifRange = info.etag && !info.etag.startsWith("W/") ? info.etag : info.lastModified;
+    let sampledBytes = 0;
+    for (const [i, { start, length }] of plan.entries()) {
+      const remote = await this.#checkStep(() => this.#fetchSample(url, headers, ifRange, info, start, length));
+      idle(); // a run that started meanwhile may have changed the .part: that is no answer about the address
+      if (!local[i].equals(remote)) {
+        throw refuse("different-content", "The new address gives a file with other bytes than the part already downloaded.");
+      }
+      sampledBytes += length;
+    }
+    return sampledBytes;
+  }
+
+  /** Exactly `length` bytes from `start` of the new address, checked like a segment's reply. A reply cut short is a hiccup. */
+  async #fetchSample(url, headers, ifRange, info, start, length) {
+    const range = { range: `bytes=${start}-${start + length - 1}`, ...(ifRange ? { "if-range": ifRange } : {}) };
+    const res = await request(url, { headers: { ...headers, ...range }, timeoutMs: this.tuning.rebindTimeoutMs });
+    try {
+      const status = res.statusCode ?? 0;
+      if (status >= 400 && status !== 416) throw new HttpError(status, res.finalUrl);
+      checkRange(res, start, { size: info.size, etag: info.etag, lastModified: info.lastModified });
+      const out = Buffer.alloc(length);
+      let got = 0;
+      for await (const chunk of res) {
+        const take = Math.min(chunk.length, length - got);
+        chunk.copy(out, got, 0, take);
+        got += take;
+        // A reply with more than was asked for (a whole file from the start) is not read to its end.
+        if (got === length && Number(res.headers["content-length"]) !== length) break;
+      }
+      if (got < length) throw fail("The reply ended before the sample was complete", true);
+      return out;
+    } finally {
+      if (!res.complete) res.destroy();
+    }
+  }
+
+  /** Write the sidecar through the save chain, atomically; the caller hears of a failure. */
+  #writeSaved(saved) {
+    const tmp = `${this.metaPath}.tmp`;
+    const write = this.#saving.then(async () => {
+      await writeFile(tmp, JSON.stringify(saved));
+      await rename(tmp, this.metaPath);
+    });
+    this.#saving = write.catch(() => {});
+    return write;
+  }
+
   async #run(signal) {
     this.#lastTick = Date.now();
     this.#poked = false;
     const ticker = setInterval(() => this.#tick(), 1000);
     try {
       this.#setStatus("connecting");
+      await this.#saving; // a new address being written (rebind) is read whole
       const fresh = this.#startOver; // asked to start over: the progress on disk is neither read nor continued
       const saved = this.fileName && !fresh ? await this.#readSaved() : null;
       const info = await this.#probeWithPatience(saved, signal);

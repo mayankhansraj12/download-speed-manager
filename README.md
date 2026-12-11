@@ -41,6 +41,7 @@
 - Up to **32 connections per file**, each writing straight into a pre-allocated file
 - **Speed-aware takeover**: a connection that finishes early takes over the slowest remaining part, so downloads don't stall at 99%
 - Reconnects silent connections and adapts when a server limits connections (HTTP 429/503)
+- **Several networks at once**: with Ethernet and Wi-Fi on two lines, or a phone plugged in beside the broadband, a large download uses them together and their speeds add up (Windows app; off until you turn it on)
 
 </td>
 <td width="50%" valign="top">
@@ -216,6 +217,18 @@ sequenceDiagram
     App->>App: install silently, restart, resume downloads
 ```
 
+## Several networks at once
+
+A PC with two separate ways to the internet, such as broadband and a phone on USB, or Ethernet and Wi-Fi on two different lines, can use both for one download. Two connections to the same router share one line and give no extra speed; **Options → Networks** says so next to such a network.
+
+The network Windows chooses carries every download as before, and nothing about it changes. Turn on **Use other networks as well for large downloads** and tick the networks to add: a download with 16 MB or more to go, that can be resumed and would still take ten seconds or more, then also uses each ticked network with its own **Connections per download** (64 connections in all at most). A server's limit on connections is kept per network, and the takeover of slow parts gives a fast network most of the work and a slow one little.
+
+Before a network carries any of the file, the app asks for the same address over it and checks that it gets the same file: the same size, no version tag or date that differs, and the same bytes as two samples of what is already on disk (eight when there is no version to compare). If not, that network is **not used** for that download, and the progress window says why. A network that fails later rests and is tried again after a while or when Windows reports a change; it never pauses or fails the download.
+
+**Metered networks** (phones, mobile modems and every network Windows calls metered) are used only with **Use metered networks too**, and never while a speed limit is set. **A VPN is never bypassed**: while Windows sends a download's server through a VPN, a virtual adapter or a proxy, no other network is used for it. With a split tunnel, a server reached through the tunnel gets one network and a server reached directly can get more. Extra networks connect over IPv4; names are looked up once, the usual way.
+
+The server sees the download from a second address. A site that ties a sign-in to one address may refuse the second network (it is then not used) or object later: **Downloads → Use one network only** keeps one download to the network Windows chooses.
+
 ## Checksums
 
 A download can be told what its file should hash to: in **New download → Checksum**, in **Downloads → Checksum…** at any time, or with `--checksum`. SHA-256, SHA-384 and SHA-512 are read in every form they are usually copied in (plain, `sha256:…`, a line of `SHA256SUMS`, the output of `certutil` or `Get-FileHash`, base64); MD5 and SHA-1 are accepted with a note that a match only shows the file arrived undamaged. When nobody gives one, the app uses what the server says: the `Repr-Digest`, `Digest` and `x-goog-hash` headers, `Content-Digest` and `Content-MD5` on a reply with the whole file, and, for programs, archives and disc images, a checksum file next to the address (`name.sha256`, `SHA256SUMS`, `checksums.txt`, `SHA256SUMS.txt`, `name.sha512`). The finished file is read once, while it still has its `.part` name, before it gets the mark from the internet and its name; about a second per gigabyte on a fast drive, longer on a hard disk. A download with one connection is hashed while it is written.
@@ -261,6 +274,8 @@ node src/cli.js <url> [-c 16] [-o ~/Downloads] [-n name.zip] [-l 2m] [--continue
 
 `--checksum` compares the finished file with the value before it gets its name; the command ends with exit code 3 when it doesn't match, and keeps the file. The API takes `checksum` when a download is added or changed, and `POST /api/downloads/<id>/verify` checks a finished file. The Node.js engine reads digest headers; it does not look for checksum files.
 
+The Node.js engine downloads over the network the system chooses. Using several at once needs to know which adapters have a way out, which are metered and whether a VPN is on; Windows tells the app, and Node.js has no way to ask.
+
 `--continue` gives an unfinished download of the same name a new link, if it gives the same file; `--restart` downloads from the beginning, discarding what is on disk. The API takes a new address with `POST /api/downloads/<id>/address` (`{ "url": "…" }`) and restarts a download with `POST /api/downloads/<id>/restart`.
 
 The Node.js engine has a daily start and stop and speed limits by time of day, set in the web page or with `schedule` in `PUT /api/settings`: `{ "schedule": { "start": "01:00", "stop": "07:00", "limits": [{ "from": "09:00", "to": "18:00", "bytesPerSecond": 1048576 }] } }`. A schedule that can't be read is refused whole. Days of the week, a start time for one download, and sleeping or shutting down afterwards are in the Windows app only; on a server, cron or Task Scheduler with `dsm <url>` does the same.
@@ -304,8 +319,8 @@ Copies you build yourself have no update source, so they never replace themselve
 ```text
 windows/
   DSM/                  the Windows app
-    Engine/             HTTP, segments and takeover, speed limits, queue, scheduler, checksums
-    Platform/           folders, keep awake, sleep and shut down, wake timer, network, disk space, Mark of the Web
+    Engine/             HTTP, segments and takeover, lanes for extra networks, speed limits, queue, scheduler, checksums
+    Platform/           folders, keep awake, sleep and shut down, wake timer, network, the networks of this PC, disk space, Mark of the Web
     Ui/                 main window, dialogs, progress window, notification-area icon
     Integration/        native-messaging host, browser registration, clipboard, command line
     Updates/            update check, signature and checksum verification
@@ -324,6 +339,7 @@ src/, public/, test/    cross-platform Node.js engine, web UI and tests
 
 - **No telemetry, no accounts.** The app talks only to the servers you download from and, for update checks, to GitHub. The search for published checksums asks the server a download came from, nobody else.
 - **Checksums you can trust as far as their source.** A file is called verified only against a checksum you gave or the download's own site named. The search for published checksums sends no sign-in.
+- **No connection goes around a VPN.** Extra networks are used only while Windows' own route is a plain adapter. No new server is contacted to find or test networks.
 - **Signed updates.** An update is installed only if its release information carries the project's signature and the installer matches the published SHA-256.
 - **Marked like browser downloads.** Finished files carry the mark Windows uses for files from the internet, so SmartScreen and Office's Protected View apply.
 - **Sign-ins stay private.** Cookies saved for unfinished downloads are encrypted with your Windows account and removed when the download finishes.
@@ -335,7 +351,6 @@ Found a problem? Please report it privately as described in [SECURITY.md](SECURI
 
 ## Roadmap
 
-- [ ] Use several internet connections at once (Wi-Fi, Ethernet, phone hotspot) for one download
 - [ ] Code-signed releases
 - [ ] WinGet package
 - [ ] Extension listings on the Chrome Web Store, Edge Add-ons and Firefox Add-ons

@@ -36,10 +36,11 @@ internal sealed class PropertiesForm : Form
         });
         var folder = UiKit.Button("Open &folder", (_, _) => Shell.Reveal(_item));
         var progress = UiKit.Button("Show pro&gress", (_, _) => _shell.ShowProgress(_item));
+        var checksum = UiKit.Button("Chec&ksum…", (_, _) => _shell.ShowChecksum(_item));
         var close = UiKit.Button("Close", (_, _) => Close());
         Theme.Tint(close, ButtonRole.Primary);
         Controls.Add(_grid);
-        Controls.Add(UiKit.ButtonRow(close, progress, folder, copy, _refresh));
+        Controls.Add(UiKit.ButtonRow(close, progress, folder, checksum, copy, _refresh));
         CancelButton = close;
         ActiveControl = close;
 

@@ -1,0 +1,118 @@
+using Dsm.Platform;
+
+namespace Dsm.Engine;
+
+/// <summary>
+/// Carries out the schedule: starts and pauses the queue at its times.
+/// It has no timer of its own. Call <see cref="Tick"/> about once a second, always from the same thread (the app: the UI
+/// thread, which also owns the settings). Each call reads the clock and compares it with what was already dealt with, so
+/// a PC that slept, a clock that was changed and a tick that came late are all the same case: "what is due now?".
+/// </summary>
+public sealed class Scheduler
+{
+    private readonly DownloadQueue _queue;
+    private readonly Action _save;
+    private bool _ticked;        // false until the first tick
+    private Run? _run;           // set while downloads the schedule started are under way
+
+    private sealed record Run(DateTime? Until);
+
+    /// <param name="save">Called after a tick that changed the schedule's notes (what was dealt with), at most once per tick.</param>
+    public Scheduler(DownloadQueue queue, Action? save = null)
+    {
+        _queue = queue;
+        _save = save ?? (() => { });
+    }
+
+    /// <summary>What the schedule did, in a sentence. <c>notice</c>: worth a notification when no window of the app is in front.</summary>
+    public event Action<string, bool>? Said;
+
+    /// <summary>True while downloads the schedule started are under way.</summary>
+    public bool Running => _run is not null;
+
+    private DateTime Now => _queue.Now;
+
+    public void Tick()
+    {
+        var s = _queue.Settings.Schedule;
+        var now = Now;
+        var changed = false;
+        var first = !_ticked;
+        _ticked = true;
+
+        var stop = Schedule.StopDue(s, now) is { } stopAt && !(s.LastStop >= stopAt) ? stopAt : (DateTime?)null;
+        var start = Schedule.StartDue(s, now) is { } startAt && !(s.LastStart >= startAt) ? startAt : (DateTime?)null;
+
+        var starting = false;
+        if (start is { } due)
+        {
+            s.LastStart = due;
+            changed = true;
+            var until = Schedule.StopFor(s, due);
+            // In time: before its stop; or, with no stop, a one-time start whenever it is found, a weekly one within the limit.
+            starting = until is { } end ? now < end : s.OnceOn is not null || now - due <= TimeSpan.FromMinutes(Math.Max(1, s.LateStartMinutes));
+            if (starting)
+            {
+                var count = _queue.ResumeAll();
+                // Downloads that were running already are the schedule's from here on, like the ones it started.
+                var busy = count > 0 || Busy();
+                _run = busy ? new Run(until) : null;
+                var what = count == 1 ? "1 download" : count > 1 ? $"{count} downloads" : "the downloads were already running";
+                Say(busy ? $"Scheduled start: {what}{(until is { } e ? $", until {Schedule.Describe(e, now)}" : "")}." : "Scheduled start: there was nothing to download.", true);
+            }
+            else
+            {
+                Say($"The scheduled start at {Schedule.Describe(due, now)} was missed: the PC was asleep or off, or the app wasn't running.", false);
+            }
+        }
+
+        if (stop is { } over)
+        {
+            s.LastStop = over;
+            changed = true;
+            // Nothing to stop: on the first tick (nothing ran before the app started), and when a later start has just begun.
+            var moot = first || (starting && start > over);
+            if (!moot && Busy())
+            {
+                Say("Scheduled stop: the downloads are paused.", true);
+                _ = StopAsync();
+            }
+            if (!moot) _run = null;
+        }
+
+        if (changed) _save();
+    }
+
+    /// <summary>Something is running or waits for a slot.</summary>
+    private bool Busy() => _queue.Items.Any(i => i.IsRunning || i.Status == DownloadStatus.Queued);
+
+    private async Task StopAsync()
+    {
+        try
+        {
+            await _queue.PauseAllAsync();
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex, "Scheduled stop");
+        }
+    }
+
+    /// <summary>A listener's problem must not stop the schedule in the middle of a tick, before its notes are saved.</summary>
+    private void Say(string text, bool notice)
+    {
+        try { Said?.Invoke(text, notice); }
+        catch (Exception ex) { ErrorLog.Write(ex, "Schedule notice"); }
+    }
+
+    /// <summary>What the schedule will do next, for the status bar: "Next start tomorrow 01:00", "Scheduled downloads run until 07:00", "".</summary>
+    public string Status()
+    {
+        var s = _queue.Settings.Schedule;
+        var now = Now;
+        if (_run is { } run) return run.Until is { } until ? $"Scheduled downloads run until {Schedule.Describe(until, now)}" : "Scheduled downloads are running";
+        if (Schedule.NextStart(s, now) is { } next) return $"Next start {Schedule.Describe(next, now)}";
+        if (Schedule.NextStop(s, now) is { } stop) return $"Pauses at {Schedule.Describe(stop, now)}";
+        return "";
+    }
+}

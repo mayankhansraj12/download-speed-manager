@@ -157,6 +157,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the wake timer: asked for only when it should be", WakeTimerRules),
     ("the schedule is saved with the settings, and old settings still load", ScheduleSettingsFile),
     ("schedule arithmetic: starts, stops and days", ScheduleMath),
+    ("the queue starts and pauses at its times", SchedulerStartsAndStops),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4112,6 +4113,60 @@ static Task ScheduleMath()
     Check(Schedule.Describe(Days.All) == "every day" && Schedule.Describe(Days.Weekdays) == "Monday to Friday" && Schedule.Describe(Days.Weekend) == "Saturday and Sunday", "the usual sets of days");
     Check(Schedule.Describe(Days.Monday | Days.Wednesday | Days.Sunday) == "Mon, Wed, Sun" && Schedule.Describe(Days.Monday | Days.Sunday, DayOfWeek.Sunday) == "Sun, Mon", "chosen days, from the first day of the week");
     return Task.CompletedTask;
+}
+
+/// <summary>A queue and its scheduler on a clock the test sets, with a private data folder. Everything said is collected.</summary>
+static Task WithScheduler(ScheduleSettings schedule, DateTime now, Func<DownloadQueue, Scheduler, ManualClock, List<string>, string, Task> run, TimeZoneInfo? zone = null) =>
+    WithDataDir(async dir =>
+    {
+        var clock = new ManualClock(now, zone);
+        var settings = new AppSettings { DownloadFolder = dir, SortByCategory = false, DefaultConnections = 2, Schedule = schedule };
+        var queue = new DownloadQueue(settings, clock);
+        var scheduler = new Scheduler(queue);
+        var said = new List<string>();
+        scheduler.Said += (text, _) => { lock (said) said.Add(text); };
+        try { await run(queue, scheduler, clock, said, dir); }
+        finally { await queue.ShutdownAsync(); }
+    });
+
+static async Task SchedulerStartsAndStops()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 40 };
+    var schedule = new ScheduleSettings { StartEnabled = true, StartTime = new(1, 0), StopEnabled = true, StopTime = new(7, 0), LastStart = At(13, 1), LastStop = At(13, 7) };
+    await WithScheduler(schedule, At(14, 0, 59, 59), async (queue, scheduler, clock, said, dir) =>
+    {
+        queue.Settings.MaxConcurrent = 2;
+        var items = Enumerable.Range(0, 3).Select(i => queue.Add(new AddRequest(server.BaseUrl + $"/file?n={i}", FileName: $"f{i}.bin", StartNow: false))).ToList();
+        scheduler.Tick();
+        Check(items.All(i => i.Status == DownloadStatus.Paused) && said.Count == 0 && !scheduler.Running, "a second before the start");
+        Check(scheduler.Status() == $"Next start {At(14, 1):t}", scheduler.Status());
+
+        clock.Set(At(14, 1));
+        scheduler.Tick();
+        Check(said.Count == 1 && said[0] == $"Scheduled start: 3 downloads, until {At(14, 7):t}.", string.Join(" / ", said));
+        Check(scheduler.Running && schedule.LastStart == At(14, 1), "the start is recorded");
+        await WaitUntil(() => items.Count(i => i.Status == DownloadStatus.Downloading) == 2, "two downloads to run");
+        Check(items[2].Status == DownloadStatus.Queued, "the third waits for a slot: " + items[2].Status);
+        Check(scheduler.Status() == $"Scheduled downloads run until {At(14, 7):t}", scheduler.Status());
+        scheduler.Tick();
+        scheduler.Tick();
+        Check(said.Count == 1, "a start happens once");
+        await WaitUntil(() => items.Any(i => i.Received > 0), "the first bytes");
+
+        clock.Set(At(14, 7));
+        scheduler.Tick();
+        await WaitUntil(() => items.All(i => i.Status == DownloadStatus.Paused && !i.IsRunning), "everything to be paused");
+        Check(said.Count == 2 && said[1] == "Scheduled stop: the downloads are paused.", string.Join(" / ", said));
+        Check(!scheduler.Running && schedule.LastStop == At(14, 7), "the stop is recorded");
+        Check(items.Any(i => i.Received > 0) && !items.Any(i => i.Status == DownloadStatus.Completed), "the window was too short to finish, and long enough to begin");
+        Check(scheduler.Status() == $"Next start tomorrow {At(15, 1):t}", scheduler.Status());
+
+        clock.Set(At(15, 1)); // the next night continues them
+        scheduler.Tick();
+        await WaitUntil(() => items.All(i => i.Status == DownloadStatus.Completed), "the downloads to finish the next night", seconds: 40);
+        foreach (var i in Enumerable.Range(0, 3)) Check(Same(body, Path.Combine(dir, $"f{i}.bin")), $"f{i}.bin differs");
+    });
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

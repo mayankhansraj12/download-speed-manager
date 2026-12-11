@@ -149,10 +149,13 @@ public sealed class DownloadQueue
     public Task PauseAllAsync() =>
         Task.WhenAll(Items.Where(i => i.IsRunning || i.Status == DownloadStatus.Queued).Select(i => i.PauseAsync()));
 
-    public void ResumeAll()
+    /// <summary>Queue everything that is paused or failed. Returns how many that were.</summary>
+    public int ResumeAll()
     {
-        foreach (var item in Items.Where(i => i.Status is DownloadStatus.Paused or DownloadStatus.Error)) item.Queue();
+        var items = Items.Where(i => i.Status is DownloadStatus.Paused or DownloadStatus.Error).ToList();
+        foreach (var item in items) item.Queue();
         Pump();
+        return items.Count;
     }
 
     public void ApplySettings()

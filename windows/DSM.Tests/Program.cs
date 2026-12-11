@@ -143,7 +143,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("an extra network that goes silent is rested", ExtraNetworkGoesSilent),
     ("an extra network the server refuses is not used", ExtraNetworkRefused),
     ("an extra network the server stops accepting is checked again, not written off", ExtraNetworkRefusedLater),
+    ("an extra network that gives other bytes never writes one", ExtraNetworkOtherBytes),
     ("the server's connection cap is kept per network", CapPerNetwork),
+    ("an extra network sends the validator its own route gave it", LaneKeepsItsOwnValidator),
     ("a download that waits for the network stops its extra networks too", WaitingStopsExtraNetworks),
     ("which networks may be used: the rules", NetworkRules),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
@@ -3538,6 +3540,50 @@ static async Task ExtraNetworkRefusedLater()
     }));
 }
 
+static async Task ExtraNetworkOtherBytes()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    var other = RandomNumberGenerator.GetBytes(8 * MB);
+    foreach (var (what, etag, etagOther, samples, reason) in new (string, string?, string?, int, string)[]
+    {
+        ("the same tag, other bytes", "\"v1\"", "\"v1\"", 2, "other bytes"),
+        ("no tag, other bytes", null, null, 8, "other bytes"),
+        ("another tag", "\"v1\"", "\"v2\"", 0, "another version"),
+    })
+    {
+        // One edge of the server has another build of the file, of the same size.
+        using var server = new RangeServer(body)
+        {
+            ETag = etag, DelayFor = _ => 20,
+            BodyBy = r => r.Remote == NetA ? other : null,
+            ETagBy = r => r.Remote == NetA ? etagOther : null,
+        };
+        await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/file", dir, 4);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, $"{what}: {d.Error}");
+            Check(Same(body, d.TargetPath!), $"{what}: bytes of the other file were written");
+            var a = LaneOf(d, "A");
+            Check(a.State == LaneState.Refused && a.Reason!.Contains(reason) && a.Bytes == 0, $"{what}: {a.State}, {a.Reason}, {a.Bytes} bytes");
+            var asked = server.Log.Where(r => r.Remote == NetA && !r.Probe).ToList();
+            Check(asked.Count <= Math.Max(samples, 1) && asked.All(r => r.End - r.Start + 1 <= 16 * KB),
+                $"{what}: {asked.Count} requests after the probe, the largest for {asked.Select(r => r.End - r.Start + 1).DefaultIfEmpty().Max()} bytes");
+        }));
+    }
+    // And the same server without the other edge: with no tag to compare, eight samples are read before the network is used.
+    using var plain = new RangeServer(body) { ETag = null, DelayFor = _ => 60 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = New(plain.BaseUrl + "/file", dir, 4);
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), d.Error ?? "content differs");
+        var first = plain.Log.Where(r => r.Remote == NetA).Take(9).ToList();
+        Check(first.Count == 9 && first[0].Probe && first.Skip(1).All(r => r.End - r.Start + 1 <= 16 * KB), "expected a probe and eight samples first");
+        Check(LaneOf(d, "A").Bytes > 0, "the network was never used");
+    }));
+}
+
 static async Task CapPerNetwork()
 {
     var body = RandomNumberGenerator.GetBytes(12 * MB);
@@ -3556,6 +3602,27 @@ static async Task CapPerNetwork()
         Check(server.RefusedFrom(Own) <= 8 && server.RefusedFrom(NetA) <= 8,
             $"refused {server.RefusedFrom(Own)} times on the own route and {server.RefusedFrom(NetA)} times on the extra network");
         NeverFailed(statuses, "a cap per address");
+    }));
+}
+
+static async Task LaneKeepsItsOwnValidator()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    // The same file behind two edges: one gives a weak tag, which can't be sent as If-Range, the other a strong one.
+    using var server = new RangeServer(body) { ETag = "W/\"v1\"", DelayFor = _ => 40, ETagBy = r => r.Remote == NetA ? "\"v1\"" : null };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        var own = server.Log.Where(r => r.Remote == Own && !r.Probe).ToList();
+        var extra = server.Log.Where(r => r.Remote == NetA && !r.Probe && r.End - r.Start + 1 > 16 * KB).ToList();
+        Check(extra.Count > 0 && LaneOf(d, "A").Bytes > 0, "the extra network was never used: the test proves nothing");
+        Check(own.All(r => r.IfRange is null), "the own route sent a weak tag as If-Range");
+        Check(extra.All(r => r.IfRange == "\"v1\""), "the extra network sent " + string.Join(", ", extra.Select(r => r.IfRange ?? "nothing").Distinct()));
+        // No strong tag in common: the tags' text agrees, which is no proof, so eight samples were compared first.
+        Check(server.Log.Count(r => r.Remote == NetA && !r.Probe && r.End - r.Start + 1 == 16 * KB) == 8, "expected eight samples");
     }));
 }
 

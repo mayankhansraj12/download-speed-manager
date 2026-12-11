@@ -20,12 +20,12 @@ taskbar buttons and File Explorer copy dialogs show:
 | Colour | Meaning | Where |
 |---|---|---|
 | Green | Running fine, or done | Downloading and Complete status, progress bars and segment maps, *Resume* and *Start download* / *Open* buttons, "Receiving data", resume supported, a browser whose extension is connected, live speed |
-| Yellow | Paused, waiting or limited | Paused, Queued and Connecting status, Unfinished, *Pause* / *Pause all*, waiting to retry, "can't resume", an active speed limit, a browser that is ready but hasn't heard from its extension yet |
+| Yellow | Paused, waiting or limited | Paused, Queued and Connecting status, waiting for the network or the server, Unfinished, *Pause* / *Pause all*, waiting to retry, "can't resume", an active speed limit, a browser that is ready but hasn't heard from its extension yet |
 | Red | Failed or destructive | Error and Cancelled status, *Delete* and *Stop*, error messages, a browser that isn't set up |
 | Blue | Brand and selection | Logo, *Add URL*, the selected category, *OK* buttons |
 
 The app's taskbar button and every progress window's taskbar button show progress in the same colours:
-green while downloading, yellow when paused, and red after an error.
+green while downloading, yellow when paused or when every running download waits for the network, and red after an error.
 
 ## Install
 
@@ -76,6 +76,9 @@ if needed. No local web server is involved.
 |---|---|
 | Multi-connection downloads (1–32 per file) | Byte-range requests over real HTTP/1.1 connections, written to a pre-sized sparse `.part` file |
 | Finishes fast, no "stuck at 99%" | Speed-aware takeover: an idle connection takes over the tail of the segment that would finish last, cut so both finish together |
+| Waits for the network | A download whose network or server goes away says *Waiting for the network…* or *Waiting for the server…* and continues by itself, also after sleep or a change of network. See [When the network goes away](#when-the-network-goes-away) |
+| Keeps the PC awake | While downloads run, Windows doesn't put the PC to sleep by itself; the screen can still turn off. **Options → General** turns it off |
+| Checks free disk space | A file that can't fit is refused before anything is downloaded; *New download* shows the free space; a running download stops cleanly when the disk fills up |
 | Survives bad connections | Silent connections are reconnected after 6 s; a connection that keeps failing hands its part back while the others carry on; servers that refuse extra connections (HTTP 429/503) get fewer, re-tested every 10 s |
 | Pause / resume, even after a restart or crash | Progress is kept in a `.part.dsm` file next to the download; ETag/Last-Modified guard against changed files |
 | Queue | Set how many downloads run at once; *Download later* adds paused |
@@ -90,6 +93,22 @@ if needed. No local web server is involved.
 | Honest file names | Hidden and direction characters are removed, runs of spaces close up, reserved names get a `_`, and long names are shortened to fit the folder without losing the extension. *New download* and *Download complete* say when a file is a program, or a program named to look like another type |
 | Private sign-ins | Cookies and Authorization headers saved with unfinished downloads are encrypted for your Windows account (DPAPI) and tied to the site; they are removed when the download finishes |
 | Dark and light themes | Windows 11-style colours with a blue accent; dark title bars, menus, lists and dialogs |
+
+## When the network goes away
+
+- **No network** (Wi-Fi off, cable out, sleep): the download stops its connections within seconds and says
+  *Waiting for the network…*. It keeps its place among the running downloads.
+- **The server can't be reached** while the network works: after about two minutes of retries the download
+  says *Waiting for the server…*.
+- While waiting it asks its own server again after 2, 4, 8 and 16 seconds, then every 30 seconds, and at once
+  when Windows reports a change of network or the PC wakes up. It continues only when the reply is the same
+  file; a Wi-Fi sign-in page never replaces what was downloaded.
+- It gives up after 24 hours without a network (time asleep doesn't count) or 10 minutes without the server.
+  The partial file stays, and **Resume** continues from there.
+- **Keep the PC awake** (**Options → General**) stops Windows from sleeping by itself while downloads run. It
+  can't stop a sleep you ask for: closing the lid, the power button or *Start → Sleep* still put the PC to
+  sleep, and a laptop on battery with Modern Standby may sleep a few minutes after its usual time. The request
+  is released after 5 minutes of waiting for the network, and while battery saver is on.
 
 ## Updates
 

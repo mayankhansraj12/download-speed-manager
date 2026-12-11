@@ -508,6 +508,7 @@ public sealed partial class DownloadItem
                     seg.AttemptStart = Environment.TickCount64;
                     seg.Received = 0;
                     seg.Stalled = false;
+                    seg.Recycled = false;
                     Received = 0;
                 }
                 try
@@ -550,6 +551,9 @@ public sealed partial class DownloadItem
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
+                    bool recycled;
+                    lock (_sync) recycled = seg.Recycled;
+                    if (recycled) continue; // replaced after a wake or a network change: not a failure
                     if (!Http.IsRetryable(ex)) throw;
                     var transport = Http.IsTransport(ex);
                     var offline = transport && (NetworkWatch.State is NetState.Offline or NetState.NoInternet || Http.IsNoRoute(ex));

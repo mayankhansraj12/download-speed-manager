@@ -1509,6 +1509,7 @@ static Task ErrorsInPlainWords()
     Check(Http.Describe(new HttpStatusError(503, "example.com")) == "HTTP 503 from example.com", "an HTTP status keeps its text");
     Check(Http.Describe(new DownloadError("The server stopped sending data")) == "The server stopped sending data", "an engine error keeps its text");
     Check(Http.Describe(new HttpRequestException("outer", new InvalidOperationException("inner"))) == "inner", "the inner message as before");
+    Check(Http.Describe(new TaskCanceledException()) == "The server didn't answer in time.", "a time limit that ran out");
 
     Check(!Http.IsTransport(new HttpStatusError(503, "h")), "an HTTP status is an answer");
     Check(!Http.IsTransport(new RangeReplyError("r")), "a range reply is an answer");

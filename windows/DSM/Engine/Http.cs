@@ -236,7 +236,15 @@ public static partial class Http
             SocketError.ConnectionRefused => "The server refused the connection.",
             SocketError.TimedOut => "The server didn't answer in time.",
             SocketError.ConnectionReset or SocketError.ConnectionAborted => "The connection was closed before the download finished.",
-            _ => ex is HttpRequestException { InnerException: { } inner } ? inner.Message : ex.Message,
+            _ => ex switch
+            {
+                // Only asked when nobody paused or cancelled: a cancelled wait here is a time limit that ran out.
+                OperationCanceledException or TimeoutException or HttpRequestException { InnerException: OperationCanceledException }
+                    => "The server didn't answer in time.",
+                HttpIOException { HttpRequestError: HttpRequestError.ResponseEnded } => "The connection was closed before the download finished.",
+                HttpRequestException { InnerException: { } inner } => inner.Message,
+                _ => ex.Message,
+            },
         };
     }
 }

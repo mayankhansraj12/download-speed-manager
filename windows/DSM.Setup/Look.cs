@@ -11,42 +11,63 @@ internal enum Tone { Info, Success, Warning, Danger }
 /// <summary>The app's dark look for the setup wizard: colours, type, spacing, icons and the controls drawn with them.</summary>
 internal static partial class Look
 {
-    public static readonly Color Window = Color.FromArgb(32, 32, 32);
-    public static readonly Color Sidebar = Color.FromArgb(39, 39, 39);
-    public static readonly Color Border = Color.FromArgb(58, 58, 58);
-    public static readonly Color Text = Color.FromArgb(240, 240, 240);
-    public static readonly Color Muted = Color.FromArgb(160, 160, 160);
-    public static readonly Color Accent = Color.FromArgb(76, 145, 255);   // blue: brand, selection, focus
-    public static readonly Color Success = Color.FromArgb(74, 222, 128);  // green: done, fine
-    public static readonly Color Warning = Color.FromArgb(250, 204, 21);  // yellow: attention
-    public static readonly Color Danger = Color.FromArgb(248, 113, 113);  // red: failed, destructive
-    public static readonly Color Track = Color.FromArgb(62, 62, 62);
-    public static readonly Color Input = Color.FromArgb(45, 45, 45);
-    public static readonly Color InputFocused = Color.FromArgb(28, 28, 28);
-    public static readonly Color InputEdge = Color.FromArgb(70, 70, 70);
-    public static readonly Color InputUnderline = Color.FromArgb(120, 120, 120);
+    /// <summary>
+    /// A Windows contrast theme is on: everything is drawn in the theme's own colours (the system colours) instead of
+    /// the dark palette. Read once, before the colours below: the wizard is open for a minute and does not follow a switch.
+    /// </summary>
+    public static readonly bool Contrast = ContrastWanted();
 
-    // Button fills; white text keeps at least 4.5:1 contrast on each.
+    // In a contrast theme every surface is the theme's window colour, every line and text its text colour, and the
+    // accent its selection colour. The status colours all become the text colour: the icons' shapes tell them apart.
+    public static readonly Color Window = Contrast ? SystemColors.Window : Color.FromArgb(32, 32, 32);
+    public static readonly Color Sidebar = Contrast ? SystemColors.Window : Color.FromArgb(39, 39, 39);
+    public static readonly Color Border = Contrast ? SystemColors.WindowText : Color.FromArgb(58, 58, 58);
+    public static readonly Color Text = Contrast ? SystemColors.WindowText : Color.FromArgb(240, 240, 240);
+    public static readonly Color Muted = Contrast ? SystemColors.WindowText : Color.FromArgb(160, 160, 160);
+    public static readonly Color Accent = Contrast ? SystemColors.Highlight : Color.FromArgb(76, 145, 255);     // blue: brand, selection, focus
+    public static readonly Color Success = Contrast ? SystemColors.WindowText : Color.FromArgb(74, 222, 128);  // green: done, fine
+    public static readonly Color Warning = Contrast ? SystemColors.WindowText : Color.FromArgb(250, 204, 21);  // yellow: attention
+    public static readonly Color Danger = Contrast ? SystemColors.WindowText : Color.FromArgb(248, 113, 113);  // red: failed, destructive
+    public static readonly Color Track = Contrast ? SystemColors.Window : Color.FromArgb(62, 62, 62);
+    public static readonly Color Input = Contrast ? SystemColors.Window : Color.FromArgb(45, 45, 45);
+    public static readonly Color InputFocused = Contrast ? SystemColors.Window : Color.FromArgb(28, 28, 28);
+    public static readonly Color InputEdge = Contrast ? SystemColors.WindowText : Color.FromArgb(70, 70, 70);
+    public static readonly Color InputUnderline = Contrast ? SystemColors.WindowText : Color.FromArgb(120, 120, 120);
+
+    // Button fills; white text keeps at least 4.5:1 contrast on each. They also say what kind of button it is, so they
+    // stay as they are in a contrast theme, where FlatButton paints with the theme's colours instead.
     public static readonly Color AccentFill = Color.FromArgb(37, 99, 235);
     public static readonly Color GoFill = Color.FromArgb(21, 128, 61);
     public static readonly Color StopFill = Color.FromArgb(185, 28, 28);
     public static readonly Color NeutralFill = Color.FromArgb(55, 55, 55);
 
-    // Type ramp. Body text is the app default (Segoe UI 9 pt); point sizes follow the screen's DPI by themselves.
-    public static readonly Font TitleFont = new("Segoe UI Semibold", 15f);
-    public static readonly Font BrandFont = new("Segoe UI Semibold", 11f);
-    public static readonly Font StrongFont = new("Segoe UI Semibold", 9f);
+    // Type ramp. Body text is the app default (Segoe UI 9 pt); point sizes follow the screen's DPI by themselves,
+    // and Windows' Text size setting through TextScale. Made on first use, once the app's default font is set.
+    private static Font? s_titleFont, s_brandFont, s_strongFont;
+    public static Font TitleFont => s_titleFont ??= new("Segoe UI Semibold", 15f * TextScale);
+    public static Font BrandFont => s_brandFont ??= new("Segoe UI Semibold", 11f * TextScale);
+    public static Font StrongFont => s_strongFont ??= new("Segoe UI Semibold", 9f * TextScale);
 
     public const char Download = '';
 
     private static readonly string IconFont = InstalledFont("Segoe Fluent Icons") ?? "Segoe MDL2 Assets";
     private static float? s_scale;
+    private static float? s_textScale;
 
     /// <summary>Screen pixels per logical pixel. Read on first use, after the app has declared itself DPI aware.</summary>
     private static float DpiScale => s_scale ??= GetDpiForSystem() / 96f;
 
-    /// <summary>Logical pixels (as at 100% scaling) to screen pixels, so spacing grows along with the text.</summary>
-    public static int Px(int value) => (int)Math.Round(value * DpiScale);
+    /// <summary>
+    /// How much larger than its 9 points the app's text is: 1 at Windows' default Text size, 1.5 at 150%. Windows Forms
+    /// applies that setting to the default font by itself. Read on first use, after the default font is set.
+    /// </summary>
+    private static float TextScale => s_textScale ??= Control.DefaultFont.SizeInPoints / 9f;
+
+    /// <summary>
+    /// Logical pixels (as at 100% scaling and text size) to screen pixels, so spacing grows along with the text: with the
+    /// screen's scale, and with Windows' Text size setting, as if the screen were denser. Nothing changes at 100% text.
+    /// </summary>
+    public static int Px(int value) => (int)Math.Round(value * DpiScale * TextScale);
 
     public static Size Px(int width, int height) => new(Px(width), Px(height));
 
@@ -54,6 +75,15 @@ internal static partial class Look
 
     /// <summary>Width of the text column on every page.</summary>
     public static int ContentWidth => Px(440);
+
+    private static bool ContrastWanted()
+    {
+#if DEBUG
+        // Screenshots of the contrast look without switching Windows' theme: DSM_CAPTURE_CONTRAST=1.
+        if (Environment.GetEnvironmentVariable("DSM_CAPTURE_CONTRAST") == "1") return true;
+#endif
+        return SystemInformation.HighContrast;
+    }
 
     private static string? InstalledFont(string name)
     {
@@ -99,13 +129,16 @@ internal static partial class Look
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
     }
 
-    /// <summary>A filled circle in the tone's colour with a dark mark: check, cross, ! or i.</summary>
+    /// <summary>
+    /// A filled circle in the tone's colour with a dark mark: check, cross, ! or i. In a contrast theme every disc is
+    /// the theme's text colour with the mark in its window colour; the shapes still tell the tones apart.
+    /// </summary>
     public static Bitmap StatusIcon(Tone tone, int size)
     {
         var bitmap = new Bitmap(size, size);
         using var g = Graphics.FromImage(bitmap);
         Smooth(g);
-        using (var fill = new SolidBrush(ToneColor(tone))) g.FillEllipse(fill, 0, 0, size, size);
+        using (var fill = new SolidBrush(Contrast ? Text : ToneColor(tone))) g.FillEllipse(fill, 0, 0, size, size);
         var stroke = Math.Max(1.5f, size * 0.1f);
         using var pen = new Pen(Window, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
         using var ink = new SolidBrush(Window);
@@ -220,8 +253,10 @@ internal static partial class Look
         Margin = Px(0, 0, 0, 10),
     };
 
+    /// <summary>Dark title bar to match the dark page. Not in a contrast theme, whose title bar Windows draws in its own colours.</summary>
     public static void DarkTitleBar(Form form)
     {
+        if (Contrast) return;
         var on = 1;
         _ = DwmSetWindowAttribute(form.Handle, 20, ref on, sizeof(int)); // DWMWA_USE_IMMERSIVE_DARK_MODE
     }
@@ -357,7 +392,15 @@ internal sealed class FlatButton : Button
         var neutral = _fill == Look.NeutralFill;
         var pressed = _down && _hot;
         Color fill, edge, text;
-        if (!Enabled) (fill, edge, text) = (DisabledFill, DisabledEdge, DisabledText);
+        if (Look.Contrast)
+        {
+            // A contrast theme: the theme's button colours, and the main button in its selection colours. Hover and
+            // press show as an edge in the other colour; the fill stays, so the text keeps the theme's contrast.
+            if (!Enabled) (fill, edge, text) = (SystemColors.Control, SystemColors.GrayText, SystemColors.GrayText);
+            else if (neutral) (fill, edge, text) = (SystemColors.Control, _hot ? SystemColors.Highlight : SystemColors.ControlText, SystemColors.ControlText);
+            else (fill, edge, text) = (SystemColors.Highlight, _hot ? SystemColors.ControlText : SystemColors.Highlight, SystemColors.HighlightText);
+        }
+        else if (!Enabled) (fill, edge, text) = (DisabledFill, DisabledEdge, DisabledText);
         else if (neutral) (fill, edge, text) = (pressed ? NeutralPressed : _hot ? NeutralHover : _fill, NeutralEdge, pressed ? Look.Muted : Look.Text);
         else
         {
@@ -376,7 +419,7 @@ internal sealed class FlatButton : Button
         {
             var ring = Math.Max(2, Look.Px(2));
             using var path = Look.Rounded(new RectangleF(ring / 2f, ring / 2f, Width - ring, Height - ring), radius - ring / 4f);
-            using var pen = new Pen(Look.Text, ring);
+            using var pen = new Pen(!Look.Contrast ? Look.Text : neutral ? SystemColors.Highlight : SystemColors.HighlightText, ring);
             g.DrawPath(pen, path);
         }
 
@@ -396,6 +439,8 @@ internal sealed class Field : Panel
     {
         _box = box;
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        // Only a frame: a blank name stops Windows Forms naming it after the label before it. The box has its own name.
+        AccessibleName = "";
         box.BorderStyle = BorderStyle.None;
         box.ForeColor = Look.Text;
         box.GotFocus += (_, _) => Restyle();
@@ -468,14 +513,21 @@ internal sealed class Notice : FlowLayoutPanel
 {
     private readonly Color _edge;
 
+    /// <summary>The note's text, as shown.</summary>
+    public string Message { get; }
+
     public Notice(Tone tone, string text)
     {
+        Message = text;
         var color = Look.ToneColor(tone);
-        _edge = Look.Blend(Look.Window, color, 0.32f);
+        // In a contrast theme: the theme's window colour with an edge in its text colour, no tint.
+        _edge = Look.Contrast ? Look.Text : Look.Blend(Look.Window, color, 0.32f);
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        // The icon and the text inside are read; the box itself gets a blank name rather than the text of the label before it.
+        AccessibleName = "";
         AutoSize = true;
         WrapContents = false;
-        BackColor = Look.Blend(Look.Window, color, 0.12f);
+        BackColor = Look.Contrast ? Look.Window : Look.Blend(Look.Window, color, 0.12f);
         Padding = Look.Px(12, 10, 12, 10);
         Margin = Look.Px(0, 2, 0, 12);
         MinimumSize = new Size(Look.ContentWidth, 0);
@@ -511,7 +563,7 @@ internal sealed class Notice : FlowLayoutPanel
     }
 }
 
-/// <summary>Flat, rounded progress bar in a status colour.</summary>
+/// <summary>Flat, rounded progress bar in a status colour; in a contrast theme, outlined and filled in the theme's text colour.</summary>
 internal sealed class Meter : Control
 {
     private double _value;
@@ -519,6 +571,9 @@ internal sealed class Meter : Control
     public Meter()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        // Something to read, not to use: Tab never stops on it (it would show no focus if it did).
+        SetStyle(ControlStyles.Selectable, false);
+        TabStop = false;
         Height = Look.Px(6);
         AccessibleName = "Progress";
     }
@@ -547,10 +602,19 @@ internal sealed class Meter : Control
         using (var track = new SolidBrush(Look.Track))
         using (var path = Look.Rounded(new RectangleF(0, 0, Width, Height), radius))
             g.FillPath(track, path);
-        if (_value <= 0) return;
-        using var fill = new SolidBrush(Fill);
-        using var bar = Look.Rounded(new RectangleF(0, 0, Math.Max(Height, (float)(Width * _value)), Height), radius);
-        g.FillPath(fill, bar);
+        if (_value > 0)
+        {
+            using var fill = new SolidBrush(Look.Contrast ? Look.Text : Fill);
+            using var bar = Look.Rounded(new RectangleF(0, 0, Math.Max(Height, (float)(Width * _value)), Height), radius);
+            g.FillPath(fill, bar);
+        }
+        if (Look.Contrast)
+        {
+            // The track is the window's own colour, so an outline shows where the bar ends.
+            using var edge = new Pen(Look.Text);
+            using var outline = Look.Rounded(new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), radius - 0.5f);
+            g.DrawPath(edge, outline);
+        }
     }
 
     protected override AccessibleObject CreateAccessibilityInstance() => new MeterAccessibleObject(this);

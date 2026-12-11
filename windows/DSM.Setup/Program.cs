@@ -57,8 +57,15 @@ internal static class Program
         {
             if (options.Silent) return RunSilent(options);
             ApplicationConfiguration.Initialize();
+#if DEBUG
+            // Screenshots at a larger Windows Text size without changing the setting: DSM_CAPTURE_TEXT=150 (percent).
+            // Must come before the first window, and before Look sizes anything from the default font.
+            if (int.TryParse(Environment.GetEnvironmentVariable("DSM_CAPTURE_TEXT"), out var percent) && percent is >= 100 and <= 225)
+                Application.SetDefaultFont(new Font("Segoe UI", 9f * percent / 100f));
+#endif
 #pragma warning disable WFO5001 // WinForms dark mode is marked experimental
-            Application.SetColorMode(SystemColorMode.Dark);
+            // A contrast theme keeps the system's own colours (Look.Contrast draws with them); otherwise the dark look.
+            Application.SetColorMode(Look.Contrast ? SystemColorMode.Classic : SystemColorMode.Dark);
 #pragma warning restore WFO5001
             var form = new SetupForm(options);
 #if DEBUG

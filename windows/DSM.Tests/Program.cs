@@ -146,9 +146,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("an extra network the server refuses is not used", ExtraNetworkRefused),
     ("an extra network the server stops accepting is checked again, not written off", ExtraNetworkRefusedLater),
     ("an extra network that gives other bytes never writes one", ExtraNetworkOtherBytes),
+    ("the sign-in stays with its site on every network", SignInOnEveryNetwork),
     ("the server's connection cap is kept per network", CapPerNetwork),
     ("an extra network sends the validator its own route gave it", LaneKeepsItsOwnValidator),
     ("the own route can die while an extra network finishes the file", OwnRouteDies),
+    ("pause with two networks, resume with one", PauseAcrossNetworks),
+    ("the speed limit holds across networks", SpeedLimitAcrossNetworks),
     ("an address no adapter has is given up at once", NetworkWithoutAdapter),
     ("networks that come and go are followed", NetworksComeAndGo),
     ("a download that waits for the network stops its extra networks too", WaitingStopsExtraNetworks),
@@ -3624,6 +3627,31 @@ static async Task ExtraNetworkOtherBytes()
     }));
 }
 
+static async Task SignInOnEveryNetwork()
+{
+    var body = RandomNumberGenerator.GetBytes(12 * MB);
+    // B is another site: another port is another authority, as far as cookies and Authorization go.
+    using var b = new RangeServer(body) { DelayFor = _ => 40 };
+    using var a = new RangeServer(body) { Location = () => b.BaseUrl + "/file" };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = new DownloadItem(new DownloadRecord
+        {
+            Url = a.BaseUrl + "/redirect", Folder = dir, Connections = 4,
+            Headers = new() { ["cookie"] = "session=SECRET", ["authorization"] = "Bearer SECRET", ["referer"] = "https://example.com/page" },
+        });
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(b.BytesFrom(NetA) > 512 * KB, $"the extra network carried {b.BytesFrom(NetA)} bytes: the test proves nothing");
+        Check(a.Log.Any(r => r.Remote == NetA) && a.Log.All(r => HasHeader(r, "Cookie: session=SECRET") && HasHeader(r, "Authorization: Bearer SECRET")),
+            "every request to the download's own site carries its sign-in, over the extra network too");
+        var leaked = b.Log.Count(r => HasHeader(r, "Cookie:") || HasHeader(r, "Authorization:"));
+        Check(leaked == 0, $"{leaked} of {b.Log.Count} requests to the redirect target carried the sign-in");
+        Check(b.Log.All(r => HasHeader(r, "Referer: https://example.com/page")), "the referrer still goes to the target");
+    }));
+}
+
 static async Task CapPerNetwork()
 {
     var body = RandomNumberGenerator.GetBytes(12 * MB);
@@ -3686,6 +3714,52 @@ static async Task OwnRouteDies()
         Check(server.BytesFrom(Own) - ownBefore < 256 * KB, "the dropped route still carried data");
         Check(!waited, "the download parked although a network was delivering");
         NeverFailed(statuses, "the own route died");
+    }));
+}
+
+static async Task PauseAcrossNetworks()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 30 };
+    await WithTemp(async dir =>
+    {
+        DownloadItem first = null!;
+        await WithNetworks(() => [Fake("A", NetA)], async () =>
+        {
+            first = New(server.BaseUrl + "/file", dir, 4);
+            var run = first.StartAsync();
+            await WaitUntil(() => server.BytesFrom(NetA) >= 1 * MB && first.Received >= 4 * MB, "both networks at work");
+            await first.PauseAsync();
+            await run;
+            Check(first.Status == DownloadStatus.Paused && first.ActiveConnections == 0, $"status {first.Status}, {first.ActiveConnections} connections");
+        });
+        await Task.Delay(300); // the server counts a chunk when it has handed it to Windows, also for a client that just left
+        var served = server.BytesServed;
+        var fromA = server.BytesFrom(NetA);
+        var requestsA = server.Log.Count(r => r.Remote == NetA);
+        var resumed = New(server.BaseUrl + "/file", dir, 4, fileName: first.FileName); // no extra network this time
+        await resumed.StartAsync();
+        Check(resumed.Status == DownloadStatus.Completed, resumed.Error);
+        Check(Same(body, resumed.TargetPath!), "content differs");
+        Check(server.BytesServed - served < body.Length - 3 * MB, "the resume downloaded what both networks had already written");
+        Check(server.BytesFrom(NetA) == fromA && server.Log.Count(r => r.Remote == NetA) == requestsA, "the paused network was used again");
+        Check(Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
+    });
+}
+
+static async Task SpeedLimitAcrossNetworks()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    await WithNetworks(() => [Fake("A", NetA), Fake("B", NetB)], () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4, speedLimit: 512 * KB);
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        var seconds = watch.Elapsed.TotalSeconds;
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(seconds >= 1.4 && seconds < 6, $"took {seconds:F2}s at 512 KiB/s over three networks");
+        Check(server.BytesFrom(NetA) + server.BytesFrom(NetB) > 0, "no extra network was used: the test proves nothing");
     }));
 }
 

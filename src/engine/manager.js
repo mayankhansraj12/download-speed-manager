@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Download, parseLink, withoutSecrets } from "./download.js";
+import { normalizeSchedule, unstamp } from "./schedule.js";
 import { Throttle } from "./throttle.js";
 
 const ACTIVE = new Set(["connecting", "downloading"]);
@@ -27,12 +28,30 @@ export class DownloadManager extends EventEmitter {
   #pumping = false;
   #pumpAgain = false;
   #closing = false; // set by shutdown(): nothing new starts after it
+  #scheduledLimit = null; // the limit the schedule asks for now; null outside its hours
+  #limitChosen = false; // a limit was set by hand during those hours: it holds until the schedule changes
 
-  constructor({ dataDir, downloadDir, settings = {} }) {
+  /** `now`: tests give the time; the server uses the system's. */
+  constructor({ dataDir, downloadDir, settings = {}, now = () => new Date() }) {
     super();
     this.dataDir = dataDir;
-    this.settings = { maxConcurrent: 3, connections: 8, globalSpeedLimit: 0, downloadDir, ...settings };
+    this.now = now;
+    this.settings = { maxConcurrent: 3, connections: 8, globalSpeedLimit: 0, downloadDir, ...settings, schedule: normalizeSchedule(settings.schedule) };
     this.throttle = new Throttle(this.settings.globalSpeedLimit);
+  }
+
+  /** The overall limit in force: the schedule's during its hours, unless one was set by hand since they began. */
+  get speedLimit() {
+    return this.#scheduledLimit !== null && !this.#limitChosen ? this.#scheduledLimit : this.settings.globalSpeedLimit;
+  }
+
+  /** True while the limit in force is the schedule's. */
+  get limitScheduled() {
+    return this.#scheduledLimit !== null && !this.#limitChosen;
+  }
+
+  #applyLimit() {
+    if (this.throttle.rate !== this.speedLimit) this.throttle.setRate(this.speedLimit); // setting it empties the bucket
   }
 
   get file() {
@@ -47,7 +66,18 @@ export class DownloadManager extends EventEmitter {
     } catch {
       return; // first run or unreadable list
     }
-    if (data.settings) this.updateSettings(data.settings, { persist: false });
+    if (data.settings) {
+      try {
+        this.updateSettings(data.settings, { persist: false });
+      } catch (err) {
+        this.emit("warning", err); // a schedule edited by hand into something unreadable: everything else still loads
+        this.updateSettings({ ...data.settings, schedule: undefined }, { persist: false });
+      }
+      // What the schedule dealt with last is the engine's own note, not a setting: taken from the file, never from the API.
+      for (const key of ["lastStart", "lastStop"]) {
+        if (unstamp(data.settings.schedule?.[key]) !== null) this.settings.schedule[key] = data.settings.schedule[key];
+      }
+    }
     let changed = false;
     for (const record of data.downloads ?? []) {
       // Anything interrupted comes back paused; the .part.dsm sidecar knows where to resume.
@@ -170,13 +200,20 @@ export class DownloadManager extends EventEmitter {
 
   updateSettings(patch = {}, { persist = true } = {}) {
     const s = this.settings;
+    // First, before anything is changed: a schedule that can't be read refuses the whole request (400).
+    const schedule = patch.schedule === undefined ? null : normalizeSchedule(patch.schedule);
     if (patch.maxConcurrent !== undefined) s.maxConcurrent = clamp(patch.maxConcurrent, 1, 16);
     if (patch.connections !== undefined) s.connections = clamp(patch.connections, 1, 32);
     if (patch.globalSpeedLimit !== undefined) {
       s.globalSpeedLimit = Math.max(0, Number(patch.globalSpeedLimit) || 0);
-      this.throttle.setRate(s.globalSpeedLimit);
+      this.#limitChosen = this.#scheduledLimit !== null; // set by hand: it applies now, also during a scheduled limit's hours
+      this.#applyLimit();
     }
     if (typeof patch.downloadDir === "string" && patch.downloadDir.trim()) s.downloadDir = patch.downloadDir.trim();
+    if (schedule) {
+      const { lastStart, lastStop } = s.schedule; // what was dealt with is the engine's own note: kept, never taken from a request
+      s.schedule = { ...schedule, ...(lastStart ? { lastStart } : {}), ...(lastStop ? { lastStop } : {}) };
+    }
     if (persist) this.#persist();
     this.#pump();
     return { ...s };

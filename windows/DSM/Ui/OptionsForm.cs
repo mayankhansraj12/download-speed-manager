@@ -33,7 +33,7 @@ internal sealed class OptionsForm : Form
     private readonly List<WhenDone> _whenDoneChoices = [];
     private readonly CheckBox _wake = Check("Wa&ke the PC from sleep for a start");
     private readonly Label _wakeNote = Note("");
-    private string _wakeLine = ""; // what the power plan says about wake timers
+    private readonly string _wakeLine = ""; // what the power plan says about wake timers
     private readonly SmoothListView _limits = new() { AccessibleName = "Limits by time of day" };
     private readonly List<LimitRule> _rules = []; // a copy: nothing changes until OK
     private Action _limitsChanged = () => { };

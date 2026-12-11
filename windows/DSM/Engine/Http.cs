@@ -123,7 +123,7 @@ public static partial class Http
     internal static Func<string, SocketError?>? ConnectFault;
 
     /// <summary>How long one connection attempt to one address may take.</summary>
-    internal static TimeSpan ConnectTimeout = TimeSpan.FromSeconds(10);
+    internal static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(10);
 
     public static bool IsRetryable(Exception ex) => ex switch
     {

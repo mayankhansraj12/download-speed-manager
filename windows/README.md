@@ -149,13 +149,14 @@ Installed copies keep themselves up to date from this repository's GitHub Releas
 | Automatically | 20 seconds after start, then every hour, 6 hours or day (**Options → Updates**) |
 | Update bar | Appears at the top of the window when a newer version is out: **Install update**, **What's new**, **Later** |
 | **Help → Check for updates**, the notification-area menu, **Options → Updates → Check now** | Check right away; the tray menu also gets **Install update** when one is waiting |
-| Browser extension | The toolbar icon shows **↑**; the popup's **Update** button installs it |
+| Browser extension | The toolbar icon shows **↑**; the popup's **Update** button installs it. **Check for updates** in the popup checks the extension too |
 | `DownloadSpeedManager.exe --update` | Check and install from a script |
 
 Every update is checked against the release's signature and the installer's SHA-256, installed
 silently, and followed by a restart that continues the downloads that were running. The extension's
-files are part of the app, so they update in the same step, and the extension reloads itself when it
-sees the new files. **Options → Updates** can turn automatic checks off, or let updates install
+files are part of the app, so they update in the same step, and the extension reloads itself within
+about a minute of seeing the new files, also when the browser was closed during the update. **Options →
+Browser** names a browser whose extension is still behind, and says why. **Options → Updates** can turn automatic checks off, or let updates install
 without asking whenever nothing is downloading. Nothing besides these requests is sent anywhere.
 
 ## Command line

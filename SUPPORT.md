@@ -18,6 +18,13 @@ Releases aren't code-signed yet. Choose **More info → Run anyway**. You can ch
 Make sure Download Speed Manager is installed and **Options → Browser → Catch downloads** is on, then
 reload the extension in `chrome://extensions` or `edge://extensions`.
 
+**The extension shows an older version than the app.**
+It updates itself within about a minute of an app update; opening its menu does it at once. If the menu
+says the browser loads it from another folder, remove the extension on the browser's extensions page and
+add the folder that **Options → Browser → Open extension folder** opens. If the app's **Options → Browser**
+says the browser still runs the background part of an older version, open the extension's menu once.
+In Chrome the extension only runs while **Developer mode** is on.
+
 **A download is stuck or slower than expected.**
 Some servers limit connections. The app lowers the connection count automatically when a server refuses
 extra connections; you can also set it per download in the New download dialog.

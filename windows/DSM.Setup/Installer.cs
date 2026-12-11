@@ -26,13 +26,13 @@ internal static class Installer
     public static string Version => typeof(Installer).Assembly.GetName().Version?.ToString(3) ?? "1.0.0";
 
     public static string DefaultFolder =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", AppName);
+        Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", AppName);
 
     private static string StartMenuShortcut =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName + ".lnk");
+        Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName + ".lnk");
 
     private static string DesktopShortcut =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk");
+        Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk");
 
     public static bool HasPayload => Assembly.GetExecutingAssembly().GetManifestResourceInfo("payload.zip") is not null;
 
@@ -61,11 +61,11 @@ internal static class Installer
 
         progress.Report((80, "Adding the uninstaller…"));
         var self = Environment.ProcessPath ?? throw new InvalidOperationException("Can't locate the setup program.");
-        var uninstaller = Path.Combine(folder, UninstallerExe);
+        var uninstaller = Path.Join(folder, UninstallerExe);
         if (!string.Equals(Path.GetFullPath(self), uninstaller, StringComparison.OrdinalIgnoreCase)) Retry(() => File.Copy(self, uninstaller, overwrite: true));
 
         progress.Report((88, "Creating shortcuts…"));
-        var exe = Path.Combine(folder, AppExe);
+        var exe = Path.Join(folder, AppExe);
         CreateShortcut(StartMenuShortcut, exe, folder);
         if (desktopShortcut ?? HasDesktopShortcut) CreateShortcut(DesktopShortcut, exe, folder);
         else TryDelete(DesktopShortcut);
@@ -90,8 +90,8 @@ internal static class Installer
         using (var run = Registry.CurrentUser.OpenSubKey(RunKey, writable: true)) run?.DeleteValue(AppId, throwOnMissingValue: false);
         foreach (var browser in Browsers)
             Registry.CurrentUser.DeleteSubKeyTree($@"Software\{browser}\NativeMessagingHosts\{NativeHost}", throwOnMissingSubKey: false);
-        TryDeleteDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppId));
-        if (removeData) TryDeleteDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppId));
+        TryDeleteDirectory(Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppId));
+        if (removeData) TryDeleteDirectory(Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppId));
 
         progress.Report((75, "Removing files…"));
         RemoveInstalledFiles(folder);
@@ -99,14 +99,14 @@ internal static class Installer
     }
 
     public static void Launch(string folder) =>
-        Process.Start(new ProcessStartInfo(Path.Combine(folder, AppExe)) { UseShellExecute = true, WorkingDirectory = folder });
+        Process.Start(new ProcessStartInfo(Path.Join(folder, AppExe)) { UseShellExecute = true, WorkingDirectory = folder });
 
     /// <summary>Ask a running copy to pause its downloads and exit; force it only if it doesn't.</summary>
     public static void CloseRunningApp(string folder)
     {
         var running = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(AppExe)).Where(p => IsUnder(p, folder)).ToList();
         if (running.Count == 0) return;
-        var exe = Path.Combine(folder, AppExe);
+        var exe = Path.Join(folder, AppExe);
         try
         {
             using var exit = Process.Start(new ProcessStartInfo(exe, "--exit") { UseShellExecute = false, CreateNoWindow = true });
@@ -171,7 +171,7 @@ internal static class Installer
         var entries = zip.Entries.Where(e => e.Name.Length > 0).ToList();
         for (var i = 0; i < entries.Count; i++)
         {
-            var target = Path.GetFullPath(Path.Combine(folder, entries[i].FullName));
+            var target = Path.GetFullPath(Path.Join(folder, entries[i].FullName));
             if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException($"Unsafe path in setup data: {entries[i].FullName}");
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             var entry = entries[i];
@@ -207,7 +207,7 @@ internal static class Installer
     private static void RegisterUninstall(string folder, string exe)
     {
         using var key = Registry.CurrentUser.CreateSubKey(UninstallKey);
-        var uninstaller = Path.Combine(folder, UninstallerExe);
+        var uninstaller = Path.Join(folder, UninstallerExe);
         key.SetValue("DisplayName", AppName);
         key.SetValue("DisplayVersion", Version);
         key.SetValue("Publisher", AppName);

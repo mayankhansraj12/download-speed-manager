@@ -109,7 +109,7 @@ internal static class Program
     {
         var self = Environment.ProcessPath ?? throw new InvalidOperationException("Can't locate the uninstaller.");
         var folder = options.Folder ?? Installer.FindExisting()?.Folder ?? Path.GetDirectoryName(self)!;
-        var temp = Path.Combine(Path.GetTempPath(), $"DownloadSpeedManager-uninstall-{Guid.NewGuid():N}.exe");
+        var temp = Path.Join(Path.GetTempPath(), $"DownloadSpeedManager-uninstall-{Guid.NewGuid():N}.exe");
         File.Copy(self, temp);
         var arguments = $"/uninstall /from-temp \"/dir={folder}\" /parent={Environment.ProcessId}";
         if (options.Silent) arguments += " /S";
@@ -151,7 +151,7 @@ internal static class Program
 
     public static void Log(Exception ex)
     {
-        try { File.AppendAllText(Path.Combine(Path.GetTempPath(), "DownloadSpeedManager-setup.log"), $"{DateTime.Now:u} {ex}\n\n"); }
+        try { File.AppendAllText(Path.Join(Path.GetTempPath(), "DownloadSpeedManager-setup.log"), $"{DateTime.Now:u} {ex}\n\n"); }
         catch { /* nothing else to do */ }
     }
 

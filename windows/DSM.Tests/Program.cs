@@ -194,6 +194,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a download being checked gives up its place, and one file is read at a time", VerifyingFreesItsPlace),
     ("checking a finished file again doesn't set off the action after the downloads", CheckIsNotAnEnd),
     ("a server's digest headers are used, and never against the user's own value", DigestHeaders),
+    ("a checksum published next to the address is found, without the sign-in", ChecksumFileLookup),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5485,6 +5486,8 @@ static Task ChecksumReading()
     Check(Checksums.FromSumsFile($"{sha}  built-under-another-name.zip\n", name, "sha256", true) == want, "the file's own checksum file with another name inside");
     Check(Checksums.FromSumsFile($"{sha}  a.zip\n{other}  b.zip\n", name, "sha256", true) is null, "a list posing as the file's own");
     Check(Checksums.FromSumsFile($"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{sha}  tool.zip\n-----BEGIN PGP SIGNATURE-----\nabc\n", name, "sha256", false) == want, "a signed list");
+    byte[] utf16 = [0xFF, 0xFE, .. Encoding.Unicode.GetBytes($"{sha} *tool.zip\r\n")];
+    Check(Checksums.FromSumsFile(ChecksumFiles.Decode(utf16), name, "sha256", false) == want, "UTF-16 with a byte order mark");
     Check(Checksums.FromSumsFile("<html><body>Not found</body></html>", name, "sha256", true) is null, "a web page");
     Check(Checksums.FromSumsFile($"SHA256 hash of tool.zip:\r\n{sha}\r\nCertUtil: -hashfile command completed successfully.\r\n", name, "sha256", true) == want, "certutil's output as the file's own");
 
@@ -6070,6 +6073,16 @@ static async Task DigestHeaders()
         Check(d.Status == DownloadStatus.Completed && d.Verify == VerifyState.Verified, $"{d.Status}, {d.Verify}: {d.Error}");
         Check(d.ExpectedFrom == ChecksumFrom.Site && d.ExpectedWhere == "127.0.0.1", $"said by the site, not by the mirror: {d.ExpectedFrom} ({d.ExpectedWhere})");
     });
+}
+
+static Task ChecksumFileLookup()
+{
+    var places = ChecksumFiles.Candidates(new Uri("https://example.com/a%20b/tool.zip?x=1#top")).Select(c => c.Address.AbsoluteUri).ToList();
+    Check(places.SequenceEqual(["https://example.com/a%20b/tool.zip.sha256", "https://example.com/a%20b/SHA256SUMS", "https://example.com/a%20b/checksums.txt",
+        "https://example.com/a%20b/SHA256SUMS.txt", "https://example.com/a%20b/tool.zip.sha512"]), string.Join(" ", places));
+    Check(ChecksumFiles.Candidates(new Uri("https://example.com/")).Count == 0 && ChecksumFiles.Candidates(new Uri("https://example.com/folder/")).Count == 0, "an address that names no file");
+    Check(ChecksumFiles.Worth("setup.exe") && ChecksumFiles.Worth("disc.iso") && !ChecksumFiles.Worth("film.mkv") && !ChecksumFiles.Worth("page"), "which files are worth a search");
+    return Task.CompletedTask;
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

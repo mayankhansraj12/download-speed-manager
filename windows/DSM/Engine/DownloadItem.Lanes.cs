@@ -32,6 +32,16 @@ public sealed partial class DownloadItem
     public static long MeteredBytes => Interlocked.Read(ref _meteredBytes);
     private static long _meteredBytes;
 
+    // Fields, so tests can shorten them; the app never changes them.
+    internal int LaneFailures = 3;               // connections in a row without a byte before a network is rested
+    internal long LaneRestMs = 30_000;           // first rest, doubled each time
+    internal long LaneRestCapMs = 300_000;
+    internal TimeSpan LaneJoinTimeout = TimeSpan.FromSeconds(20);
+    internal int LaneSampleBytes = 16 * 1024;
+    internal int LaneSamplesSame = 2;            // samples compared when both routes' validators agree
+    internal int LaneSamplesNone = 8;            // ... when they have nothing in common to compare
+    internal long LaneSampleWaitMs = 10_000;     // how long a check waits for the own route to put its first bytes on disk
+
     private readonly List<Lane> _lanes = [];     // guarded by _sync: the extra networks of this run, in the order they came
     private long _ownBytes;                      // guarded by _sync: written over the own route in this run
 
@@ -66,6 +76,68 @@ public sealed partial class DownloadItem
 
     /// <summary>The speed a new connection on this lane can expect: what its own connections manage, when that is known.</summary>
     private double HelperSpeed(Lane? lane) => lane is { ConnSpeed: > 0 } ? Math.Max(lane.ConnSpeed, MinHelperSpeed) : HelperSpeed();
+
+    /// <summary>A connection over an extra network ended badly. Never the file's trouble: nothing is counted against
+    /// the range, the download doesn't wait and can't fail for it. True: the range goes back to the pool.
+    /// False: connect again over the same network at once.</summary>
+    private bool GuestTrouble(Lane lane, Segment seg, Exception ex, bool stalled, bool recycled, long before)
+    {
+        LaneState? close = null;
+        string? reason = null;
+        lock (_sync)
+        {
+            if (lane.State != LaneState.Active) return true; // closed while this connection ran
+            if (recycled) return false;                      // replaced after a wake or a network change
+            var mine = ActiveOn(lane);
+            if (ex is HttpStatusError { Status: 429 or 503 } && mine > 1)
+            {
+                lane.Limit = mine - 1; // the server caps connections per client address: this network's cap, nobody else's
+                lane.LastCappedAt = Environment.TickCount64;
+                return true;
+            }
+            var wrote = seg.Received > before;
+            if (stalled && wrote) return false; // went quiet after delivering: a new connection, as on the own route
+            lane.Failures = wrote ? 1 : lane.Failures + 1;
+            var refused = ex is RangeReplyError or HttpStatusError { Retryable: false };
+            if (refused)
+            {
+                close = LaneState.Refused;
+                reason = ex is HttpStatusError status ? $"the server refuses this download over it (HTTP {status.Status})"
+                    : "the server gives a different file over it";
+            }
+            else if (Http.FindNetLinkError(ex) is not null || lane.Failures >= LaneFailures)
+            {
+                close = LaneState.Resting;
+                reason = stalled ? "it stopped delivering" : Http.Describe(ex);
+            }
+        }
+        if (close is { } state) Close(lane, state, reason!);
+        return true;
+    }
+
+    /// <summary>Stop using a network: end its connections, whose ranges go back to the pool for the others.</summary>
+    private void Close(Lane lane, LaneState state, string reason)
+    {
+        var release = new List<CancellationTokenSource>();
+        Action? reschedule;
+        lock (_sync)
+        {
+            if (lane.State is LaneState.Refused or LaneState.Gone) return; // final for this run
+            lane.State = state;
+            lane.Reason = reason;
+            lane.Speed = 0;
+            lane.ConnSpeed = 0;
+            foreach (var seg in _active)
+            {
+                if (!ReferenceEquals(seg.Lane, lane)) continue;
+                if (seg.Attempt is { } attempt) release.Add(attempt);
+                if (seg.Wake is { } wake) release.Add(wake);
+            }
+            reschedule = _reschedule;
+        }
+        foreach (var cts in release) TryCancel(cts);
+        reschedule?.Invoke();
+    }
 
     /// <summary>Count bytes written over an extra network. Caller holds _sync.</summary>
     private static void Count(Lane lane, int bytes)

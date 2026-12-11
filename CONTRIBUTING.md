@@ -64,6 +64,11 @@ Guidelines:
   to GitHub.
 - New network or file-handling code needs tests. The test servers in `windows/DSM.Tests` simulate
   slow, stalled and connection-capped servers.
+- Code that decides by the time asks the queue's clock (`DownloadQueue.Now`), never `DateTime.Now`, so tests
+  can set the time with `ManualClock`; no test waits for a time to come.
+- A copy started with `DSM_DATA_DIR` never sleeps, hibernates or shuts down the PC and arms no wake timer.
+  The test runner replaces those calls with `PowerActions.Apply` and `WakeTimer.Apply` before the first test;
+  never call `PowerActions.Do` in a test without a hook of its own.
 
 ## Accessibility
 
@@ -80,6 +85,7 @@ check most of this; keep to it when you change a window:
 - Sizes that hold text use `Em(n)`, so they follow Windows' Text size; icons and lines keep
   `LogicalToDeviceUnits(n)`.
 - Nothing is spoken for progress. `Announcer.Say` is for outcomes the user would otherwise miss.
+- A time is a `TimeBox`, not Windows' time picker, which ignores the dark theme.
 
 To see what a screen reader is given, start a copy with `DSM_DATA_DIR` and run
 `dotnet run --project windows/tools/UiaDump -c Release -- check --pid <id>` (or `tree`, or `watch --seconds 60`).

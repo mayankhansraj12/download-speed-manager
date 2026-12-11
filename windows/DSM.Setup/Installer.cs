@@ -193,11 +193,9 @@ internal static class Installer
         {
             files.Add(AppExe);
         }
-        foreach (var relative in files)
-        {
-            var path = Path.GetFullPath(Path.Combine(folder, relative));
-            if (path.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) TryDelete(path);
-        }
+        var root = folder + Path.DirectorySeparatorChar;
+        foreach (var path in files.Select(relative => Path.GetFullPath(Path.Join(folder, relative))).Where(p => p.StartsWith(root, StringComparison.OrdinalIgnoreCase)))
+            TryDelete(path);
         if (!Directory.Exists(folder)) return;
         foreach (var dir in Directory.GetDirectories(folder, "*", SearchOption.AllDirectories).OrderByDescending(d => d.Length))
         {

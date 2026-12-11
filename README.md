@@ -47,6 +47,9 @@
 
 ### Reliable
 - **Pause and resume**, even after a restart or a crash; files that changed on the server are detected
+- **Waits for the network.** When the connection or the server goes away, a download waits and continues by itself, also after sleep or a change of network
+- **Keeps the PC awake** while downloads run (the screen can still turn off)
+- **Checks free disk space** before a download starts
 - **Queue** with a limit on simultaneous downloads
 - **Speed limits** for everything at once or for each download
 
@@ -188,6 +191,8 @@ flowchart LR
 
 **Segmented downloads.** The engine asks the server for the file's size and checks that it supports byte ranges. It then splits the file across connections, and each one writes its part directly at the right offset. Progress is saved in a small `.part.dsm` file next to the download, so it can resume after a restart. If the file changed on the server in the meantime, `If-Range` validators detect it.
 
+**Waiting for the network.** When every connection fails because the network is gone, or the server can't be reached for about two minutes, the download closes its connections and waits instead of failing. It asks its own server again after 2, 4, 8 and 16 seconds, then every 30 seconds, and at once when Windows reports a change of network or the PC wakes from sleep. It continues only when the reply is the same file, so a Wi-Fi sign-in page never replaces what was downloaded. It gives up after 24 hours without a network (time asleep doesn't count) or 10 minutes without the server, and keeps the partial file for Resume.
+
 **Speed-aware takeover.** Every connection's speed is measured. When a connection finishes its part, it takes over the end of whichever part will finish last, split so that both finish at the same time. That removes the long tail where one slow connection holds up the whole download.
 
 **Signed updates.** Each release publishes a small `latest.json` with the new version and its installer's SHA-256, signed with the project's private key. The app checks it automatically (every hour, 6 hours or day; you choose in **Options → Updates**), or right away from **Help → Check for updates**, the notification-area menu or the extension's popup. It verifies the signature with the public key built into it, downloads the installer, checks its checksum, then installs silently and restarts. Downloads that were running carry on. The extension's files ship inside the app, so they update in the same step, and the extension reloads itself when it sees them.
@@ -246,6 +251,8 @@ node src/cli.js <url> [-c 16] [-o ~/Downloads] [-n name.zip] [-l 2m]
 | `DSM_IP_FAMILY` | `ipv4` | `auto` uses the operating system's IPv6/IPv4 order |
 
 The server listens on `127.0.0.1` only. It rejects requests with an unexpected `Host` header (DNS rebinding) and any request from a web page, so websites can't add downloads or read your list. Cookies from the browser are kept only until a download finishes, are never returned by the API, and are dropped when a download redirects to another site. While a download is unfinished they are stored in the data folder without encryption, in a file only your account can read on Linux and macOS. The Windows app encrypts them.
+
+The Node.js engine waits when a server can't be reached and continues by itself, checks the free space before a download starts, and stops at once when the disk is full. Only the Windows app follows what Windows reports about the network, keeps the PC awake, and watches the free space while a download runs.
 
 The Node.js engine does not mark files as downloaded from the internet. On Windows, use the app. Any program on the computer can reach the local API. Don't run the Node.js server on a computer you share with people you don't trust.
 

@@ -9,6 +9,36 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-11
+
+### Added
+
+- **Several networks at once** (Windows app). A PC with more than one way to the internet, such as
+  broadband and a phone plugged in, or Ethernet and Wi-Fi on two lines, can use them together for one
+  download, so their speeds add up. Turn it on in **Options → Networks** and tick the networks to use. It
+  is off until you do.
+- The network Windows chooses carries every download as before. The ticked networks are added to
+  downloads with 16 MB or more to go, each with its own **Connections per download** (64 connections in
+  all at most). A server's limit on connections is kept per network.
+- Before a network carries any of a file, the app checks that the server gives the same file over it:
+  the same size, the same version, and the same bytes as the part already on disk. If not, that network is
+  not used for that download, and the progress window says why. A network that fails later is rested and
+  tried again; it never fails or pauses the download.
+- **Metered networks** (mobile data, hotspots, and every phone) are used only with **Use metered networks
+  too**, and never while a speed limit is set. The status bar shows how much mobile data was used.
+- **A VPN is never bypassed.** While Windows sends downloads through a VPN, or through a proxy, no other
+  network is used.
+- The list shows "Downloading, 2 networks"; the progress window has a **Networks** row and a **Network**
+  column in its connection list; the status bar shows each network's speed. Screen readers are told once
+  when a download starts or stops using a network.
+- **Downloads → Use one network only**, for a download whose site ties it to one address.
+
+### Changed
+
+- Options has a new section, **Networks**.
+
+The Node.js engine and the web interface download over the network the system chooses, as before.
+
 ## [1.8.0] - 2026-12-11
 
 ### Added

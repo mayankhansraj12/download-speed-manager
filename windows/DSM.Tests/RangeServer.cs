@@ -9,16 +9,19 @@ namespace Dsm.Tests;
 /// Minimal keep-alive HTTP/1.1 file server for engine tests. /file (and any other path) honours
 /// Range and If-Range, /norange ignores both, /redirect points at /file. Behaviour hooks simulate
 /// slow, dead, connection-capped and misbehaving servers, and a file that changes on the server.
+/// /nolength answers without Content-Length and ends the body by closing. The switches Down, Frozen,
+/// Portal and Strand() stand in for a network that goes away, goes quiet, or shows a sign-in page.
 /// </summary>
 internal sealed class RangeServer : IDisposable
 {
     public sealed record Request(int Number, string Path, long Start, long? End, bool Probe, string? IfRange);
 
-    public enum Fault { None, WrongTotal, WrongStart, NoContentRange, IgnoreRange, Forbidden, ServerError, HeadersOnly }
+    public enum Fault { None, WrongTotal, WrongStart, NoContentRange, IgnoreRange, Forbidden, ServerError, HeadersOnly, Unavailable }
 
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentQueue<Request> _log = new();
+    private readonly ConcurrentDictionary<TcpClient, byte> _open = new();
     private readonly byte[] _body;
     private (int After, byte[] Body, string ETag)? _replacement;
     private int _serving;
@@ -26,6 +29,9 @@ internal sealed class RangeServer : IDisposable
     private long _bytesServed;
     private int _requests;
     private int _faults;
+    private int _accepted;
+    private int _strand;
+    private volatile bool _down, _frozen, _portal;
 
     public RangeServer(byte[] body)
     {
@@ -47,6 +53,27 @@ internal sealed class RangeServer : IDisposable
     public int Requests => Volatile.Read(ref _requests);   // every request, probes included
     public int Faults => Volatile.Read(ref _faults);       // replies that FaultFor changed
     public IReadOnlyCollection<Request> Log => _log;
+    public int Accepted => Volatile.Read(ref _accepted);   // TCP connections accepted, also while Down
+
+    /// <summary>The network is gone: every open connection is reset now, and every new one when it is accepted.</summary>
+    public bool Down
+    {
+        get => _down;
+        set
+        {
+            _down = value;
+            if (value) foreach (var client in _open.Keys) Reset(client);
+        }
+    }
+
+    /// <summary>Sockets go quiet: running replies stop sending, new requests are read and never answered. False lets them continue.</summary>
+    public bool Frozen { get => _frozen; set => _frozen = value; }
+
+    /// <summary>Every request gets "200 OK", text/html, a 2 KiB page, no ranges and no ETag, as behind a sign-in page.</summary>
+    public bool Portal { get => _portal; set => _portal = value; }
+
+    /// <summary>The replies running now stay silent for good; new requests are served. What sockets look like after sleep.</summary>
+    public void Strand() => Interlocked.Increment(ref _strand);
 
     /// <summary>The file changes on the server: requests numbered above <paramref name="requests"/> see the new one.
     /// Transfers already running keep sending the old body, as a real server does.</summary>
@@ -59,6 +86,15 @@ internal sealed class RangeServer : IDisposable
             TcpClient client;
             try { client = await _listener.AcceptTcpClientAsync(_cts.Token); }
             catch { return; }
+            Interlocked.Increment(ref _accepted);
+            if (_down)
+            {
+                Reset(client);
+                client.Dispose();
+                continue;
+            }
+            _open[client] = 0; // HandleAsync removes it
+            if (_down) Reset(client);
             _ = HandleAsync(client);
         }
     }
@@ -79,7 +115,52 @@ internal sealed class RangeServer : IDisposable
             {
                 // Client went away.
             }
+            finally
+            {
+                _open.TryRemove(client, out _);
+            }
         }
+    }
+
+    private static void Reset(TcpClient client)
+    {
+        try
+        {
+            client.Client.LingerState = new LingerOption(true, 0); // close with a reset, as a dead route looks
+            client.Client.Close();
+        }
+        catch
+        {
+            // Already gone.
+        }
+    }
+
+    /// <summary>Wait while <see cref="Frozen"/> is set. False when the client hung up meanwhile.</summary>
+    private async Task<bool> WaitWhileFrozenAsync(NetworkStream stream)
+    {
+        using var watch = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        var read = stream.ReadAsync(new byte[1], watch.Token).AsTask(); // a hang-up ends it with 0
+        try
+        {
+            while (_frozen && !_down)
+            {
+                if (read.IsCompleted) return false;
+                await Task.WhenAny(read, Task.Delay(50));
+            }
+            return !read.IsCompleted && !_down;
+        }
+        finally
+        {
+            watch.Cancel();
+            try { await read; } catch { /* cancelled */ }
+        }
+    }
+
+    /// <summary>Silent until the client hangs up.</summary>
+    private async Task SilentAsync(NetworkStream stream)
+    {
+        try { _ = await stream.ReadAsync(new byte[1], _cts.Token); }
+        catch { /* gone */ }
     }
 
     private async Task<bool> RespondAsync(NetworkStream stream, string head)
@@ -99,6 +180,22 @@ internal sealed class RangeServer : IDisposable
         var number = Interlocked.Increment(ref _requests);
         var request = new Request(number, path, askedStart ?? 0, askedEnd, askedStart == 0 && askedEnd == 0, ifRange);
         _log.Enqueue(request);
+
+        if (_down) return false;
+        var frozen = false;
+        if (_frozen)
+        {
+            frozen = true; // the read that watched for a hang-up may have taken the next request's first byte
+            if (!await WaitWhileFrozenAsync(stream)) return false;
+        }
+        if (_portal)
+        {
+            var page = Encoding.ASCII.GetBytes("<!DOCTYPE html><html><body><h1>Sign in to the network</h1>" + new string(' ', 2048 - 70) + "</body></html>");
+            await WriteAsync(stream, $"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {page.Length}\r\n\r\n");
+            await stream.WriteAsync(page, _cts.Token);
+            return !frozen;
+        }
+        var strand = Volatile.Read(ref _strand);
 
         if (!Accepts(head))
         {
@@ -126,16 +223,20 @@ internal sealed class RangeServer : IDisposable
 
             var fault = FaultFor(request);
             if (fault != Fault.None) Interlocked.Increment(ref _faults);
-            if (fault is Fault.Forbidden or Fault.ServerError)
+            if (fault is Fault.Forbidden or Fault.ServerError or Fault.Unavailable)
             {
-                await WriteAsync(stream, fault == Fault.Forbidden
-                    ? "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
-                    : "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
-                return true;
+                await WriteAsync(stream, fault switch
+                {
+                    Fault.Forbidden => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+                    Fault.Unavailable => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                    _ => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+                });
+                return !frozen;
             }
 
             // /norange ignores Range; so does a server answering If-Range for a version it no longer has.
-            var ranges = path != "/norange";
+            var noLength = path == "/nolength";
+            var ranges = path != "/norange" && !noLength;
             var honour = ranges && range is not null && fault != Fault.IgnoreRange && (ifRange is null || ifRange == etag);
             long start = 0, end = body.Length - 1;
             var status = "200 OK";
@@ -153,7 +254,7 @@ internal sealed class RangeServer : IDisposable
             await WriteAsync(stream,
                 $"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n" +
                 $"Content-Disposition: {Disposition}\r\nETag: {etag}\r\n{extra}" +
-                $"Content-Length: {end - start + 1}\r\n\r\n");
+                (noLength ? "Connection: close\r\n\r\n" : $"Content-Length: {end - start + 1}\r\n\r\n"));
             if (fault == Fault.HeadersOnly)
             {
                 _ = await stream.ReadAsync(new byte[1], _cts.Token); // silent until the client hangs up
@@ -165,17 +266,30 @@ internal sealed class RangeServer : IDisposable
             var stall = StallFor(start);
             for (var i = start; i <= end; i += 64 * 1024)
             {
-                if (stall && i > start)
+                if ((stall && i > start) || Volatile.Read(ref _strand) != strand)
                 {
-                    _ = await stream.ReadAsync(new byte[1], _cts.Token); // silent until the client hangs up
+                    await SilentAsync(stream); // silent until the client hangs up
                     return false;
+                }
+                if (_down || _portal) return false;
+                if (_frozen)
+                {
+                    frozen = true;
+                    if (!await WaitWhileFrozenAsync(stream)) return false;
+                    if (Volatile.Read(ref _strand) != strand) { await SilentAsync(stream); return false; }
                 }
                 var count = (int)Math.Min(64 * 1024, end - i + 1);
                 await stream.WriteAsync(body.AsMemory((int)i, count), _cts.Token);
                 Interlocked.Add(ref _bytesServed, count);
                 if (delay > 0) await Task.Delay(delay, _cts.Token);
             }
-            return true;
+            if (noLength)
+            {
+                stream.Socket.Shutdown(SocketShutdown.Send); // the end of the body
+                await SilentAsync(stream);
+                return false;
+            }
+            return !frozen;
         }
         finally
         {

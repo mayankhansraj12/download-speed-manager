@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -25,6 +26,8 @@ AppPaths.LocalDir = Path.Combine(testData, "local");
 // Finished test downloads must not call the real Windows attachment API; the mark tests turn it on through WithMark.
 MarkOfTheWeb.Enabled = false;
 MarkOfTheWeb.HeldOff = true;
+// Not the real network: a laptop on a plane must give the same results. Tests that need another state use WithNetwork.
+NetworkWatch.Override = () => NetState.Online;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -75,6 +78,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a slow security check doesn't hold a finished download", MarkSlowCheck),
     ("Windows accepts an ordinary file and never loses one to a long address or path", MarkWithWindows),
     ("the download folder's drive is asked whether it can keep the mark", MarkDrive),
+    ("network errors in plain words", ErrorsInPlainWords),
+    ("network state rules", NetworkStateRules),
 };
 
 var only = args.Length > 0 ? args[0] : null;
@@ -491,9 +496,8 @@ static async Task QueueConcurrency()
 {
     var body = RandomNumberGenerator.GetBytes(2 * MB);
     using var server = new RangeServer(body) { DelayFor = _ => 5 };
-    await WithTemp(async dir =>
+    await WithDataDir(async dir =>
     {
-        AppPaths.DataDir = Path.Combine(dir, "data");
         var settings = new AppSettings { DownloadFolder = dir, SortByCategory = false, MaxConcurrent = 2, DefaultConnections = 2 };
         var queue = new DownloadQueue(settings);
         var maxActive = 0;
@@ -515,9 +519,8 @@ static async Task ShutdownStartsNothing()
 {
     var body = RandomNumberGenerator.GetBytes(8 * MB);
     using var server = new RangeServer(body) { DelayFor = _ => 25 };
-    await WithTemp(async dir =>
+    await WithDataDir(async dir =>
     {
-        AppPaths.DataDir = Path.Combine(dir, "data");
         var settings = new AppSettings { DownloadFolder = dir, SortByCategory = false, MaxConcurrent = 1, DefaultConnections = 4 };
         var queue = new DownloadQueue(settings);
         var items = Enumerable.Range(0, 3).Select(i => queue.Add(new AddRequest(server.BaseUrl + $"/file?n={i}", FileName: $"f{i}.bin"))).ToList();
@@ -1462,6 +1465,85 @@ static async Task WithMark(Func<Task> run, int zone = 3, bool policy = true, Fun
         MarkOfTheWeb.PolicyAllows = policyAllows;
         MarkOfTheWeb.Services = real;
         MarkOfTheWeb.ServicesTimeout = timeout;
+    }
+}
+
+static Task ErrorsInPlainWords()
+{
+    static Exception Wrapped(SocketError error) => new HttpRequestException("outer", new IOException("middle", new SocketException((int)error)));
+    Check(Http.Describe(Wrapped(SocketError.HostNotFound)).Contains("name couldn't be found"), Http.Describe(Wrapped(SocketError.HostNotFound)));
+    Check(Http.Describe(Wrapped(SocketError.NetworkUnreachable)).Contains("no network connection"), Http.Describe(Wrapped(SocketError.NetworkUnreachable)));
+    Check(Http.Describe(Wrapped(SocketError.ConnectionRefused)) == "The server refused the connection.", Http.Describe(Wrapped(SocketError.ConnectionRefused)));
+    Check(Http.Describe(Wrapped(SocketError.TimedOut)) == "The server didn't answer in time.", Http.Describe(Wrapped(SocketError.TimedOut)));
+    Check(Http.Describe(new IOException("x", new SocketException((int)SocketError.ConnectionReset))).Contains("closed before the download finished"), "a reset");
+    Check(Http.Describe(new HttpStatusError(503, "example.com")) == "HTTP 503 from example.com", "an HTTP status keeps its text");
+    Check(Http.Describe(new DownloadError("The server stopped sending data")) == "The server stopped sending data", "an engine error keeps its text");
+    Check(Http.Describe(new HttpRequestException("outer", new InvalidOperationException("inner"))) == "inner", "the inner message as before");
+
+    Check(!Http.IsTransport(new HttpStatusError(503, "h")), "an HTTP status is an answer");
+    Check(!Http.IsTransport(new RangeReplyError("r")), "a range reply is an answer");
+    Check(!Http.IsTransport(new StorageError("disk")), "a disk problem is not the network");
+    Check(!Http.IsTransport(new DownloadError("plain")), "a plain engine error is not the network");
+    Check(Http.IsTransport(new DownloadError("x", retryable: true)), "a connection closed early is the network");
+    Check(Http.IsTransport(new IOException("x")) && Http.IsTransport(new OperationCanceledException()), "resets and time-outs");
+    Check(Http.IsTransport(new HttpRequestException("no reply")), "a request without a reply");
+    Check(!Http.IsTransport(new HttpRequestException("status", null, HttpStatusCode.BadGateway)), "a request with a status");
+
+    Check(Http.IsNoRoute(Wrapped(SocketError.HostNotFound)) && Http.IsNoRoute(Wrapped(SocketError.NetworkUnreachable)), "no route");
+    Check(!Http.IsNoRoute(Wrapped(SocketError.ConnectionReset)) && !Http.IsNoRoute(new IOException("x")), "a reset has a route");
+    Check(!Http.IsRetryable(new StorageError("x")), "a disk problem is never retried");
+    return Task.CompletedTask;
+}
+
+static async Task NetworkStateRules()
+{
+    static bool Route() => true;
+    static bool NoRoute() => false;
+    Check(NetworkWatch.Decide(0x440, true, Route) == NetState.Online, "internet over both");
+    Check(NetworkWatch.Decide(0x40, false, NoRoute) == NetState.Online, "internet, test switched off");
+    Check(NetworkWatch.Decide(0x20, true, Route) == NetState.NoInternet, "a local network only");
+    Check(NetworkWatch.Decide(0x20, false, Route) == NetState.Unknown, "a local network, test switched off");
+    Check(NetworkWatch.Decide(0, true, Route) == NetState.Offline, "disconnected");
+    Check(NetworkWatch.Decide(null, true, Route) == NetState.Unknown, "can't ask, an adapter has a route");
+    Check(NetworkWatch.Decide(null, true, NoRoute) == NetState.Offline, "can't ask, no route");
+
+    // The real Windows answer, once: it must not throw, and Windows must be asked again once the cache runs out.
+    var previous = NetworkWatch.Override;
+    NetworkWatch.Override = null;
+    try
+    {
+        var before = NetworkWatch.Readings;
+        _ = NetworkWatch.State;
+        Check(NetworkWatch.Readings > before, "Windows was not asked");
+        var first = NetworkWatch.Readings;
+        _ = NetworkWatch.State;
+        Check(NetworkWatch.Readings == first, "a second reading right away uses the cache");
+        await Task.Delay(2500);
+        _ = NetworkWatch.State;
+        Check(NetworkWatch.Readings > first, "the cache never ran out");
+        NetworkWatch.RaiseChanged();
+        var afterEvent = NetworkWatch.Readings;
+        _ = NetworkWatch.State;
+        Check(NetworkWatch.Readings > afterEvent, "a network change forgets the cached state");
+    }
+    finally
+    {
+        NetworkWatch.Override = previous;
+    }
+}
+
+/// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>
+static async Task WithNetwork(Func<Action<NetState>, Task> run)
+{
+    var previous = NetworkWatch.Override;
+    var fault = Http.ConnectFault;
+    var state = NetState.Online;
+    NetworkWatch.Override = () => state;
+    try { await run(s => state = s); }
+    finally
+    {
+        NetworkWatch.Override = previous;
+        Http.ConnectFault = fault;
     }
 }
 

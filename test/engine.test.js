@@ -10,7 +10,8 @@ import { Download, FILE_CHANGED } from "../src/engine/download.js";
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
 import {
-  DECOYS, PROGRAMS, RangeReplyError, checkRange, fileNameFrom, fitName, nameRisk, sameValidators, sanitizeFileName,
+  DECOYS, HttpError, PROGRAMS, RangeReplyError, checkRange, fileNameFrom, fitName, isNoRoute, isTransport, nameRisk, sameValidators,
+  sanitizeFileName,
 } from "../src/engine/http-client.js";
 
 const MB = 1024 * 1024;
@@ -23,19 +24,26 @@ const TUNED = { tuning: { retryBaseMs: 5, retryCapMs: 40, recoverMs: 100 } };
  * Local file server. /file (and any other path) honours Range and If-Range, /norange ignores both,
  * /redirect points at /file. `delayFor(start)` returns a per-64KiB-chunk delay for a request starting
  * at byte `start`. `faultFor(request)` makes chosen replies misbehave: "wrong-total", "wrong-start",
- * "no-content-range", "ignore-range", "forbidden" (403), "server-error" (500) or "headers-only"; and
+ * "no-content-range", "ignore-range", "forbidden" (403), "server-error" (500), "unavailable" (503) or "headers-only"; and
  * `replaceAfter(requests, body, etag)` changes the file on the server: requests numbered above
  * `requests` see the new one, while transfers already running keep sending the old body.
  * `disposition` is the Content-Disposition sent with every file reply, and `accepts(req)` returning
- * false answers 403 to that request, probes included.
+ * false answers 403 to that request, probes included. `setDown(true)` resets every connection, and every new
+ * one while it stays down, as a network that went away; `setPortal(true)` answers every request with a small
+ * web page, as a sign-in page does.
  */
 async function serve(
   body,
   { delayFor = () => 0, stallFor = () => false, faultFor = () => "none", disposition = 'attachment; filename="test file.bin"', accepts = () => true } = {},
 ) {
-  const stats = { open: 0, maxOpen: 0, bytes: 0, requests: 0, faults: 0, log: [] };
+  const stats = { open: 0, maxOpen: 0, bytes: 0, requests: 0, faults: 0, accepted: 0, log: [] };
   let replacement = null;
+  let down = false;
+  let portal = false;
+  const sockets = new Set();
+  const page = Buffer.from(`<!DOCTYPE html><html><body><h1>Sign in to the network</h1>${" ".repeat(1980)}</body></html>`);
   const server = http.createServer(async (req, res) => {
+    if (down) return req.socket.resetAndDestroy();
     const number = ++stats.requests;
     const range = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? "");
     const ifRange = req.headers["if-range"] ?? null;
@@ -56,11 +64,15 @@ async function serve(
       res.writeHead(302, { location: "/file" });
       return res.end();
     }
+    if (portal) {
+      res.writeHead(200, { "content-type": "text/html", "content-length": page.length });
+      return res.end(page);
+    }
     let [file, etag] = replacement && number > replacement.after ? [replacement.body, replacement.etag] : [body, '"v1"'];
     const fault = faultFor(request) ?? "none";
     if (fault !== "none") stats.faults++;
-    if (fault === "forbidden" || fault === "server-error") {
-      res.writeHead(fault === "forbidden" ? 403 : 500, { "content-length": 0 });
+    if (fault === "forbidden" || fault === "server-error" || fault === "unavailable") {
+      res.writeHead({ forbidden: 403, "server-error": 500, unavailable: 503 }[fault], { "content-length": 0 });
       return res.end();
     }
 
@@ -98,6 +110,7 @@ async function serve(
     const delay = delayFor(start);
     const stall = stallFor(start);
     for (let i = start; i <= end && !res.destroyed; i += 64 * 1024) {
+      if (portal) return res.destroy(); // a sign-in page cuts a running reply short
       if (stall && i > start) {
         // Go silent after the first chunk, like a dead route, until the client gives up.
         await new Promise((resolve) => (res.socket?.destroyed ? resolve() : res.once("close", resolve)));
@@ -120,6 +133,12 @@ async function serve(
     }
     res.end();
   });
+  server.on("connection", (socket) => {
+    stats.accepted++;
+    if (down) return socket.resetAndDestroy();
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   return {
@@ -127,6 +146,13 @@ async function serve(
     stats,
     replaceAfter: (after, newBody, etag) => {
       replacement = { after, body: newBody, etag };
+    },
+    setDown: (value) => {
+      down = value;
+      if (value) for (const socket of sockets) socket.resetAndDestroy();
+    },
+    setPortal: (value) => {
+      portal = value;
     },
     close: () => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }),
   };
@@ -668,4 +694,18 @@ test("a server that fails every request is given up on", async () => {
   } finally {
     await srv.close();
   }
+});
+
+test("network failures are told from every other failure", () => {
+  const abort = Object.assign(new Error("aborted"), { name: "AbortError" });
+  assert.ok(isTransport({ code: "ECONNRESET" }), "a reset");
+  assert.ok(isTransport({ code: "ENOTFOUND" }) && isTransport({ code: "ENETUNREACH" }), "no name, no route");
+  assert.ok(isTransport(Object.assign(new Error("No data for 30s"), { retryable: true })), "the idle time-out");
+  assert.ok(!isTransport(new HttpError(503, "http://example.com/")), "an HTTP status is an answer");
+  assert.ok(!isTransport(new RangeReplyError("x")), "a range reply is an answer");
+  assert.ok(!isTransport({ storage: true, code: "ENOSPC" }), "a full disk is not the network");
+  assert.ok(!isTransport(abort), "a pause is not the network");
+  assert.ok(!isTransport({ code: "ERR_INVALID_URL" }), "a bad link is not the network");
+  assert.ok(isNoRoute({ code: "ENOTFOUND" }) && isNoRoute({ code: "ENETUNREACH" }), "no route");
+  assert.ok(!isNoRoute({ code: "ECONNRESET" }) && !isNoRoute(null), "a reset has a route");
 });

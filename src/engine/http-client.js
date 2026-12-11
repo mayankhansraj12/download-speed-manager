@@ -81,6 +81,19 @@ export function isRetryable(err) {
   return err?.retryable ?? true; // socket resets, DNS hiccups and timeouts are worth retrying
 }
 
+// Codes that say this machine has no way out: no route, or names can't be resolved.
+const NO_ROUTE = new Set(["ENETDOWN", "ENETUNREACH", "EHOSTUNREACH", "EADDRNOTAVAIL", "ENOTFOUND", "EAI_AGAIN"]);
+
+/** The request got no usable HTTP reply: DNS, connect, reset, time-out, or a reply cut short. */
+export function isTransport(err) {
+  if (!err || err.name === "AbortError" || err.storage) return false;
+  if (err instanceof HttpError || err instanceof RangeReplyError) return false;
+  return (typeof err.code === "string" && !err.code.startsWith("ERR_")) || err.retryable === true;
+}
+
+/** The failure itself says this machine has no way out: no route, or names can't be resolved. */
+export const isNoRoute = (err) => NO_ROUTE.has(err?.code);
+
 const lowerKeys = (headers) =>
   Object.fromEntries(
     Object.entries(headers ?? {})

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using Dsm.Platform;
 
 namespace Dsm.Engine;
@@ -22,6 +23,9 @@ public sealed class RangeReplyError(string message, long? total = null) : IOExce
     /// <summary>The size the reply claimed, when it disagreed with the expected one.</summary>
     public long? Total { get; } = total;
 }
+
+/// <summary>A local file problem (disk full, drive gone). Never retried: fetching the bytes again can't help.</summary>
+public sealed class StorageError(string message, Exception? inner = null) : IOException(message, inner);
 
 public sealed record ProbeResult(Uri FinalUri, long? Size, bool Resumable, string? ETag, string? LastModified,
     string? ContentType, string FileName);
@@ -48,18 +52,50 @@ public static partial class Http
         Timeout = Timeout.InfiniteTimeSpan,
     };
 
+    /// <summary>Tests: make connecting to a host fail with this socket error, so no network adapter has to be touched.</summary>
+    internal static Func<string, SocketError?>? ConnectFault;
+
+    /// <summary>How long one connection attempt to one address may take.</summary>
+    internal static TimeSpan ConnectTimeout = TimeSpan.FromSeconds(10);
+
     public static bool IsRetryable(Exception ex) => ex switch
     {
         HttpStatusError status => status.Retryable,
         DownloadError error => error.Retryable,
         RangeReplyError => false, // the download asks the server whether the file changed instead
+        StorageError => false,    // downloading the bytes again can't fix the disk
         _ => true, // socket resets, DNS hiccups and timeouts are worth retrying
     };
+
+    /// <summary>The first socket error in the chain, or null.</summary>
+    public static SocketError? FindSocketError(Exception? ex)
+    {
+        for (var e = ex; e is not null; e = e.InnerException)
+            if (e is SocketException socket) return socket.SocketErrorCode;
+        return null;
+    }
+
+    /// <summary>The request got no usable HTTP reply: DNS, connect, reset, time-out, or a reply cut short.
+    /// Only asked when the download itself was not paused or cancelled.</summary>
+    public static bool IsTransport(Exception ex) => ex switch
+    {
+        HttpStatusError or RangeReplyError or StorageError => false,
+        DownloadError error => error.Retryable, // "closed without sending data", "closed before the file finished"
+        HttpRequestException http => http.StatusCode is null,
+        IOException or SocketException or OperationCanceledException or AuthenticationException => true,
+        _ => false,
+    };
+
+    /// <summary>The failure itself says this PC has no way out: no route, or names can't be resolved.</summary>
+    public static bool IsNoRoute(Exception ex) => FindSocketError(ex) is SocketError.NetworkDown or SocketError.NetworkUnreachable
+        or SocketError.HostUnreachable or SocketError.AddressNotAvailable or SocketError.HostNotFound or SocketError.TryAgain
+        or SocketError.NoData or SocketError.NoRecovery;
 
     private static async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken ct)
     {
         var host = context.DnsEndPoint.Host;
         var port = context.DnsEndPoint.Port;
+        if (ConnectFault?.Invoke(host) is { } fault) throw new SocketException((int)fault);
         var addresses = IPAddress.TryParse(host, out var literal) ? [literal] : await Dns.GetHostAddressesAsync(host, ct);
         IEnumerable<IPAddress> ordered = PreferIPv4
             ? addresses.OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1)
@@ -72,13 +108,18 @@ public static partial class Http
             try
             {
                 using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                attempt.CancelAfter(TimeSpan.FromSeconds(10));
-                await socket.ConnectAsync(address, port, attempt.Token);
+                attempt.CancelAfter(ConnectTimeout);
+                try { await socket.ConnectAsync(address, port, attempt.Token); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    throw new SocketException((int)SocketError.TimedOut); // our own limit, not a pause
+                }
                 return new NetworkStream(socket, ownsSocket: true);
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
+            catch (Exception ex)
             {
-                socket.Dispose();
+                socket.Dispose(); // also when the request was cancelled
+                if (ct.IsCancellationRequested) throw;
                 last = ex;
             }
         }
@@ -182,10 +223,20 @@ public static partial class Http
         }
     }
 
-    /// <summary>A short, human-readable reason for an exception.</summary>
-    public static string Describe(Exception ex) => ex switch
+    /// <summary>A short, human-readable reason for an exception. Socket errors get plain words.</summary>
+    public static string Describe(Exception ex)
     {
-        HttpRequestException { InnerException: { } inner } => inner.Message,
-        _ => ex.Message,
-    };
+        if (ex is HttpStatusError or RangeReplyError or DownloadError or StorageError) return ex.Message;
+        return FindSocketError(ex) switch
+        {
+            SocketError.HostNotFound or SocketError.TryAgain or SocketError.NoData or SocketError.NoRecovery
+                => "The server's name couldn't be found. Check the link and the internet connection.",
+            SocketError.NetworkDown or SocketError.NetworkUnreachable or SocketError.HostUnreachable or SocketError.AddressNotAvailable
+                => "There is no network connection.",
+            SocketError.ConnectionRefused => "The server refused the connection.",
+            SocketError.TimedOut => "The server didn't answer in time.",
+            SocketError.ConnectionReset or SocketError.ConnectionAborted => "The connection was closed before the download finished.",
+            _ => ex is HttpRequestException { InnerException: { } inner } ? inner.Message : ex.Message,
+        };
+    }
 }

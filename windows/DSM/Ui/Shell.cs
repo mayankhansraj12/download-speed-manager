@@ -374,6 +374,7 @@ internal sealed class Shell : ApplicationContext
         {
             ErrorLog.Write(ex, "Exit"); // still finish exiting: otherwise the app could never be closed
         }
+        NetworkWatch.Stop();
         _tray.Visible = false;
         _main.Close();
         ExitThread();

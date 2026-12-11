@@ -55,6 +55,18 @@ internal static partial class UiKit
         ForeColor = muted ? Theme.Muted : Theme.Text,
     };
 
+    /// <summary>A value that can be read, selected and copied but not changed: a text box without a frame, in the window's
+    /// colours, that Tab reaches. A screen reader names it after the label before it.</summary>
+    public static TextBox Field(int width) => new()
+    {
+        ReadOnly = true,
+        BorderStyle = BorderStyle.None,
+        BackColor = Theme.Window,
+        ForeColor = Theme.Text,
+        Width = width,
+        Margin = new Padding(0, 7, 0, 7),
+    };
+
     public static Button Button(string text, EventHandler? onClick = null)
     {
         var button = new Button

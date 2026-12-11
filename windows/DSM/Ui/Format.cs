@@ -84,5 +84,10 @@ internal static class Format
             : "Waiting for the network or the server";
     }
 
+    /// <summary>What to do about a download whose address stopped giving the file, when its error doesn't already say.</summary>
+    public static string Advice(DownloadItem d) =>
+        d is { Status: DownloadStatus.Error, LinkExpired: true } && d.Error?.Contains("Refresh the address", StringComparison.Ordinal) != true
+            ? "The link may have expired. Refresh the address to carry on with a new one." : "";
+
     public static string Date(DateTime? date) => date?.ToString("g") ?? "";
 }

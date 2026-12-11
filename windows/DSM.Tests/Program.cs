@@ -159,6 +159,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("which networks may be used: the rules", NetworkRules),
     ("the Networks page lists what can be used, says why not, and saves what is ticked", NetworksPage),
     ("the list says how many networks a download uses, and which", NetworkTexts),
+    ("the progress window shows each network, and why one isn't used", ProgressNetworks),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
@@ -4047,6 +4048,36 @@ static async Task NetworkTexts()
         Check(d.Status == DownloadStatus.Completed, d.Error);
     }));
 }
+
+static Task ProgressNetworks() => OnUi(async (shell, queue, dir) =>
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 20, FaultFor = r => r.Remote == NetA ? RangeServer.Fault.Forbidden : RangeServer.Fault.None };
+    DownloadItem d = null!;
+    await WithNetworks(() => [Fake("A", NetA), Fake("B", NetB)], async () =>
+    {
+        d = New(server.BaseUrl + "/file", dir, 4);
+        await d.StartAsync();
+    });
+    Check(d.Status == DownloadStatus.Completed, d.Error);
+    var progress = new ProgressForm(shell, d);
+    ShowOffScreen(progress);
+    var row = AllControls(progress).OfType<Label>().Single(l => l.Text.StartsWith(DownloadItem.OwnRouteName + ":", StringComparison.Ordinal));
+    var lines = row.Text.Split('\n');
+    Check(lines.Length == 3 && lines[1] == "A: not used. The server refuses this download over it (HTTP 403)." && lines[2].StartsWith("B: ", StringComparison.Ordinal),
+        row.Text);
+    Check(row.Visible && AllControls(progress).OfType<Label>().Any(l => l.Text == "Networks" && l.Visible), "the Networks row is hidden");
+    Check(Only<ListView>(progress).Columns.Cast<ColumnHeader>().Select(c => c.Text).SequenceEqual(["#", "Network", "Downloaded", "Speed", "State"]),
+        "the connection list has no Network column");
+    progress.Close();
+
+    // One network, as most downloads have: no row, no column.
+    var plain = new ProgressForm(shell, queue.Find("a2")!);
+    ShowOffScreen(plain);
+    Check(!AllControls(plain).OfType<Label>().Any(l => l.Text == "Networks" && l.Visible), "a download on one network shows the row");
+    Check(Only<ListView>(plain).Columns.Count == 4, "a download on one network has the Network column");
+    plain.Close();
+}, SampleList());
 
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>
 static async Task WithNetwork(Func<Action<NetState>, Task> run)

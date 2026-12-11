@@ -14,6 +14,10 @@ internal sealed class ProgressForm : Form
     private readonly Label _speed = Value();
     private readonly Label _eta = Value();
     private readonly Label _resume = Value();
+    private readonly Label _networks = Value();
+    private readonly Label _networksCaption = UiKit.Caption("Networks", muted: true);
+    private bool _networksShown = true; // the window's own flag: Visible reads false for every control before it is shown
+    private readonly bool _networkColumn;  // the connection list has a Network column
     private readonly Meter _bar = new() { Dock = DockStyle.Fill };
     private readonly SegmentBar _map = new() { Dock = DockStyle.Fill };
     private readonly SmoothListView _connections = new();
@@ -55,13 +59,13 @@ internal sealed class ProgressForm : Form
         header.Controls.Add(url, 1, 1);
 
         var grid = UiKit.Grid(0, 100);
-        void Row(string caption, Label value)
+        void Row(string caption, Label value, Label? label = null)
         {
             // Long errors wrap instead of widening the window, with the caption beside their first line.
             value.MaximumSize = new Size(this.Em(420), 0);
             value.Anchor = AnchorStyles.Left | AnchorStyles.Top;
             value.Margin = new Padding(0, 7, 0, 7);
-            var label = UiKit.Caption(caption, muted: true);
+            label ??= UiKit.Caption(caption, muted: true);
             label.Anchor = AnchorStyles.Left | AnchorStyles.Top;
             grid.Controls.Add(label);
             grid.Controls.Add(value);
@@ -72,6 +76,7 @@ internal sealed class ProgressForm : Form
         Row("Transfer rate", _speed);
         Row("Time left", _eta);
         Row("Resume support", _resume);
+        Row("Networks", _networks, _networksCaption); // shown while the download uses, or wanted, more than one network
         grid.Controls.Add(_bar);
         grid.SetColumnSpan(_bar, 2);
         grid.Controls.Add(_map);
@@ -88,12 +93,15 @@ internal sealed class ProgressForm : Form
         _connections.FullRowSelect = true;
         _connections.Dock = DockStyle.Fill;
         _connections.Columns.Add("#", this.Em(36));
+        _networkColumn = NetLinks.Enabled || item.SnapshotLanes().Length > 1;
+        if (_networkColumn) _connections.Columns.Add("Network", this.Em(110));
         _connections.Columns.Add("Downloaded", this.Em(130), HorizontalAlignment.Right);
         _connections.Columns.Add("Speed", this.Em(110), HorizontalAlignment.Right);
         _connections.Columns.Add("State", this.Em(170));
-        // State column: green while receiving, yellow while connecting or waiting to retry.
+        // State column, the last: green while receiving, yellow while connecting or waiting to retry.
+        var state = _connections.Columns.Count - 1;
         Theme.StyleList(_connections, (row, column) =>
-            column != 3 ? null : row.SubItems[3].Text == "Receiving data" ? Theme.SuccessText : Theme.WarningText);
+            column != state ? null : row.SubItems[state].Text == "Receiving data" ? Theme.SuccessText : Theme.WarningText);
         _connectionsFrame.BackColor = Theme.Border; // a 1px frame in theme colours around the list
         // With a large Text size the list gives way first, so the window still fits the screen with the connections shown.
         var screen = (Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen)?.WorkingArea.Height ?? int.MaxValue;
@@ -167,7 +175,9 @@ internal sealed class ProgressForm : Form
             WaitReason.Server => "The server can't be reached. Trying again…",
             _ => d.Status switch
             {
-                DownloadStatus.Downloading => d.Verifying ? Format.Verifying(d) : d.Checking ? "Checking the file…" : $"Downloading with {d.ActiveConnections} of {d.Connections} connections",
+                DownloadStatus.Downloading => d.Verifying ? Format.Verifying(d) : d.Checking ? "Checking the file…"
+                    : d.Networks is var networks and > 1 ? $"Downloading with {d.ActiveConnections} connections over {networks} networks"
+                    : $"Downloading with {d.ActiveConnections} of {d.Connections} connections",
                 DownloadStatus.Completed => Format.Checksum(d) is { Length: > 0 } checksum && !d.Verifying ? checksum : Format.Status(d),
                 DownloadStatus.Error => $"Error: {d.Error} {Format.Advice(d)}".TrimEnd(),
                 _ => Format.Status(d),
@@ -182,6 +192,7 @@ internal sealed class ProgressForm : Form
         var checking = d.Status is DownloadStatus.Queued or DownloadStatus.Connecting && d.Size is null;
         _resume.Text = checking ? "Checking…" : d.Resumable ? "Yes" : "No (one connection, restarts if interrupted)";
         _resume.ForeColor = checking ? Theme.Muted : d.Resumable ? Theme.SuccessText : Theme.WarningText;
+        ShowNetworks(d);
         _bar.SetValue(d.Fraction ?? 0, Theme.ForStatus(d), pct);
         _map.Show(d);
         var canPause = running || d.Status == DownloadStatus.Queued;
@@ -194,6 +205,32 @@ internal sealed class ProgressForm : Form
         _refresh.Visible = d is { Status: DownloadStatus.Error, LinkExpired: true };
         if (_connections.Visible) RefreshConnections(d);
         if (IsHandleCreated) Taskbar.Set(this, TaskbarFor(d), d.Fraction ?? 0);
+    }
+
+    /// <summary>The Networks row: one line per network, with its speed or why it isn't used. Hidden with one network.</summary>
+    private void ShowNetworks(DownloadItem d)
+    {
+        var lanes = d.SnapshotLanes();
+        var note = d.NetworksNote;
+        var show = lanes.Length > 1 || note is not null;
+        if (show != _networksShown)
+        {
+            _networksShown = show;
+            _networks.Visible = _networksCaption.Visible = show;
+        }
+        if (!show) return;
+        var text = lanes.Length == 1 ? $"Only {lanes[0].Name}: {note}." : string.Join("\n", lanes.Select(Line));
+        if (_networks.Text != text) _networks.Text = text;
+
+        static string Line(LaneInfo l) => l.Own || l.State == LaneState.Active
+            ? l.Metered ? $"{l.Name}: metered, {Format.Speed(l.Speed, "0 B/s")}, {Format.Bytes(l.Bytes)} so far" : $"{l.Name}: {Format.Speed(l.Speed, "0 B/s")}"
+            : l.State switch
+            {
+                LaneState.Joining => $"{l.Name}: being checked…",
+                LaneState.Resting => $"{l.Name}: not used for now. {Format.Sentence(l.Reason)}".TrimEnd(),
+                LaneState.Refused => $"{l.Name}: not used. {Format.Sentence(l.Reason)}".TrimEnd(),
+                _ => $"{l.Name}: not used any more. {Format.Sentence(l.Reason)}".TrimEnd(),
+            };
     }
 
     /// <summary>This download on its own taskbar button: green running, yellow paused or waiting, red failed.</summary>
@@ -213,7 +250,9 @@ internal sealed class ProgressForm : Form
         for (var i = 0; i < rows.Length; i++)
         {
             var c = rows[i];
-            string[] cells = [c.Number.ToString(), Format.Bytes(c.Received), Format.Speed(c.Speed), c.State];
+            string[] cells = _networkColumn
+                ? [c.Number.ToString(), c.Network ?? DownloadItem.OwnRouteName, Format.Bytes(c.Received), Format.Speed(c.Speed), c.State]
+                : [c.Number.ToString(), Format.Bytes(c.Received), Format.Speed(c.Speed), c.State];
             if (i >= _connections.Items.Count) _connections.Items.Add(new ListViewItem(cells));
             else for (var j = 0; j < cells.Length; j++)
             {

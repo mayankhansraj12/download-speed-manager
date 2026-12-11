@@ -47,13 +47,14 @@ setting is followed: columns, rows, menus and dialogs grow with the text.
 | Tab, Shift+Tab | Main window | Update bar buttons (when shown), categories, downloads |
 | Shift+F10, Menu key | Download list | The download's menu, at the focused row |
 | Enter | Download list | Open the file, or the progress window |
-| Alt+Enter | Download list | Properties (the progress window) |
+| Alt+Enter | Download list | Properties |
 | Space | Download list | Pause what runs in the selection; if nothing runs, resume |
 | Delete | Download list | Delete… |
 | Ctrl+C | Download list | Copy the link |
 | Ctrl+A | Download list | Select all |
 | Esc | Search box | Clear, then back to the list |
 | Esc | Progress window | Close the window; the download carries on |
+| Esc | Properties, Refresh address | Close the window |
 | Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Down, Ctrl+Page Up | Options | Next or previous section |
 | Alt+letter | Every dialog, the update bar | The underlined letter of a button, check box or field |
 
@@ -110,7 +111,9 @@ if needed. No local web server is involved.
 | Keeps the PC awake | While downloads run, Windows doesn't put the PC to sleep by itself; the screen can still turn off. **Options → General** turns it off |
 | Checks free disk space | A file that can't fit is refused before anything is downloaded; *New download* shows the free space; a running download stops cleanly when the disk fills up |
 | Survives bad connections | Silent connections are reconnected after 6 s; a connection that keeps failing hands its part back while the others carry on; servers that refuse extra connections (HTTP 429/503) get fewer, re-tested every 10 s |
-| Pause / resume, even after a restart or crash | Progress is kept in a `.part.dsm` file next to the download; ETag/Last-Modified guard against changed files |
+| Pause / resume, even after a restart or crash | Progress is kept in a `.part.dsm` file next to the download; ETag/Last-Modified guard against changed files, and Resume never discards progress without asking |
+| Refresh address | A download whose link stopped working takes a new one, pasted or from the browser, and continues from what is on disk when it is the same file. See [When a link expires](#when-a-link-expires) |
+| Properties | **Alt+Enter** on a download: its whole address, the page it came from, where it is saved, size, version tag and dates, in fields Tab reaches and that can be copied. **Show progress** opens the progress window |
 | Queue | Set how many downloads run at once; *Download later* adds paused |
 | Speed limits | Overall (toolbar, tray) and per download (progress window) |
 | Categories | Video, Audio, Documents, Archives, Software, Images; optionally saved into matching subfolders |
@@ -139,6 +142,34 @@ if needed. No local web server is involved.
   can't stop a sleep you ask for: closing the lid, the power button or *Start → Sleep* still put the PC to
   sleep, and a laptop on battery with Modern Standby may sleep a few minutes after its usual time. The request
   is released after 5 minutes of waiting for the network, and while battery saver is on.
+
+## When a link expires
+
+Many sites hand out download links that stop working after minutes or hours. Such a download fails with an error
+like *HTTP 403*, and its progress window offers **Refresh address…** (also in the **Downloads** menu, the
+download's menu and Properties). Three ways to give it a new link:
+
+- **Paste it** into the **Refresh address** window and press **Continue download**.
+- **Start the same download again in the browser** while that window is open: instead of a new download, it
+  appears in the window with the site it came from. **Open the page it came from** opens the page when the
+  download remembers one. Continuing always takes one press; a download from another site says so.
+- **Add the link as usual**: when *New download* finds that it can hardly be anything but the rest of a download
+  whose link stopped working (the same site, size and name), it offers **Continue that download**.
+
+The new link is used only when it gives the same file:
+
+- the same size;
+- no version tag (ETag) or date (Last-Modified) that differs from what was downloaded;
+- the same bytes wherever the downloaded part is compared: 8 samples of 16 KB when the version tags agree, 24
+  when the server gives none to compare.
+
+Otherwise nothing changes, and the window says which rule failed. A saved sign-in stays with its site: a new link
+on another site gets none of it, unless the browser sends a fresh one with the download.
+
+**Resume** no longer starts over when the address gives a different file: the download stops and says so, and the
+part stays on disk. Refresh the address, or choose **Restart from the beginning…**, which asks first. A download
+whose address redirects to a link that expires (release downloads on GitHub, many file hosts) asks its own address
+for a fresh one by itself and carries on.
 
 ## Updates
 
@@ -208,7 +239,7 @@ The published build was checked with a binary analysis tool:
 
 ## Data locations
 
-- Settings and download list: `%APPDATA%\DownloadSpeedManager` (the list includes browser cookies for unfinished downloads, so they can resume)
+- Settings and download list: `%APPDATA%\DownloadSpeedManager` (the list includes browser cookies for unfinished downloads, so they can resume, and a refreshed download's first address, without its query)
 - Browser integration manifests: `%LOCALAPPDATA%\DownloadSpeedManager\native-messaging`
 - Crash details, if any: `%APPDATA%\DownloadSpeedManager\errors.log`
 - A downloaded update, until the next one replaces it: `%TEMP%\DownloadSpeedManager-Update`

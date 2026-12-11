@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 
 namespace Dsm.Platform;
 
@@ -101,5 +103,159 @@ public static class NetLinks
             if (ok && v.Link is { } link) links.Add(link);
         }
         return (links, links.Count == 0 ? "no other network is ready" : null);
+    }
+
+    /// <summary>Every adapter with what Windows knows about it. Slow (tens of milliseconds, an ARP question per gateway the
+    /// first time): not for the UI thread. <paramref name="keep"/>: adapters to list also when they are not connected.</summary>
+    public static IReadOnlyList<Adapter> Read(IReadOnlyCollection<string>? keep = null)
+    {
+        keep ??= [];
+        var nlm = ReadConnections();
+        var list = new List<Adapter>();
+        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            try
+            {
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                var ip = nic.GetIPProperties();
+                int index;
+                try { index = ip.GetIPv4Properties()?.Index ?? 0; }
+                catch (NetworkInformationException) { index = 0; } // no IPv4 on this adapter
+                var v4 = ip.UnicastAddresses.Select(u => u.Address)
+                    .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && a.GetAddressBytes() is not [169, 254, ..]);
+                // Shown: what is connected and has an address, and what the user ticked earlier (a phone that isn't plugged in
+                // now). Not shown: the rest of what Windows lists, most of it filter drivers ("…-QoS Packet Scheduler-0000")
+                // and tunnels that are not in use.
+                if ((v4 is null || nic.OperationalStatus != OperationalStatus.Up) && !keep.Contains(nic.Id)) continue;
+                var gateway = ip.GatewayAddresses.Select(g => g.Address)
+                    .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !a.Equals(IPAddress.Any));
+                nlm.TryGetValue(Id(nic.Id), out var known);
+                list.Add(new Adapter(nic.Id, nic.Name, nic.Description, nic.NetworkInterfaceType, nic.OperationalStatus == OperationalStatus.Up,
+                    index, v4, gateway, known.Seen ? known.Connectivity : null, known.Seen ? known.Cost : null,
+                    v4 is not null && gateway is not null ? MacOf(gateway, v4) : null));
+            }
+            catch (NetworkInformationException)
+            {
+                // An adapter that went away while it was read.
+            }
+        }
+        return list;
+
+        static Guid Id(string text) => Guid.TryParse(text, out var id) ? id : Guid.Empty;
+    }
+
+    private static readonly Dictionary<string, string?> Macs = []; // "gateway|source": asked once per session
+
+    /// <summary>The gateway's hardware address, asked from the adapter that has <paramref name="source"/>. Null when it doesn't answer.</summary>
+    private static string? MacOf(IPAddress gateway, IPAddress source)
+    {
+        var key = $"{gateway}|{source}";
+        lock (Macs) if (Macs.TryGetValue(key, out var cached)) return cached;
+        string? mac = null;
+        try
+        {
+            var bytes = new byte[6];
+            var length = (uint)bytes.Length;
+#pragma warning disable CS0618 // Address: the 32-bit form is what SendARP takes
+            if (SendARP((uint)gateway.Address, (uint)source.Address, bytes, ref length) == 0 && length > 0)
+                mac = Convert.ToHexString(bytes, 0, (int)length);
+#pragma warning restore CS0618
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { /* no answer */ }
+        lock (Macs) Macs[key] = mac;
+        return mac;
+    }
+
+    /// <summary>Per adapter: NLM_CONNECTIVITY flags and NLM_CONNECTION_COST. Empty when the Network List Manager can't be asked.
+    /// Only adapters with an identified network are listed.</summary>
+    private static Dictionary<Guid, (bool Seen, int Connectivity, uint? Cost)> ReadConnections()
+    {
+        var found = new Dictionary<Guid, (bool, int, uint?)>();
+        INetworkListManager? manager = null;
+        IEnumNetworkConnections? all = null;
+        try
+        {
+            manager = (INetworkListManager)new NetworkListManagerCoClass();
+            all = manager.GetNetworkConnections();
+            while (all.Next(1, out var connection, out var fetched) == 0 && fetched == 1 && connection is not null)
+            {
+                try
+                {
+                    uint? cost = null;
+                    try
+                    {
+                        ((INetworkConnectionCost)connection).GetCost(out var value);
+                        cost = value;
+                    }
+                    catch (Exception ex) when (ex is InvalidCastException or COMException) { /* cost not known */ }
+                    found[connection.GetAdapterId()] = (true, connection.GetConnectivity(), cost);
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(connection);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or UnauthorizedAccessException)
+        {
+            // Can't ask: every adapter reads as "not known", and the gateway decides.
+        }
+        finally
+        {
+            if (all is not null) Marshal.ReleaseComObject(all);
+            if (manager is not null) Marshal.ReleaseComObject(manager);
+        }
+        return found;
+    }
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern int SendARP(uint destination, uint source, byte[] mac, ref uint length);
+
+    // netlistmgr.h. InterfaceIsDual: the runtime supplies the IUnknown and IDispatch slots. Methods named _NotUsed only keep
+    // the vtable order and must not be called.
+    [ComImport]
+    [Guid("DCB00000-570F-4A9B-8D69-199FDBA5723B")]
+    [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface INetworkListManager
+    {
+        void GetNetworks_NotUsed();
+        void GetNetwork_NotUsed();
+        [return: MarshalAs(UnmanagedType.Interface)] IEnumNetworkConnections GetNetworkConnections();
+    }
+
+    [ComImport]
+    [Guid("DCB00006-570F-4A9B-8D69-199FDBA5723B")]
+    [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface IEnumNetworkConnections
+    {
+        void NewEnum_NotUsed();
+        [PreserveSig] int Next(uint count, [MarshalAs(UnmanagedType.Interface)] out INetworkConnection? connection, out uint fetched);
+    }
+
+    [ComImport]
+    [Guid("DCB00005-570F-4A9B-8D69-199FDBA5723B")]
+    [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface INetworkConnection
+    {
+        void GetNetwork_NotUsed();
+        bool IsConnectedToInternet { [return: MarshalAs(UnmanagedType.VariantBool)] get; }
+        bool IsConnected { [return: MarshalAs(UnmanagedType.VariantBool)] get; }
+        int GetConnectivity();
+        Guid GetConnectionId();
+        Guid GetAdapterId();
+    }
+
+    [ComImport]
+    [Guid("DCB0000A-570F-4A9B-8D69-199FDBA5723B")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface INetworkConnectionCost
+    {
+        void GetCost(out uint cost);
+    }
+
+    [ComImport]
+    [Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B")]
+    private class NetworkListManagerCoClass
+    {
     }
 }

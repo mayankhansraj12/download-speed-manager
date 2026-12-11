@@ -27,6 +27,8 @@ reproduce it.
   the internet mark while the option is on, and cookies that can be read from the saved download list.
 - Checksums: a file shown as verified or intact that does not match the checksum it was compared with;
   a search for checksum files that sends a sign-in.
+- Several networks: a connection that leaves through a network the rules exclude (a VPN is on, the
+  network is metered and not allowed); bytes from a network that failed its check written to a file.
 
 ## How releases are protected
 

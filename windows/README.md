@@ -115,6 +115,7 @@ if needed. No local web server is involved.
 | Checks free disk space | A file that can't fit is refused before anything is downloaded; *New download* shows the free space; a running download stops cleanly when the disk fills up |
 | Survives bad connections | Silent connections are reconnected after 6 s; a connection that keeps failing hands its part back while the others carry on; servers that refuse extra connections (HTTP 429/503) get fewer, re-tested every 10 s |
 | Pause / resume, even after a restart or crash | Progress is kept in a `.part.dsm` file next to the download; ETag/Last-Modified guard against changed files, and Resume never discards progress without asking |
+| Several networks at once | With two separate ways to the internet (broadband and a phone on USB, Ethernet and Wi-Fi on two lines), a large download also uses the networks ticked in **Options → Networks**, and their speeds add up. Off until you turn it on. See [Several networks at once](#several-networks-at-once) |
 | Refresh address | A download whose link stopped working takes a new one, pasted or from the browser, and continues from what is on disk when it is the same file. See [When a link expires](#when-a-link-expires) |
 | Checksums | Give a download the checksum its website shows (*New download → Checksum*, **Downloads → Checksum…**, `--checksum`); the finished file is compared with it before it gets its name. Checksums servers publish are used by themselves. See [Checksums](#checksums) |
 | SHA-256 of any finished file | **Downloads → Checksum…**, **Check now**, **Copy**; Properties shows it once it is known |
@@ -219,6 +220,30 @@ for a fresh one by itself and carries on.
 
 The app must be running at the start time: turn on **Start Download Speed Manager when Windows starts**. A copy started
 with `DSM_DATA_DIR` never sleeps, hibernates or shuts down the PC and arms no wake timer; it says where it would have.
+
+## Several networks at once
+
+**Options → Networks** turns it on and lists the other networks of this PC, each with what it is good for: "internet
+access", "same router as Wi-Fi: no extra speed", "metered (mobile data)", "a virtual network of this PC", "no internet
+access (it may need a sign-in)". The line above the list names the network Windows sends downloads over; that stays as
+it is. Nothing is ticked until you tick it; turning the feature on ticks what can be used as it is.
+
+- **Which downloads**: those that can be resumed, have 16 MB or more to go and would still take ten seconds or more.
+  Each ticked network gets the download's own **Connections per download**, 64 connections in all at most.
+- **The check first**: the download's address is asked over the network, and its size, version and two samples of
+  what is already on disk (eight without a version) must match. Otherwise the network is not used for that download.
+- **Trouble on a network is its own**: it rests for 30 seconds, doubling to 5 minutes, and is looked at again when
+  Windows reports a change of network. It never pauses or fails the download. When the network Windows chose dies
+  under a running download, the other networks finish it.
+- **Metered networks** (phones, mobile modems, every network Windows calls metered) need **Use metered networks too**
+  and are never used while a speed limit is set. The status bar shows the mobile data used.
+- **No VPN is bypassed**: while Windows sends a download's server through a VPN, a virtual adapter or a proxy, no
+  other network is used for it. Extra networks connect over IPv4.
+- **What you see**: the list says "Downloading, 2 networks"; the progress window has a **Networks** row with each
+  network's speed or why it isn't used, and a **Network** column in its connection list; the status bar shows each
+  network's speed. A screen reader is told once when a download starts or stops using a network.
+- **Downloads → Use one network only** (also in the row's menu) keeps one download to the network Windows chooses,
+  for a site that ties a sign-in to one address. Properties says so.
 
 ## Checksums
 

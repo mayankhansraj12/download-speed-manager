@@ -183,6 +183,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a checksum and its result are read from the list leniently", ChecksumRecord),
     ("a finished file that matches its checksum is verified before it gets its name", VerifyMatches),
     ("a file that doesn't match is kept, finished, and marked", VerifyMismatch),
+    ("a check that is stopped leaves a finished download, not checked", VerifyStopped),
+    ("a file in use is tried again; one that can't be read is not checked", VerifyUnreadable),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5658,6 +5660,86 @@ static async Task VerifyMismatch()
         d.Expect(null);
         Check(d.Verify == VerifyState.None && d.Expected is null && d.Sha256 == Sha(body), "nothing expected: nothing to say, the hash stays");
     });
+}
+
+static async Task VerifyStopped()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(body);
+    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    FileHasher.AfterBlock = (_, _) =>
+    {
+        entered.TrySetResult();
+        Thread.Sleep(300); // four blocks: a pass of more than a second
+    };
+    try
+    {
+        await WithTemp(async dir =>
+        {
+            var d = Expecting(server.BaseUrl + "/file", dir, 4, Sha(body));
+            var run = d.StartAsync();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Check(d is { Status: DownloadStatus.Downloading, Verifying: true, IsRunning: true, KeepsAwake: true }, "being checked is part of the run");
+            Check(d.VerifyFraction is > 0 and < 1, $"progress: {d.VerifyFraction}");
+            var watch = Stopwatch.StartNew();
+            await d.PauseAsync();
+            await run;
+            Check(watch.Elapsed.TotalSeconds < 1, $"stopping the check took {watch.Elapsed.TotalSeconds:F1} s");
+            Check(d.Status == DownloadStatus.Completed, $"a stopped check leaves a finished download: {d.Status}");
+            Check(d.Verify == VerifyState.Unknown && d.VerifyNote!.Contains("stopped") && d.Sha256 is null, $"{d.Verify}: {d.VerifyNote}");
+            Check(Names(dir).SequenceEqual(["test file.bin"]), "files: " + string.Join(", ", Names(dir)));
+            FileHasher.AfterBlock = null;
+
+            // Delete during the check: as with the security check, the download is finished and its file stays.
+            entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            FileHasher.AfterBlock = (_, _) =>
+            {
+                entered.TrySetResult();
+                Thread.Sleep(300);
+            };
+            var second = Expecting(server.BaseUrl + "/file", dir, 4, Sha(body));
+            var secondRun = second.StartAsync();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            await second.CancelAsync();
+            await secondRun;
+            Check(second.Status == DownloadStatus.Completed && File.Exists(second.TargetPath), $"cancel during the check: {second.Status}");
+        });
+    }
+    finally { FileHasher.AfterBlock = null; }
+}
+
+static async Task VerifyUnreadable()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    var (tries, wait) = (FileHasher.OpenTries, FileHasher.OpenWait);
+    FileHasher.OpenWait = TimeSpan.FromMilliseconds(20);
+    try
+    {
+        await WithTemp(async dir =>
+        {
+            var opens = 0;
+            FileHasher.OpenFault = _ =>
+            {
+                if (Interlocked.Increment(ref opens) <= 3) throw new IOException("in use", unchecked((int)0x80070020));
+            };
+            var d = Expecting(server.BaseUrl + "/file", dir, 4, Sha(body));
+            await d.StartAsync();
+            Check(d.Verify == VerifyState.Verified && opens == 4, $"a file in use for a moment is tried again: {d.Verify} after {opens} tries");
+
+            FileHasher.OpenFault = _ => throw new IOException("in use", unchecked((int)0x80070020));
+            var held = Expecting(server.BaseUrl + "/file", dir, 4, Sha(body));
+            await held.StartAsync();
+            Check(held.Status == DownloadStatus.Completed && held.Error is null, $"a file that can't be read is still a finished download: {held.Status}");
+            Check(held.Verify == VerifyState.Unknown && held.VerifyNote!.Contains("Another program"), $"{held.Verify}: {held.VerifyNote}");
+            Check(Same(body, held.TargetPath!), "the file is there");
+        });
+    }
+    finally
+    {
+        FileHasher.OpenFault = null;
+        (FileHasher.OpenTries, FileHasher.OpenWait) = (tries, wait);
+    }
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

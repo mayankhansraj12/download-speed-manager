@@ -157,6 +157,14 @@ public sealed partial class DownloadItem
         var inline = Interlocked.Exchange(ref _inline, null);
         try
         {
+            if (Expected is null && ChecksumFiles.Enabled && FileName is { } name && ChecksumFiles.Worth(name))
+            {
+                Phase(verifying: true, looking: true);
+                var address = new Uri(Url);
+                var names = new[] { name, Http.FileNameFromUrl(address) };
+                if (await ChecksumFiles.FindAsync(address, names, Headers, ct) is { } found)
+                    Adopt(found.Sum, ChecksumFrom.File, found.Where.AbsoluteUri);
+            }
             if (Expected is not { } expected)
             {
                 if (inline is not null) Remember(inline); // hashed for free while it was written: kept for Properties

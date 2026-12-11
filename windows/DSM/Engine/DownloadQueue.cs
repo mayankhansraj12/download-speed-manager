@@ -240,6 +240,7 @@ public sealed class DownloadQueue
         ApplyLimit();
         Http.PreferIPv4 = Settings.PreferIPv4;
         MarkOfTheWeb.Enabled = Settings.MarkDownloads && !MarkOfTheWeb.HeldOff;
+        ChecksumFiles.Enabled = Settings.FindChecksums && !ChecksumFiles.HeldOff;
         Pump();
         RefreshKeepAwake();
     }

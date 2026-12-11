@@ -12,6 +12,7 @@ public sealed class AppSettings
     public long GlobalSpeedLimit { get; set; } // bytes per second, 0 = unlimited
     public bool PreferIPv4 { get; set; } = true;
     public bool MarkDownloads { get; set; } = true; // Mark of the Web on finished files
+    public bool FindChecksums { get; set; } = true; // look for a checksum published next to a program, archive or disc image
     public bool MonitorClipboard { get; set; } = true;
     public bool LaunchOnStartup { get; set; }
     public bool ShowProgressWindow { get; set; } = true;

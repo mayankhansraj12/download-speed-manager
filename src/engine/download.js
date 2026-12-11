@@ -170,6 +170,9 @@ export class Download extends EventEmitter {
   #epoch = 0; // counts start(), cancel() and startOver(): a check of a new address applies only if none came since
   #rebinding = false; // a new address is being checked
   #startOver = false; // the next run ignores the progress on disk
+  #retarget = null; // the question to the download's own address after its redirect target refused (#freshTarget)
+  #retargetFor = null; // the target that question was about
+  #retargetAt = 0;
 
   constructor(options = {}, { globalThrottle = null, tuning = {} } = {}) {
     super();
@@ -587,6 +590,7 @@ export class Download extends EventEmitter {
     this.#limit = this.connections;
     this.#connSpeed = 0;
     this.#changeCheck = null;
+    this.#retarget = null;
     this.#lastProgressAt = Date.now(); // the quiet-limit clock starts with the transfer
     this.#gate = null;
     let fatal = null;
@@ -656,6 +660,7 @@ export class Download extends EventEmitter {
                 this.#limit = this.connections;
                 this.#lastCappedAt = this.#lastProgressAt = Date.now();
                 this.#changeCheck = null;
+                this.#retarget = null;
                 receivedAtGateEnd = this.received;
               },
               (err) => {
@@ -696,8 +701,9 @@ export class Download extends EventEmitter {
     while (!isDone(seg)) {
       if (this.#gate) return; // the download waits: the range goes back to the pool
       const before = seg.received;
+      const target = this.finalUrl; // the redirect target this attempt asks, if any: a refusal is a question about it
       try {
-        await this.#fetchRange(seg, fh, signal);
+        await this.#fetchRange(seg, fh, signal, target);
         if (seg.received === before && !isDone(seg)) throw fail("Server closed the connection without data", true);
       } catch (err) {
         if (signal.aborted) throw err;
@@ -722,6 +728,9 @@ export class Download extends EventEmitter {
           this.#handBack(); // the server caps connections per client; not a failure of this range
           return;
         }
+        // The redirect target refuses: its signature may have run out, and the download's own address may hand out a fresh one.
+        if (err instanceof HttpError && (await this.#freshTarget(target, signal))) continue;
+        if (signal.aborted) throw err;
         const transport = isTransport(err);
         const reason = !transport ? null : isNoRoute(err) ? "network" : "server";
         if (reason === "network" && Date.now() - this.#lastProgressAt > this.tuning.netQuietMs) {
@@ -754,7 +763,7 @@ export class Download extends EventEmitter {
     }
   }
 
-  async #fetchRange(seg, fh, downloadSignal) {
+  async #fetchRange(seg, fh, downloadSignal, target) {
     const attempt = new AbortController(); // aborted by the stall detector or a full takeover
     seg.attempt = attempt;
     seg.attemptStart = Date.now();
@@ -766,7 +775,7 @@ export class Download extends EventEmitter {
     let res;
     try {
       // The redirect target is asked directly: the sign-in stays with the site the download was added for.
-      res = await request(this.finalUrl ?? this.url, { headers, signal, credentialOrigin: new URL(this.url).origin });
+      res = await request(target ?? this.url, { headers, signal, credentialOrigin: new URL(this.url).origin });
     } catch (err) {
       seg.attempt = null;
       throw err;
@@ -1098,6 +1107,33 @@ export class Download extends EventEmitter {
       );
     }
     return this.#changeCheck;
+  }
+
+  /**
+   * A redirect target answered a range with an HTTP error: its signature may have run out. Ask the download's own address
+   * again. True when it now points somewhere else for the same file (finalUrl is replaced), or another connection found
+   * that already. One question answers a burst, at most one per recoverMs, and none about a target that just arrived.
+   */
+  #freshTarget(used, signal) {
+    if (!used || used === new URL(this.url).href) return Promise.resolve(false); // no redirect: nothing to ask again
+    if (this.finalUrl !== used) return Promise.resolve(true); // already replaced: try the new one
+    const now = Date.now();
+    if (this.#retarget && now - this.#retargetAt <= this.tuning.recoverMs) {
+      return this.#retargetFor === used ? this.#retarget : Promise.resolve(false);
+    }
+    this.#retargetAt = now;
+    this.#retargetFor = used;
+    const expect = { size: this.size, etag: this.etag, lastModified: this.lastModified };
+    this.#retarget = probe(this.url, { headers: this.headers, signal }).then(
+      (info) => {
+        if (info.finalUrl === used || !continues(expect, info)) return false;
+        if (this.finalUrl === used) this.finalUrl = info.finalUrl;
+        for (const seg of this.segments) seg.failures = 0; // refusals by the old target say nothing about the new one
+        return true;
+      },
+      () => false, // can't tell: the usual rules count the failure
+    );
+    return this.#retarget;
   }
 
   /** End this worker and put its range back in the pool, running with one connection fewer for now. */

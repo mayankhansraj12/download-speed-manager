@@ -858,3 +858,45 @@ test("a resume that gets a web page keeps the partial file", async () => {
     await srv.close();
   }
 });
+
+test("a download that can't fit is refused before it starts", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body);
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, { tuning: { ...TUNED.tuning, freeBytes: () => 1 * MB } });
+      await d.start();
+      assert.equal(d.status, "error");
+      assert.match(d.error, /Not enough free space/);
+      assert.equal(srv.stats.requests, 1, "only the first request");
+      assert.deepEqual(await readdir(dir), []);
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a full disk stops the download at once", async () => {
+  const body = randomBytes(16 * MB);
+  const srv = await serve(body);
+  try {
+    await withTemp(async (dir) => {
+      let d = null;
+      let firstFailure = 0;
+      const writeFault = () => {
+        if (d.received <= 3 * MB) return null;
+        firstFailure ||= Date.now();
+        return Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+      };
+      d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, { tuning: { writeFault } }); // default timings
+      await d.start();
+      assert.equal(d.status, "error");
+      assert.match(d.error, /disk is full/);
+      assert.ok(firstFailure && Date.now() - firstFailure < 2000, `stopped ${Date.now() - firstFailure} ms after the first failed write`);
+      assert.ok(srv.stats.requests <= 5, `${srv.stats.requests} requests`);
+      assert.ok((await readdir(dir)).includes("test file.bin.part.dsm"), "the progress file is kept");
+    });
+  } finally {
+    await srv.close();
+  }
+});

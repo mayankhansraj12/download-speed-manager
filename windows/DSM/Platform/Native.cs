@@ -24,6 +24,76 @@ internal static partial class Native
     private static partial bool GetVolumeInformationW(string root, nint name, uint nameSize, out uint serial,
         out uint maxComponent, out uint flags, nint fileSystem, uint fileSystemSize);
 
+    // Power requests (KeepAwake): "system required" only, never the display.
+    internal const uint PowerRequestContextVersion = 0;
+    internal const uint PowerRequestContextSimpleString = 0x1;
+    internal const int SystemExecutionState = 16; // CallNtPowerInformation: read by the one test that uses the real request
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct REASON_CONTEXT // the union, laid out as its larger member
+    {
+        public uint Version;
+        public uint Flags;
+        public nint SimpleReasonString;
+        public uint LocalizedReasonId;
+        public uint ReasonStringCount;
+        public nint ReasonStrings;
+    }
+
+    internal enum POWER_REQUEST_TYPE
+    {
+        PowerRequestDisplayRequired = 0,
+        PowerRequestSystemRequired = 1,
+        PowerRequestAwayModeRequired = 2,
+        PowerRequestExecutionRequired = 3,
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SYSTEM_POWER_STATUS
+    {
+        public byte ACLineStatus;     // 0 battery, 1 mains, 255 unknown
+        public byte BatteryFlag;
+        public byte BatteryLifePercent;
+        public byte SystemStatusFlag; // 1 = battery saver on
+        public uint BatteryLifeTime;
+        public uint BatteryFullLifeTime;
+    }
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    internal static partial SafeFileHandle PowerCreateRequest(in REASON_CONTEXT context);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool PowerSetRequest(SafeFileHandle powerRequest, POWER_REQUEST_TYPE requestType);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool PowerClearRequest(SafeFileHandle powerRequest, POWER_REQUEST_TYPE requestType);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
+
+    [LibraryImport("powrprof.dll")]
+    internal static partial uint CallNtPowerInformation(int informationLevel, nint inputBuffer, uint inputBufferLength,
+        out uint outputBuffer, uint outputBufferLength);
+
+    // Free space and volumes (DiskSpace). GetVolumeInformation here returns the file system name; the declaration above answers stream support.
+    [LibraryImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetDiskFreeSpaceEx(string directoryName, out ulong freeBytesAvailableToCaller,
+        out ulong totalNumberOfBytes, out ulong totalNumberOfFreeBytes);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetVolumePathNameW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetVolumePathName(string fileName, [Out] char[] volumePathName, uint bufferLength);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetVolumeInformationW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool GetVolumeInformation(string rootPathName, [Out] char[]? volumeNameBuffer, uint volumeNameSize,
+        out uint volumeSerialNumber, out uint maximumComponentLength, out uint fileSystemFlags,
+        [Out] char[] fileSystemNameBuffer, uint fileSystemNameSize);
+
     [LibraryImport("shell32.dll")]
     private static partial int SHGetKnownFolderPath(in Guid id, uint flags, nint token, out nint path);
 

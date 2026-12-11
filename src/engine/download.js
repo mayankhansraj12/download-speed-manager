@@ -2,7 +2,9 @@
 import { EventEmitter, setMaxListeners } from "node:events";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import * as fsp from "node:fs/promises"; // a namespace import: a Node without statfs must still load this module
 import { join } from "node:path";
+import { formatBytes } from "../../public/format.js";
 import {
   HttpError, RangeReplyError, checkRange, describe, fitToDir, isNoRoute, isRetryable, isTransport, nameRisk, probe, request,
   sameValidators, sanitizeFileName,
@@ -37,6 +39,9 @@ export const WEB_PAGE_INSTEAD =
 const MIN_HELPER_SPEED = 32 * 1024;
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 const exists = (path) => stat(path).then(() => true, () => false);
+/** The space a file really holds on disk; `fallback` when the file system doesn't say. */
+const allocatedBytes = (path, fallback) =>
+  stat(path).then((s) => (Number.isFinite(s.blocks) ? s.blocks * 512 : fallback), () => fallback);
 const fail = (message, retryable) => Object.assign(new Error(message), { retryable });
 const SECRET_HEADERS = ["cookie", "authorization"];
 /** The rule Resume uses (#loadSegments), plus "ranges are still supported". */
@@ -217,9 +222,18 @@ export class Download extends EventEmitter {
       await mkdir(this.dir, { recursive: true });
 
       let fh;
-      let segments = null;
+      let segments = this.fileName && this.resumable ? await this.#loadSegments() : null;
+      if (this.size !== null) {
+        // Before a name is claimed or a byte of the body is requested: will it fit? A resumed .part already holds space:
+        // all of it on Windows (truncate allocates the whole file), about what was received where it is sparse.
+        const held = segments ? await allocatedBytes(this.partPath, receivedBytes(segments)) : 0;
+        const needed = this.size - held;
+        const free = needed > 0 ? await this.#freeBytes() : null;
+        if (free !== null && free < needed) {
+          throw fail(`Not enough free space in ${this.dir}: this download needs ${formatBytes(needed)} and ${formatBytes(free)} is free. Free up space, then resume.`, false);
+        }
+      }
       if (this.fileName) {
-        segments = this.resumable ? await this.#loadSegments() : null;
         fh = await open(this.partPath, segments ? "r+" : "w+");
       } else {
         ({ name: this.fileName, fh } = await claimName(this.dir, fitToDir(this.dir, this.suggestedName ?? info.fileName)));
@@ -228,7 +242,8 @@ export class Download extends EventEmitter {
       try {
         if (this.resumable) {
           if (!segments) {
-            await fh.truncate(this.size); // pre-allocate; every segment writes at its own offset
+            // Pre-allocate; every segment writes at its own offset. A full disk shows here at once.
+            await fh.truncate(this.size).catch((err) => { throw Object.assign(err, { retryable: false, storage: true }); });
             segments = planSegments(this.size, this.connections);
           }
           this.segments = segments;
@@ -457,7 +472,7 @@ export class Download extends EventEmitter {
         const piece = chunk.length > allowed ? chunk.subarray(0, allowed) : chunk;
         seg.inflight = piece.length;
         try {
-          await fh.write(piece, 0, piece.length, pos);
+          await this.#write(fh, piece, pos);
         } finally {
           seg.inflight = 0;
         }
@@ -492,7 +507,7 @@ export class Download extends EventEmitter {
           for await (const chunk of res) {
             await this.limiter.take(chunk.length, signal);
             if (this.globalThrottle) await this.globalThrottle.take(chunk.length, signal);
-            await fh.write(chunk, 0, chunk.length, this.received);
+            await this.#write(fh, chunk, this.received);
             this.received += chunk.length;
             this.#windowBytes += chunk.length;
           }
@@ -516,6 +531,29 @@ export class Download extends EventEmitter {
         if (++failures > MAX_RETRIES) throw err;
         await sleep(this.#backoff(failures), signal);
       }
+    }
+  }
+
+  /** Write to the .part. A failure is the disk's, not the network's: never retried, and it ends the download at once. */
+  async #write(fh, data, position) {
+    try {
+      const injected = this.tuning.writeFault?.(position);
+      if (injected) throw injected;
+      await fh.write(data, 0, data.length, position);
+    } catch (err) {
+      throw Object.assign(err, { retryable: false, storage: true });
+    }
+  }
+
+  /** Free bytes where this download is saved, or null when that can't be told. */
+  async #freeBytes() {
+    try {
+      if (this.tuning.freeBytes) return (await this.tuning.freeBytes(this.dir)) ?? null;
+      const { bavail, bsize } = await fsp.statfs(this.dir);
+      const free = Number(bavail) * Number(bsize);
+      return Number.isFinite(free) ? free : null;
+    } catch {
+      return null; // ENOENT, UNKNOWN on odd network paths, or no statfs at all: unknown, go on
     }
   }
 

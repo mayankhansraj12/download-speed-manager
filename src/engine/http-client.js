@@ -114,6 +114,10 @@ export function describe(err) {
     case "ECONNABORTED":
     case "EPIPE":
       return "The connection was closed before the download finished.";
+    case "ENOSPC":
+      return "The disk is full. Free up space, then resume.";
+    case "EDQUOT":
+      return "Your storage quota is used up. Free up space, then resume.";
     default:
       return err?.message ?? String(err);
   }

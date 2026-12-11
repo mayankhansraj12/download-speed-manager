@@ -1,4 +1,5 @@
 using Dsm.Engine;
+using Dsm.Platform;
 
 namespace Dsm.Ui;
 
@@ -13,10 +14,14 @@ internal sealed class AddDownloadForm : Form
     private readonly ComboBox _category = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly NumericUpDown _connections = new() { Minimum = 1, Maximum = 32, Width = 60 };
     private readonly Label _info = UiKit.Caption("", muted: true);
+    private readonly Label _space = UiKit.Caption("", muted: true);    // "Not enough free space" under the link's details
     private readonly Label _nameNote = UiKit.Caption("", muted: true); // "This file is a program" under the name
     private readonly PictureBox _icon = new() { SizeMode = PictureBoxSizeMode.CenterImage };
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 600 };
+    private readonly System.Windows.Forms.Timer _folderDebounce = new() { Interval = 600 };
     private CancellationTokenSource? _probe;
+    private (string Text, Color Color, long? Size)? _checked; // what the last successful link check found
+    private int _spaceAsked;
     private bool _nameEdited;
     private bool _folderEdited;
     private bool _updating;
@@ -32,6 +37,9 @@ internal sealed class AddDownloadForm : Form
         _url.Width = width;
         _name.Width = width;
         _info.MaximumSize = new Size(width, 0); // a long error wraps instead of widening the dialog
+        _space.MaximumSize = new Size(width, 0);
+        _space.ForeColor = Theme.DangerText;
+        _space.Visible = false;
         _nameNote.MaximumSize = new Size(width, 0);
         _nameNote.Visible = false;
         _folder.Width = width - LogicalToDeviceUnits(100);
@@ -45,8 +53,10 @@ internal sealed class AddDownloadForm : Form
         grid.SetRowSpan(_icon, 2);
         grid.Controls.Add(_url, 1, 0);
         grid.SetColumnSpan(_url, 2);
-        grid.Controls.Add(_info, 1, 1);
-        grid.SetColumnSpan(_info, 2);
+        var details = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
+        details.Controls.AddRange([_info, _space]);
+        grid.Controls.Add(details, 1, 1);
+        grid.SetColumnSpan(details, 2);
         grid.Controls.Add(UiKit.Caption("File name"), 0, 2);
         grid.Controls.Add(_name, 1, 2);
         grid.SetColumnSpan(_name, 2);
@@ -82,6 +92,8 @@ internal sealed class AddDownloadForm : Form
         _name.TextChanged += (_, _) => { if (!_updating) _nameEdited = true; };
         _name.TextChanged += (_, _) => ShowNameNote(); // also for names the link check fills in
         _folder.TextChanged += (_, _) => { if (!_updating) _folderEdited = true; };
+        _folder.TextChanged += (_, _) => { _folderDebounce.Stop(); _folderDebounce.Start(); }; // the free space follows the folder
+        _folderDebounce.Tick += (_, _) => { _folderDebounce.Stop(); _ = ShowSpaceAsync(); };
         _category.SelectedIndexChanged += (_, _) => { if (!_folderEdited) SetFolder(_settings.FolderFor((string)_category.SelectedItem!)); };
         _debounce.Tick += (_, _) => { _debounce.Stop(); _ = CheckLinkAsync(); };
         Shown += (_, _) =>
@@ -92,7 +104,12 @@ internal sealed class AddDownloadForm : Form
             (_url.Text.Length == 0 ? _url : (Control)_name).Focus();
             _ = CheckLinkAsync();
         };
-        FormClosed += (_, _) => _probe?.Cancel();
+        FormClosed += (_, _) =>
+        {
+            _probe?.Cancel();
+            _debounce.Dispose();
+            _folderDebounce.Dispose();
+        };
     }
 
     /// <summary>The request to add, set when the user presses Start download or Download later.</summary>
@@ -101,6 +118,8 @@ internal sealed class AddDownloadForm : Form
     private async Task CheckLinkAsync()
     {
         _probe?.Cancel();
+        _checked = null;
+        _space.Visible = false;
         if (Shell.AsHttpUrl(_url.Text) is not { } url)
         {
             if (_url.Text.Trim().Length == 0) ShowInfo("Paste a download link (http or https).", Theme.Muted);
@@ -116,8 +135,11 @@ internal sealed class AddDownloadForm : Form
             if (!_nameEdited) SetName(result.FileName);
             SelectCategory(Categories.For(_name.Text));
             var size = result.Size is long s ? Format.Bytes(s) : "Unknown size";
-            if (result.Resumable) ShowInfo($"{size}  ·  resume supported", Theme.SuccessText);
-            else ShowInfo($"{size}  ·  this server can't resume (one connection)", Theme.WarningText);
+            _checked = result.Resumable
+                ? ($"{size}  ·  resume supported", Theme.SuccessText, result.Size)
+                : ($"{size}  ·  this server can't resume (one connection)", Theme.WarningText, result.Size);
+            ShowInfo(_checked.Value.Text, _checked.Value.Color);
+            await ShowSpaceAsync();
         }
         catch (Exception ex)
         {
@@ -125,6 +147,36 @@ internal sealed class AddDownloadForm : Form
             ShowInfo(ex is OperationCanceledException ? "The server didn't answer in time." : $"Couldn't check the link: {Http.Describe(ex)}",
                 Theme.DangerText);
         }
+    }
+
+    /// <summary>Add the free space of the chosen folder's drive to the link's details, and say so when the file won't fit.
+    /// Asked on a pool thread: a network drive that doesn't answer must not freeze the window. Nothing is blocked here;
+    /// the download itself refuses to start if the space is still missing then.</summary>
+    private async Task ShowSpaceAsync()
+    {
+        var asked = ++_spaceAsked;
+        if (_checked is not { } found) return;
+        var folder = _folder.Text.Trim();
+        if (folder.Length == 0)
+        {
+            ShowInfo(found.Text, found.Color);
+            _space.Visible = false;
+            return;
+        }
+        (long? Free, string Volume) answer;
+        try { answer = await Task.Run(() => (DiskSpace.Free(folder), DiskSpace.Volume(folder))); }
+        catch (Exception) { return; } // nothing to add: the link's details stay as they are
+        if (IsDisposed || asked != _spaceAsked || _checked != found) return; // a newer question, a new link, or the window closed
+        if (answer.Free is not long free)
+        {
+            ShowInfo(found.Text, found.Color);
+            _space.Visible = false;
+            return;
+        }
+        ShowInfo($"{found.Text}  ·  {Format.Bytes(free)} free on {answer.Volume}", found.Color);
+        var tooBig = found.Size is long size && size > free;
+        _space.Text = tooBig ? $"Not enough free space on {answer.Volume} for this file." : "";
+        _space.Visible = tooBig;
     }
 
     /// <summary>Status line under the address: green fine, yellow limitation, red problem, grey neutral.</summary>

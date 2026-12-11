@@ -28,6 +28,11 @@ MarkOfTheWeb.Enabled = false;
 MarkOfTheWeb.HeldOff = true;
 // Not the real network: a laptop on a plane must give the same results. Tests that need another state use WithNetwork.
 NetworkWatch.Override = () => NetState.Online;
+// "Unknown" free space: a nearly full temp drive must not fail a download test. Disk tests set their own and put this back.
+Func<string, long?> unknownSpace = _ => null;
+DiskSpace.FreeOverride = unknownSpace;
+// No test takes a real power request by accident; KeepAwakeWithWindows asks Windows on purpose and puts this back.
+KeepAwake.Apply = _ => true;
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -93,6 +98,15 @@ var tests = new (string Name, Func<Task> Run)[]
     ("cancel while waiting ends the run at once", CancelWhileWaiting),
     ("a download started offline waits for the network", StartsOffline),
     ("the first request rides out hiccups; a dead name or a refusal fails", StartHiccups),
+    ("disk space rules, messages and the real API", DiskSpaceRules),
+    ("a download that can't fit is refused before it starts", DiskFullBeforeStart),
+    ("a disk that fills while downloading stops the download", DiskFillsWhileDownloading),
+    ("a failing write stops the download at once", WriteFailureStopsAtOnce),
+    ("two downloads share the free space", TwoDownloadsShareTheSpace),
+    ("a download of unknown size is watched for space", UnknownSizeIsWatched),
+    ("keep-awake rules", KeepAwakeRules),
+    ("keep-awake follows the downloads", KeepAwakeFollowsDownloads),
+    ("keep-awake with the real Windows request", KeepAwakeWithWindows),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -2062,6 +2076,373 @@ static async Task StressStops()
             if (cancel) Check(Names(dir).Length == 0, $"round {i}: files " + string.Join(", ", Names(dir)));
             NetworkBack(server, set);
         }));
+    }
+}
+
+/// <summary>Run with a fake free space for every folder; the pinned "unknown" and any write fault are put back afterwards.</summary>
+static async Task WithSpace(Func<string, long?>? free, Func<Task> run)
+{
+    var previous = DiskSpace.FreeOverride;
+    DiskSpace.FreeOverride = free;
+    try { await run(); }
+    finally
+    {
+        DiskSpace.FreeOverride = previous;
+        DownloadItem.WriteFault = null;
+    }
+}
+
+static async Task DiskSpaceRules()
+{
+    const long Reserve = 10 * MB;
+    Check(DiskSpace.Explain(@"D:\", "NTFS", 100 * MB + Reserve, 100 * MB, 100 * MB, 0, Reserve) is null, "exactly enough");
+    var shortBy = DiskSpace.Explain(@"D:\", "NTFS", 100 * MB + Reserve - 1, 100 * MB, 100 * MB, 0, Reserve);
+    Check(shortBy?.StartsWith(@"Not enough free space on D:\") == true && shortBy.Contains("100 MB"), "one byte short: " + shortBy);
+    Check(DiskSpace.Explain(@"D:\", "NTFS", null, 100 * MB, 100 * MB, 0, Reserve) is null, "unknown free space never blocks");
+    Check(DiskSpace.Explain(@"D:\", "NTFS", 1 * MB, 100 * MB, 0, 0, Reserve) is null, "nothing more to write");
+    Check(DiskSpace.Explain(@"D:\", "NTFS", 1 * MB, null, 0, 0, Reserve)?.Contains("almost full") == true, "an unknown size on a drive inside its margin");
+    Check(DiskSpace.Explain(@"D:\", "NTFS", 1 * MB + Reserve, null, 0, 0, Reserve) is null, "an unknown size with room");
+    Check(DiskSpace.Explain(@"D:\", "NTFS", 300 * MB + Reserve, 100 * MB, 100 * MB, 250 * MB, Reserve) is not null, "what others still have to write counts");
+    const long FiveGiB = 5L * 1024 * MB;
+    Check(DiskSpace.Explain(@"E:\", "FAT32", null, FiveGiB, FiveGiB, 0, Reserve)?.Contains("FAT32") == true, "FAT32 can't hold 5 GB");
+    Check(DiskSpace.Explain(@"E:\", "exFAT", null, FiveGiB, FiveGiB, 0, Reserve) is null && DiskSpace.Explain(@"E:\", "NTFS", null, FiveGiB, FiveGiB, 0, Reserve) is null, "exFAT and NTFS can");
+
+    var temp = Path.GetTempPath();
+    Check(DiskSpace.Promised(temp, new object()) == 0, "something is still promised after the earlier tests");
+    var owner = new object();
+    var promise = DiskSpace.Announce(temp, owner, () => 5 * MB);
+    Check(DiskSpace.Promised(temp, new object()) == 5 * MB, "another download's promise counts");
+    Check(DiskSpace.Promised(temp, owner) == 0, "a download's own promise doesn't");
+    var otherVolume = DiskSpace.Volume(temp).StartsWith("Q:", StringComparison.OrdinalIgnoreCase) ? @"R:\x" : @"Q:\x";
+    Check(DiskSpace.Promised(otherVolume, new object()) == 0, "a promise on another drive doesn't count");
+    promise.Dispose();
+    promise.Dispose();
+    Check(DiskSpace.Promised(temp, new object()) == 0, "a released promise still counts");
+
+    Check(DiskSpace.WriteFailed(new IOException("full", unchecked((int)0x80070070)), temp).Message.Contains("is full"), "disk full");
+    Check(DiskSpace.WriteFailed(new IOException("full", unchecked((int)0x80070027)), temp).Message.Contains("is full"), "handle disk full");
+    Check(DiskSpace.WriteFailed(new IOException("quota", unchecked((int)0x8007050F)), temp).Message.Contains("quota"), "quota");
+    Check(DiskSpace.WriteFailed(new IOException("other"), temp).Message.StartsWith("Couldn't write to"), "anything else");
+    Check(!Http.IsRetryable(new StorageError("x")), "a disk problem is not retried");
+
+    // The real Windows calls.
+    await WithSpace(null, () => // null: the real Windows calls
+    {
+        var free = DiskSpace.Free(temp);
+        Check(free > 0, $"free space of the temp folder: {free}");
+        var notYet = DiskSpace.Free(Path.Combine(temp, "dsm-test-" + Guid.NewGuid().ToString("N"), "deeper"));
+        Check(notYet is long n && Math.Abs(n - free!.Value) < 256L * MB, $"a folder that doesn't exist yet: {notYet} vs {free}");
+        var watch = Stopwatch.StartNew();
+        Check(DiskSpace.Free(@"\\127.0.0.1\no-such-share-xyz\x") is null, "a share that doesn't exist");
+        Check(watch.Elapsed.TotalSeconds < 2, $"the missing share took {watch.Elapsed.TotalSeconds:F1} s");
+        Check(DiskSpace.Volume(temp).EndsWith('\\'), DiskSpace.Volume(temp));
+        Check(!string.IsNullOrEmpty(DiskSpace.FileSystem(temp)), "the temp folder's file system");
+        return Task.CompletedTask;
+    });
+}
+
+static async Task DiskFullBeforeStart()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body);
+    await WithSpace(_ => 1 * MB, () => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error?.Contains("Not enough free space") == true && d.Error.Contains("8.00 MB"), $"{d.Status}: {d.Error}");
+        Check(server.Requests == 1 && server.BytesServed <= 1, $"{server.Requests} requests, {server.BytesServed} bytes");
+        Check(Names(dir).Length == 0, "files: " + string.Join(", ", Names(dir)));
+
+        DiskSpace.FreeOverride = _ => null;
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+    }));
+}
+
+static async Task DiskFillsWhileDownloading()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 100 };
+    DownloadItem? d = null;
+    await WithSpace(_ => d is { Received: > 2 * MB } ? 1 * MB : 1024L * MB, () => WithTemp(async dir =>
+    {
+        d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        d.DiskCheckMs = 200;
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received > 2 * MB, "the first 2 MB", seconds: 30);
+        var watch = Stopwatch.StartNew();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(d.Status == DownloadStatus.Error && d.Error?.Contains("Not enough free space") == true, $"{d.Status}: {d.Error}");
+        Check(watch.Elapsed.TotalSeconds < 3, $"stopped {watch.Elapsed.TotalSeconds:F1} s after the space ran out");
+        Check(File.Exists(Path.Combine(dir, "test file.bin.part")) && File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the partial files are kept");
+        Check(server.BytesServed < 6 * MB, $"{server.BytesServed} bytes served");
+
+        DiskSpace.FreeOverride = _ => null;
+        var servedBefore = server.BytesServed;
+        var again = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName));
+        await again.StartAsync();
+        Check(again.Status == DownloadStatus.Completed, again.Error);
+        Check(Same(body, again.TargetPath!), "content differs");
+        Check(server.BytesServed - servedBefore < body.Length, "resume downloaded everything again");
+    }));
+}
+
+static async Task WriteFailureStopsAtOnce()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body);
+    await WithSpace(_ => null, () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4); // real timings: in 1.2.1 this took 121 s
+        var statuses = Record(d);
+        var firstFailure = new Stopwatch();
+        DownloadItem.WriteFault = (item, _) =>
+        {
+            if (item != d || item.Received <= 3 * MB) return null;
+            lock (firstFailure) if (!firstFailure.IsRunning) firstFailure.Start();
+            return new IOException("There is not enough space on the disk.", unchecked((int)0x80070070));
+        };
+        await d.StartAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Error && d.Error?.Contains("is full") == true, $"{d.Status}: {d.Error}");
+        Check(firstFailure.IsRunning && firstFailure.Elapsed.TotalSeconds < 2, $"stopped {firstFailure.Elapsed.TotalSeconds:F1} s after the first failed write");
+        Check(server.Requests <= 5, $"{server.Requests} requests");
+        lock (statuses) Check(statuses.Count(s => s == DownloadStatus.Error) == 1, "statuses: " + string.Join(", ", statuses));
+        Check(File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the progress file is missing");
+    }));
+}
+
+static async Task TwoDownloadsShareTheSpace()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithTemp(async dir =>
+    {
+        var room = 8 * MB + DiskSpace.Reserve(dir) + 1 * MB; // enough for one of them
+        await WithSpace(_ => room, async () =>
+        {
+            var first = Tuned(New(server.BaseUrl + "/file?n=1", dir, 4, fileName: null));
+            var run = first.StartAsync();
+            await WaitUntil(() => first.Status == DownloadStatus.Downloading, "the first download");
+            var second = Tuned(new DownloadItem(new DownloadRecord { Url = server.BaseUrl + "/file?n=2", Folder = dir, Connections = 4, SuggestedName = "second.bin" }));
+            await second.StartAsync();
+            Check(second.Status == DownloadStatus.Error && second.Error?.Contains("Not enough free space") == true, $"second: {second.Status}: {second.Error}");
+            Check(server.Log.Count(r => r.Path.Contains("n=2")) == 1, "the second download asked for more than its first request");
+            await run;
+            Check(first.Status == DownloadStatus.Completed, "first: " + first.Error);
+
+            for (var round = 0; round < 20; round++)
+            {
+                var a = Tuned(new DownloadItem(new DownloadRecord { Url = server.BaseUrl + $"/file?a={round}", Folder = dir, Connections = 2, SuggestedName = $"a{round}.bin" }));
+                var b = Tuned(new DownloadItem(new DownloadRecord { Url = server.BaseUrl + $"/file?b={round}", Folder = dir, Connections = 2, SuggestedName = $"b{round}.bin" }));
+                var runs = new[] { a.StartAsync(), b.StartAsync() };
+                await WaitUntil(() => a.Status is DownloadStatus.Downloading or DownloadStatus.Error && b.Status is DownloadStatus.Downloading or DownloadStatus.Error,
+                    $"round {round}: both decided");
+                var admitted = new[] { a, b }.Count(x => x.Status == DownloadStatus.Downloading);
+                Check(admitted == 1, $"round {round}: {admitted} admitted ({a.Error ?? "-"} / {b.Error ?? "-"})");
+                await Task.WhenAll(a.CancelAsync(), b.CancelAsync());
+                await Task.WhenAll(runs);
+            }
+        });
+    });
+}
+
+static async Task UnknownSizeIsWatched()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithSpace(_ => 1024L * MB, () => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/nolength", dir, 4));
+        d.DiskCheckMs = 200;
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && d.Size == body.Length, $"{d.Status}, size {d.Size}: {d.Error}");
+        Check(Same(body, d.TargetPath!), "content differs");
+    }));
+    DownloadItem? watched = null;
+    await WithSpace(_ => watched is { Received: > 2 * MB } ? 1 * MB : 1024L * MB, () => WithTemp(async dir =>
+    {
+        watched = Tuned(New(server.BaseUrl + "/nolength", dir, 4));
+        watched.DiskCheckMs = 200;
+        var run = watched.StartAsync();
+        await WaitUntil(() => watched.Received > 2 * MB, "the first 2 MB");
+        var watch = Stopwatch.StartNew();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(watched.Status == DownloadStatus.Error && watched.Error?.Contains("almost full") == true, $"{watched.Status}: {watched.Error}");
+        Check(watch.Elapsed.TotalSeconds < 3, $"stopped {watch.Elapsed.TotalSeconds:F1} s after the space ran out");
+    }));
+}
+
+static async Task KeepAwakeRules()
+{
+    Check(KeepAwake.Wanted(true, true, false, false), "enabled and busy on mains");
+    Check(!KeepAwake.Wanted(false, true, false, false), "turned off");
+    Check(!KeepAwake.Wanted(true, false, false, false), "nothing busy");
+    Check(KeepAwake.Wanted(true, true, true, false), "on battery without battery saver");
+    Check(!KeepAwake.Wanted(true, true, true, true), "on battery with battery saver");
+    Check(KeepAwake.Wanted(true, true, false, true), "battery saver on mains");
+
+    // A real download: busy while it runs, not after waiting longer than the grace, not when stopped.
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using (var server = new RangeServer(body) { DelayFor = _ => 25 })
+    {
+        await WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 2));
+            Check(!d.KeepsAwake, "a download that hasn't started");
+            var run = d.StartAsync();
+            await WaitUntil(() => d.Status == DownloadStatus.Downloading, "downloading");
+            Check(d.KeepsAwake, "a running download");
+            await run;
+            Check(!d.KeepsAwake, "a finished download");
+        });
+    }
+    var grace = DownloadItem.AwakeGrace;
+    DownloadItem.AwakeGrace = TimeSpan.FromMilliseconds(200);
+    try
+    {
+        using var unreachable = new RangeServer(body);
+        await WithNetwork(set => WithTemp(async dir =>
+        {
+            set(NetState.Offline);
+            Http.ConnectFault = _ => SocketError.NetworkUnreachable;
+            var d = Tuned(New(unreachable.BaseUrl + "/file", dir, 2));
+            var run = d.StartAsync();
+            await WaitUntil(() => d.Waiting == WaitReason.Network, "waiting for the network");
+            Check(d.KeepsAwake, "just started waiting");
+            await Task.Delay(400);
+            Check(!d.KeepsAwake, "waiting longer than the grace");
+            await d.PauseAsync();
+            await run;
+            Check(!d.KeepsAwake, "paused");
+        }));
+    }
+    finally
+    {
+        DownloadItem.AwakeGrace = grace;
+    }
+
+    // Windows is asked only when the wish changes, and a refusal is not asked again for the same wish.
+    var apply = KeepAwake.Apply;
+    try
+    {
+        var calls = 0;
+        KeepAwake.Reset();
+        KeepAwake.Apply = _ => { Interlocked.Increment(ref calls); return true; };
+        Parallel.For(0, 10_000, _ => KeepAwake.Set(true));
+        Check(calls == 1 && KeepAwake.Held, $"{calls} calls for 10,000 wishes");
+        KeepAwake.Set(false);
+        Check(calls == 2 && !KeepAwake.Held, $"{calls} calls after the release");
+
+        calls = 0;
+        KeepAwake.Apply = _ => { Interlocked.Increment(ref calls); return false; };
+        for (var i = 0; i < 100; i++) KeepAwake.Set(true);
+        Check(calls == 1 && !KeepAwake.Held, $"a refusal was asked {calls} times");
+        KeepAwake.Set(false);
+        KeepAwake.Set(true);
+        Check(calls == 2, $"a new wish after a refusal: {calls} calls");
+    }
+    finally
+    {
+        KeepAwake.Apply = apply;
+        KeepAwake.Reset();
+    }
+}
+
+static async Task KeepAwakeFollowsDownloads()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    var apply = KeepAwake.Apply;
+    var calls = new List<bool>();
+    string Calls() { lock (calls) return string.Join(",", calls.Select(c => c ? "true" : "false")); }
+    KeepAwake.Apply = wanted => { lock (calls) calls.Add(wanted); return true; };
+    try
+    {
+        async Task Scenario(string name, Func<DownloadQueue, string, Task> run, bool enabled = true)
+        {
+            KeepAwake.Reset();
+            lock (calls) calls.Clear();
+            await WithDataDir(async dir =>
+            {
+                var queue = new DownloadQueue(new AppSettings { DownloadFolder = dir, SortByCategory = false, MaxConcurrent = 1, DefaultConnections = 2, KeepAwake = enabled });
+                try { await run(queue, dir); }
+                finally { await queue.ShutdownAsync(); }
+            });
+        }
+
+        await Scenario("one download", async (queue, _) =>
+        {
+            var item = queue.Add(new AddRequest(server.BaseUrl + "/file?one", FileName: "one.bin"));
+            await WaitUntil(() => item.Status == DownloadStatus.Downloading, "downloading");
+            Check(Calls() == "true", "while it runs: " + Calls());
+            await WaitUntil(() => item.Status == DownloadStatus.Completed, "completed");
+            await WaitUntil(() => Calls() == "true,false", "the release", seconds: 2);
+        });
+
+        await Scenario("paused", async (queue, _) =>
+        {
+            var item = queue.Add(new AddRequest(server.BaseUrl + "/file?paused", FileName: "paused.bin"));
+            await WaitUntil(() => item.Received > 1 * MB, "the first 1 MB");
+            await item.PauseAsync();
+            await WaitUntil(() => Calls() == "true,false", "the release after a pause", seconds: 2);
+        });
+
+        await Scenario("turned off", async (queue, _) =>
+        {
+            var item = queue.Add(new AddRequest(server.BaseUrl + "/file?off", FileName: "off.bin"));
+            await WaitUntil(() => item.Status == DownloadStatus.Completed, "completed");
+            Check(Calls() == "", "with the setting off: " + Calls());
+        }, enabled: false);
+
+        await Scenario("two in a row", async (queue, _) =>
+        {
+            var first = queue.Add(new AddRequest(server.BaseUrl + "/file?first", FileName: "first.bin"));
+            var second = queue.Add(new AddRequest(server.BaseUrl + "/file?second", FileName: "second.bin"));
+            await WaitUntil(() => first.Status == DownloadStatus.Completed && second.Status == DownloadStatus.Completed, "both", seconds: 30);
+            await WaitUntil(() => Calls() == "true,false", "one hold and one release for both", seconds: 2);
+        });
+
+        await Scenario("exit", async (queue, _) =>
+        {
+            var item = queue.Add(new AddRequest(server.BaseUrl + "/file?exit", FileName: "exit.bin"));
+            await WaitUntil(() => item.Received > 1 * MB, "the first 1 MB");
+            await queue.ShutdownAsync();
+            Check(Calls() == "true,false" && !KeepAwake.Held, "after exit: " + Calls());
+        });
+    }
+    finally
+    {
+        KeepAwake.Apply = apply;
+        KeepAwake.Reset();
+    }
+}
+
+static async Task KeepAwakeWithWindows()
+{
+    // The one test that asks Windows for a real power request; it is released before the test ends.
+    static uint State() => Native.CallNtPowerInformation(Native.SystemExecutionState, 0, 0, out var state, sizeof(uint)) == 0 ? state : 0;
+    var apply = KeepAwake.Apply;
+    KeepAwake.Apply = null;
+    KeepAwake.Reset();
+    try
+    {
+        var before = State();
+        KeepAwake.Set(true);
+        Check(KeepAwake.Held, "Windows refused the request");
+        var watch = Stopwatch.StartNew();
+        while ((State() & 0x1) == 0 && watch.ElapsedMilliseconds < 500) await Task.Delay(20);
+        var held = State();
+        Check((held & 0x1) != 0, $"system-required is not set: 0x{held:X}");
+        Check((held & 0x2) == 0 || (before & 0x2) != 0, $"the display was asked for: 0x{held:X}");
+        KeepAwake.Set(false);
+        Check(!KeepAwake.Held, "not released");
+    }
+    finally
+    {
+        KeepAwake.Set(false);
+        KeepAwake.Apply = apply;
+        KeepAwake.Reset();
     }
 }
 

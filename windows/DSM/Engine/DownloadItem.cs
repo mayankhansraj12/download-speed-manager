@@ -71,6 +71,13 @@ public sealed partial class DownloadItem
     internal long ServerWaitLimitMs = 10 * 60_000L;      // give up on a server that can't be reached while the network looks fine
     internal int StartRetries = 4;                       // extra tries of the first request before a new download fails
     internal TimeSpan WakeGap = TimeSpan.FromSeconds(20); // the one-second timer was silent this long: the PC slept
+    internal long DiskCheckMs = 5_000;                    // how often a running download looks at the free space (the timer ticks once a second)
+
+    /// <summary>A download waiting for the network stops keeping the PC awake after this long.</summary>
+    internal static TimeSpan AwakeGrace = TimeSpan.FromMinutes(5);
+
+    /// <summary>Tests: make a write at this position fail with this exception.</summary>
+    internal static Func<DownloadItem, long, Exception?>? WriteFault;
 
     internal const string FileChanged =
         "The file on the server changed while it was downloading. Resume to download it again from the beginning.";
@@ -109,6 +116,11 @@ public sealed partial class DownloadItem
     private TaskCompletionSource _poke = new(TaskCreationOptions.RunContinuationsAsynchronously); // guarded by _sync: "look now"
     private long _netChangedAt; // guarded by _sync
     private DateTime _lastTickUtc;
+    private volatile bool _thin;           // the .part takes no space until it is written (sparse, or growing)
+    private long _lastDiskCheck;
+    private int _diskChecking;             // 1 while a look at the free space runs
+    private Action<Exception>? _abort;     // guarded by _sync: set while the segmented transfer runs; ends the run with this error
+    private StorageError? _diskError;      // single-connection mode picks this up before its next write
 
     public DownloadItem(DownloadRecord record, Throttle? globalThrottle = null, Func<string, string>? folderFor = null)
     {
@@ -195,6 +207,17 @@ public sealed partial class DownloadItem
     public bool IsRunning { get { lock (_sync) return _running is { IsCompleted: false }; } }
     public bool IsActive => Status is DownloadStatus.Connecting or DownloadStatus.Downloading;
     public int ActiveConnections { get { lock (_sync) return _active.Count; } }
+
+    /// <summary>True while this download is a reason to keep the PC awake: it runs (also just started by the queue),
+    /// and it has not been waiting for the network or the server for longer than <see cref="AwakeGrace"/>.</summary>
+    public bool KeepsAwake
+    {
+        get
+        {
+            if (!IsRunning || !(IsActive || Status == DownloadStatus.Queued)) return false;
+            lock (_sync) return Waiting == WaitReason.None || DateTime.Now - WaitingSince < AwakeGrace;
+        }
+    }
     public double? EtaSeconds => Size is long size && Speed > 1 ? Math.Max(0, (size - Received) / Speed) : null;
     public double? Fraction => Status == DownloadStatus.Completed ? 1 : Size is long size && size > 0 ? Math.Min(1, (double)Received / size) : null;
 
@@ -424,6 +447,18 @@ public sealed partial class DownloadItem
             }
             foreach (var attempt in stalled) TryCancel(attempt);
             if (park) Park(WaitReason.Network, new DownloadError(NoNetwork, retryable: true));
+            // The free space, as a task of its own: a network drive that doesn't answer must not hold this timer.
+            if (_thin && Status == DownloadStatus.Downloading && now - _lastDiskCheck >= DiskCheckMs
+                && Interlocked.CompareExchange(ref _diskChecking, 1, 0) == 0)
+            {
+                _lastDiskCheck = now;
+                _ = Task.Run(() =>
+                {
+                    try { CheckSpaceWhileRunning(); }
+                    catch (Exception ex) { ErrorLog.Write(ex, "Disk space check"); }
+                    finally { Volatile.Write(ref _diskChecking, 0); }
+                });
+            }
             reschedule?.Invoke();
             if (Status == DownloadStatus.Downloading && Waiting == WaitReason.None) _ = SaveStateAsync(); // nothing changes while waiting
             Raise(Progress, "Progress handler");
@@ -432,6 +467,22 @@ public sealed partial class DownloadItem
         {
             ErrorLog.Write(ex, "Download timer"); // a timer callback must never take the application down
         }
+    }
+
+    /// <summary>Stop when what is left of this file no longer fits in what is free. No margin here: at this point it is certain.
+    /// Free space drops as soon as bytes are written into a sparse file, so "free" already counts what this download wrote.</summary>
+    private void CheckSpaceWhileRunning()
+    {
+        var left = Size is long total ? total - Received : (long?)null;
+        if (DiskSpace.Free(Folder) is not long free || !(left is long l ? free < l : free < DiskSpace.OtherDriveReserve)) return;
+        var volume = DiskSpace.Volume(Folder);
+        var error = new StorageError(left is long need
+            ? $"Not enough free space on {volume}: {Dsm.Ui.Format.Bytes(need)} of this download is still to come and {Dsm.Ui.Format.Bytes(free)} is free. Free up space, then resume."
+            : $"The drive {volume} is almost full. Free up space, then start the download again.");
+        Action<Exception>? abort;
+        lock (_sync) abort = _abort;
+        if (abort is not null) abort(error);
+        else _diskError = error;
     }
 
     private void OnNetworkChanged() => Nudge(everything: false);

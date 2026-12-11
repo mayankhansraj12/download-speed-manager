@@ -16,6 +16,7 @@ public sealed class AppSettings
     public bool ShowProgressWindow { get; set; } = true;
     public bool ShowCompletionDialog { get; set; } = true;
     public bool CloseToTray { get; set; } = true;
+    public bool KeepAwake { get; set; } = true; // don't let the PC fall asleep by itself while downloads run
     public bool BrowserIntegration { get; set; } = true;
     public string Theme { get; set; } = "Dark"; // Dark, Light or System (follow Windows)
     public bool CheckForUpdates { get; set; } = true;

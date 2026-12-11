@@ -13,6 +13,9 @@ public sealed partial class DownloadItem
         _lastTickUtc = default;
         _windowBytes = 0;
         _fatal = null;
+        _diskError = null;
+        _thin = false;
+        _lastDiskCheck = 0;
         lock (_sync)
         {
             _finishing = false;
@@ -55,9 +58,21 @@ public sealed partial class DownloadItem
             System.IO.Directory.CreateDirectory(Folder);
 
             List<Segment>? segments = null;
-            if (FileName is null) FileName = ClaimName(Folder, Http.FitToFolder(Folder, name));
-            else if (Resumable) segments = LoadSegments();
-            if (segments is null) PreparePartFile(PartPath, Resumable ? Size : null);
+            var fresh = FileName is null;
+            if (!fresh && Resumable) segments = LoadSegments();
+            // Before a name is claimed or a byte of the body is requested: will it fit?
+            var onDisk = segments is null ? 0 : Segments.ReceivedBytes(segments);
+            var needed = Size is not long size ? 0
+                : segments is not null && !IsThin(PartPath) ? 0 // resumed and fully allocated already (FAT32, exFAT)
+                : size - onDisk;
+            lock (_sync) Received = onDisk; // what the promise counts from until the transfer takes over
+            _thin = needed > 0;             // until the .part file says otherwise (below)
+            // The check and the promise in one step: two downloads starting together can't both take the same space.
+            // Released when the run ends, whatever its result.
+            using var promise = DiskSpace.Admit(Folder, Size, needed, this, () => _thin && Size is long s ? Math.Max(0, s - Received) : 0);
+            if (fresh) FileName = ClaimName(Folder, Http.FitToFolder(Folder, name));
+            if (segments is null) PreparePartFile(PartPath, Resumable ? Size : null, Folder);
+            _thin = !Resumable || IsThin(PartPath);
 
             using (var file = File.OpenHandle(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous))
             {
@@ -257,6 +272,11 @@ public sealed partial class DownloadItem
         {
             _reschedule = Schedule;
             _park = ParkAll;
+            _abort = ex =>
+            {
+                Interlocked.CompareExchange(ref _fatal, ex, null);
+                TryCancel(workers);
+            };
         }
         try
         {
@@ -269,6 +289,7 @@ public sealed partial class DownloadItem
             {
                 _reschedule = null;
                 _park = null;
+                _abort = null;
             }
         }
 
@@ -306,6 +327,7 @@ public sealed partial class DownloadItem
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
+                if (ex is StorageError) throw; // the disk, not the network: every connection would hit the same wall
                 bool done, stalled, recycled, parked;
                 lock (_sync)
                 {
@@ -432,7 +454,12 @@ public sealed partial class DownloadItem
                         count = (int)Math.Min(read, room);
                         seg.Inflight = count;
                     }
-                    try { await RandomAccess.WriteAsync(file, buffer.AsMemory(0, count), position, CancellationToken.None); }
+                    try
+                    {
+                        if (WriteFault?.Invoke(this, position) is { } injected) throw injected;
+                        await RandomAccess.WriteAsync(file, buffer.AsMemory(0, count), position, CancellationToken.None);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw DiskSpace.WriteFailed(ex, Folder); }
                     finally { lock (_sync) seg.Inflight = 0; }
                     lock (_sync)
                     {
@@ -499,7 +526,13 @@ public sealed partial class DownloadItem
                             if (read == 0) break;
                             await _limiter.TakeAsync(read, attempt.Token);
                             if (_global is not null) await _global.TakeAsync(read, attempt.Token);
-                            await RandomAccess.WriteAsync(file, buffer.AsMemory(0, read), seg.Received, CancellationToken.None);
+                            if (Interlocked.Exchange(ref _diskError, null) is { } full) throw full; // outside the try below: it is an IOException itself
+                            try
+                            {
+                                if (WriteFault?.Invoke(this, seg.Received) is { } injected) throw injected;
+                                await RandomAccess.WriteAsync(file, buffer.AsMemory(0, read), seg.Received, CancellationToken.None);
+                            }
+                            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw DiskSpace.WriteFailed(ex, Folder); }
                             lock (_sync)
                             {
                                 seg.Received += read;
@@ -560,15 +593,24 @@ public sealed partial class DownloadItem
     private TimeSpan Backoff(int failures) =>
         TimeSpan.FromMilliseconds(Math.Min(RetryCap.TotalMilliseconds, RetryBase.TotalMilliseconds * Math.Pow(2, failures)));
 
-    /// <summary>Create (or truncate) the .part file; pre-size it as a sparse file when the size is known.</summary>
-    private static void PreparePartFile(string path, long? size)
+    /// <summary>Create (or truncate) the .part file; pre-size it as a sparse file when the size is known.
+    /// Where sparse files don't exist (FAT32, exFAT) the whole length is allocated here, and a full drive shows at once.</summary>
+    private static void PreparePartFile(string path, long? size, string folder)
     {
         using var stream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
         if (size is > 0)
         {
             Native.TryMarkSparse(stream.SafeFileHandle);
-            stream.SetLength(size.Value);
+            try { stream.SetLength(size.Value); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { throw DiskSpace.WriteFailed(ex, folder); }
         }
+    }
+
+    /// <summary>The file takes space only as it is written (sparse). False for a fully allocated file, or when unknown.</summary>
+    private static bool IsThin(string path)
+    {
+        try { return File.GetAttributes(path).HasFlag(FileAttributes.SparseFile); }
+        catch { return false; }
     }
 
     /// <summary>Reserve "name.ext", then "name (1).ext", … by creating the .part file exclusively.</summary>

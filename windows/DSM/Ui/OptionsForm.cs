@@ -16,6 +16,7 @@ internal sealed class OptionsForm : Form
     private readonly CheckBox _progress = Check("Show a progress window for each download");
     private readonly CheckBox _completed = Check("Show a dialog when a download finishes");
     private readonly CheckBox _tray = Check("Keep running in the notification area when the window is closed");
+    private readonly CheckBox _keepAwake = Check("Keep the PC awake while downloads are running");
     private readonly ComboBox _theme = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
     private readonly NumericUpDown _connections = Number(1, 32);
     private readonly NumericUpDown _concurrent = Number(1, 16);
@@ -62,7 +63,9 @@ internal sealed class OptionsForm : Form
         var folderRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 4) };
         folderRow.Controls.AddRange([_folder, UiKit.Button("Browse…", (_, _) => Browse())]);
 
-        AddSection(nav, "General", Glyphs.Settings, Page([_startup, _clipboard, _progress, _completed, _tray,
+        AddSection(nav, "General", Glyphs.Settings, Page([_startup, _clipboard, _progress, _completed, _tray, _keepAwake,
+            Note("The screen can still turn off. Closing the lid or pressing the power button still puts the PC to sleep, " +
+                 "and a laptop on battery may sleep after a few minutes anyway. Downloads continue when the PC wakes up."),
             Row("Theme", _theme), Note("A new theme is used the next time the app starts."), .. IsolatedNote()]));
         AddSection(nav, "Connection", Glyphs.Speed, Page(
             Row("Connections per download", _connections),
@@ -101,6 +104,7 @@ internal sealed class OptionsForm : Form
         _progress.Checked = _settings.ShowProgressWindow;
         _completed.Checked = _settings.ShowCompletionDialog;
         _tray.Checked = _settings.CloseToTray;
+        _keepAwake.Checked = _settings.KeepAwake;
         _theme.SelectedItem = Themes.Contains(_settings.Theme) ? _settings.Theme : "Dark";
         _connections.Value = Math.Clamp(_settings.DefaultConnections, 1, 32);
         _concurrent.Value = Math.Clamp(_settings.MaxConcurrent, 1, 16);
@@ -319,6 +323,7 @@ internal sealed class OptionsForm : Form
         _settings.ShowProgressWindow = _progress.Checked;
         _settings.ShowCompletionDialog = _completed.Checked;
         _settings.CloseToTray = _tray.Checked;
+        _settings.KeepAwake = _keepAwake.Checked;
         _settings.Theme = (string?)_theme.SelectedItem ?? "Dark";
         _settings.DefaultConnections = (int)_connections.Value;
         _settings.MaxConcurrent = (int)_concurrent.Value;

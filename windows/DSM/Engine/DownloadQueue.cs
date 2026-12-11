@@ -13,6 +13,7 @@ public sealed class DownloadQueue
 
     private readonly object _gate = new();
     private readonly object _flushGate = new();
+    private readonly object _awakeGate = new();
     private readonly List<DownloadItem> _items = [];
     private readonly Throttle _global = new();
     private readonly System.Threading.Timer _saveTimer;
@@ -118,6 +119,21 @@ public sealed class DownloadQueue
         Http.PreferIPv4 = Settings.PreferIPv4;
         MarkOfTheWeb.Enabled = Settings.MarkDownloads && !MarkOfTheWeb.HeldOff;
         Pump();
+        RefreshKeepAwake();
+    }
+
+    /// <summary>Hold the keep-awake request while a download is busy, and release it when none is.</summary>
+    public void RefreshKeepAwake()
+    {
+        // Decide and apply in one step: a "busy" read on a progress tick must not land after the "idle" one
+        // from the Completed event on another thread, or the PC stays awake with nothing running.
+        lock (_awakeGate)
+        {
+            var (onBattery, saver) = KeepAwake.Power();
+            bool closing;
+            lock (_gate) closing = _closing;
+            KeepAwake.Set(KeepAwake.Wanted(Settings.KeepAwake, !closing && Items.Any(i => i.KeepsAwake), onBattery, saver));
+        }
     }
 
     /// <summary>Pause what is running, start nothing new, and save the list. Queued downloads stay queued.</summary>
@@ -128,6 +144,7 @@ public sealed class DownloadQueue
         await Task.WhenAll(Items.Where(i => i.IsRunning).Select(i => i.PauseAsync()));
         _saveTimer.Change(Timeout.Infinite, Timeout.Infinite);
         Flush();
+        KeepAwake.Set(false);
     }
 
     public void Flush()
@@ -148,13 +165,18 @@ public sealed class DownloadQueue
     {
         lock (_gate) _items.Add(item);
         item.StatusChanged += OnStatusChanged;
-        item.Progress += i => ItemProgress?.Invoke(i);
+        item.Progress += i =>
+        {
+            ItemProgress?.Invoke(i);
+            RefreshKeepAwake(); // once a second per running download: notices the 5 minutes passing and battery saver
+        };
     }
 
     private void OnStatusChanged(DownloadItem item)
     {
         ScheduleSave();
         Pump();
+        RefreshKeepAwake(); // after Pump: the download it just started counts
         ItemChanged?.Invoke(item);
         if (item.Status == DownloadStatus.Completed) ItemCompleted?.Invoke(item);
     }

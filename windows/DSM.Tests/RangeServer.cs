@@ -14,7 +14,10 @@ namespace Dsm.Tests;
 /// </summary>
 internal sealed class RangeServer : IDisposable
 {
-    public sealed record Request(int Number, string Path, long Start, long? End, bool Probe, string? IfRange);
+    public sealed record Request(int Number, string Path, long Start, long? End, bool Probe, string? IfRange)
+    {
+        public string Head { get; init; } = ""; // the whole request head, so a test can read the headers it was sent
+    }
 
     public enum Fault { None, WrongTotal, WrongStart, NoContentRange, IgnoreRange, Forbidden, ServerError, HeadersOnly, Unavailable, Cut }
 
@@ -46,6 +49,7 @@ internal sealed class RangeServer : IDisposable
     public Func<Request, Fault> FaultFor { get; init; } = _ => Fault.None; // misbehave on chosen requests
     public string Disposition { get; init; } = "attachment; filename=\"test file.bin\"";   // the header value sent with every file reply
     public Func<string, bool> Accepts { get; init; } = _ => true;   // gets the request head; false answers 403, probes included
+    public Func<string> Location { get; init; } = () => "/file";   // where /redirect points: a path, or a whole address on another server
 
     public string BaseUrl => $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
     public int MaxServing => _maxServing;
@@ -178,7 +182,7 @@ internal sealed class RangeServer : IDisposable
             if (spec[1].Length > 0) askedEnd = long.Parse(spec[1]);
         }
         var number = Interlocked.Increment(ref _requests);
-        var request = new Request(number, path, askedStart ?? 0, askedEnd, askedStart == 0 && askedEnd == 0, ifRange);
+        var request = new Request(number, path, askedStart ?? 0, askedEnd, askedStart == 0 && askedEnd == 0, ifRange) { Head = head };
         _log.Enqueue(request);
 
         if (_down) return false;
@@ -205,7 +209,7 @@ internal sealed class RangeServer : IDisposable
 
         if (path == "/redirect")
         {
-            await WriteAsync(stream, "HTTP/1.1 302 Found\r\nLocation: /file\r\nContent-Length: 0\r\n\r\n");
+            await WriteAsync(stream, $"HTTP/1.1 302 Found\r\nLocation: {Location()}\r\nContent-Length: 0\r\n\r\n");
             return true;
         }
 

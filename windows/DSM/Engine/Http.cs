@@ -126,13 +126,16 @@ public static partial class Http
         throw last ?? new SocketException((int)SocketError.HostNotFound);
     }
 
-    /// <summary>GET with manual redirects. The response body is not read.</summary>
+    /// <summary>GET with manual redirects. The response body is not read.
+    /// <paramref name="credentialsFor"/>: the address the cookies and Authorization in <paramref name="headers"/> were given
+    /// for, when <paramref name="url"/> is a redirect target that is asked directly. They only ever go to its site, and once
+    /// a hop leaves that site they are dropped for good.</summary>
     public static async Task<(HttpResponseMessage Response, Uri FinalUri)> GetAsync(Uri url,
-        IReadOnlyDictionary<string, string> headers, long? from, long? to, string? ifRange, CancellationToken ct)
+        IReadOnlyDictionary<string, string> headers, long? from, long? to, string? ifRange, CancellationToken ct, Uri? credentialsFor = null)
     {
         var uri = url;
-        var firstAuthority = url.GetLeftPart(UriPartial.Authority);
-        var sendCredentials = true;
+        var firstAuthority = (credentialsFor ?? url).GetLeftPart(UriPartial.Authority);
+        var sendCredentials = url.GetLeftPart(UriPartial.Authority) == firstAuthority;
         for (var hop = 0; ; hop++)
         {
             var request = new HttpRequestMessage(HttpMethod.Get, uri)

@@ -51,6 +51,14 @@ function New-Zip([string]$Source, [string]$Destination) {
     finally { $zip.Dispose() }
 }
 
+# Put the version into one of the extension's files. Stops the build when the place for it is gone.
+function Set-ExtensionVersion([string]$Path, [string]$Pattern, [string]$Replacement) {
+    $text = [IO.File]::ReadAllText($Path)
+    $regex = [regex]$Pattern
+    if (-not $regex.IsMatch($text)) { throw "No version to stamp in $Path" }
+    [IO.File]::WriteAllText($Path, $regex.Replace($text, $Replacement, 1), (New-Object Text.UTF8Encoding $false))
+}
+
 if (-not (Test-Path "$root\DSM\Assets\app.ico")) { & "$root\tools\make-icon.ps1" }
 
 if (-not $SkipTests) {
@@ -75,11 +83,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "App publish failed" }
     Invoke-Sign "$stage\app\DownloadSpeedManager.exe"
 
-    # The extension carries the same version as the app, so a bug report names one number.
-    $manifest = "$stage\app\extension\manifest.json"
-    $json = [IO.File]::ReadAllText($manifest)
-    $json = ([regex]'"version"\s*:\s*"[^"]*"').Replace($json, "`"version`": `"$Version`"", 1)
-    [IO.File]::WriteAllText($manifest, $json, (New-Object Text.UTF8Encoding $false))
+    # The extension carries the same version as the app, so a bug report names one number. Two of its files
+    # hold it: manifest.json for the browser, and VERSION in shared.js, which the extension compares with the
+    # manifest to tell whether the browser runs the files that are on disk.
+    Set-ExtensionVersion "$stage\app\extension\manifest.json" '"version"\s*:\s*"[^"]*"' "`"version`": `"$Version`""
+    Set-ExtensionVersion "$stage\app\extension\shared.js" 'const VERSION = "[^"]*";' "const VERSION = `"$Version`";"
 
     New-Zip "$stage\app" "$stage\payload.zip"
 

@@ -87,8 +87,11 @@ To see what a screen reader is given, start a copy with `DSM_DATA_DIR` and run
 Releases are automatic. Every change reaches `main` through a pull request, which merges by itself
 once CI passes. To release, include a new `## [x.y.z] - date` section at the top of
 [CHANGELOG.md](CHANGELOG.md) in your pull request, and set the same number in `package.json` and
-`package-lock.json` (`npm version x.y.z --no-git-tag-version`) and in `extension/manifest.json`. CI
-fails when those files and the newest CHANGELOG section disagree. After it merges,
+`package-lock.json` (`npm version x.y.z --no-git-tag-version`), in `extension/manifest.json` and in
+`VERSION` in `extension/shared.js`. CI fails when those files and the newest CHANGELOG section disagree.
+The build stamps the release's number into both extension files. The extension compares the two with what
+the browser runs and reloads itself when its folder holds another version, so a loaded source checkout
+reloads when both numbers change, and never when only one does (it takes that for a half-copied folder). After it merges,
 [auto-release](.github/workflows/auto-release.yml) tags the commit `vx.y.z`, and the
 [release workflow](.github/workflows/release.yml) builds, signs and publishes it. Installed copies then
 update themselves. Pull requests without a new version section (docs, CI, dependencies) release nothing.

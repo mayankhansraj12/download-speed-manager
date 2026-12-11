@@ -15,6 +15,8 @@ test("one version number everywhere", async () => {
   assert.equal(lock.version, version, "package-lock.json");
   assert.equal(lock.packages[""].version, version, "package-lock.json, root package");
   assert.equal((await json("extension/manifest.json")).version, version, "extension/manifest.json");
+  await import("../extension/shared.js"); // a classic script: it puts DSM on globalThis
+  assert.equal(globalThis.DSM.VERSION, version, "VERSION in extension/shared.js");
 
   // The newest released section of the CHANGELOG; [Unreleased] has no number and is skipped.
   const changelog = await readFile(new URL("../CHANGELOG.md", import.meta.url), "utf8");

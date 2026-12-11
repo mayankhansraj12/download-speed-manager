@@ -449,7 +449,8 @@ public sealed partial class DownloadItem
         var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         try
         {
-            var (response, finalUri) = await Http.GetAsync(FinalUrl ?? new Uri(Url), Headers, from, to, _validator, attempt.Token);
+            // The redirect target is asked directly: the sign-in stays with the site the download was added for.
+            var (response, finalUri) = await Http.GetAsync(FinalUrl ?? new Uri(Url), Headers, from, to, _validator, attempt.Token, credentialsFor: new Uri(Url));
             using (response)
             {
                 var code = (int)response.StatusCode;

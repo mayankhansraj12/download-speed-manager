@@ -168,6 +168,7 @@ internal sealed class OptionsForm : Form
     {
         var lines = new List<(string Text, Color Color)>();
         var now = DateTime.UtcNow;
+        var bundled = BrowserIntegration.BundledExtension()?.Version;
         foreach (var browser in BrowserIntegration.BrowserNames)
         {
             BrowserFacts facts;
@@ -182,6 +183,8 @@ internal sealed class OptionsForm : Form
                 BrowserState.Connected => Theme.SuccessText,
                 _ => Theme.Text,
             }));
+            // A second line when this browser's extension is older than the one the app ships, and why.
+            if (BrowserIntegration.ExtensionNote(state, facts.Seen, bundled) is { } note) lines.Add(($"    {note}", Theme.WarningText));
         }
         // A browser that didn't say which it is (an older extension, or a Chromium browser without a brand).
         if (_browser.Checked && BrowserSeen.Read("Other") is { } other)
@@ -193,7 +196,11 @@ internal sealed class OptionsForm : Form
         for (var i = 0; i < lines.Count; i++)
         {
             if (i == _browserStatus.Controls.Count)
-                _browserStatus.Controls.Add(new Label { AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 3, 18, 3) });
+                _browserStatus.Controls.Add(new Label
+                {
+                    AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 3, 18, 3),
+                    MaximumSize = new Size(UiKit.Em(470), 0), // the notes under a browser are long: they wrap like the page's other notes
+                });
             var label = _browserStatus.Controls[i];
             if (label.Text != lines[i].Text) label.Text = lines[i].Text;
             label.AccessibleName = lines[i].Text.TrimStart('●', ' '); // the dot is decoration

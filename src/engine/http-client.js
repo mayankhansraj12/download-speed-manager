@@ -133,10 +133,19 @@ const lowerKeys = (headers) =>
 /**
  * Send a request and follow redirects. Resolves with the final IncomingMessage
  * (body not consumed); `res.finalUrl` holds the URL that produced it.
+ * `credentialOrigin` is the origin the cookies and Authorization in `headers` were given for. It defaults to
+ * the origin of `url`; a download that asks a redirect target directly passes the origin of its own address,
+ * so the sign-in never goes to the target. Once a hop leaves that origin they are dropped for good.
  */
-export function request(url, { method = "GET", headers = {}, maxRedirects = 10, timeoutMs = 30_000, signal } = {}) {
+export function request(url, { method = "GET", headers = {}, maxRedirects = 10, timeoutMs = 30_000, signal, credentialOrigin } = {}) {
   return new Promise((resolve, reject) => {
-    const firstOrigin = new URL(url).origin;
+    const home = credentialOrigin ?? new URL(url).origin;
+    const forSite = (target, hdrs) => {
+      if (new URL(target).origin === home) return hdrs;
+      const rest = { ...hdrs };
+      for (const name of CREDENTIAL_HEADERS) delete rest[name];
+      return rest;
+    };
 
     const visit = (current, redirectsLeft, hdrs) => {
       const target = new URL(current);
@@ -161,10 +170,14 @@ export function request(url, { method = "GET", headers = {}, maxRedirects = 10, 
         if ([301, 302, 303, 307, 308].includes(status) && location) {
           res.resume();
           if (redirectsLeft <= 0) return reject(new Error("Too many redirects"));
-          const next = new URL(location, target);
-          const nextHeaders = { ...hdrs };
-          if (next.origin !== firstOrigin) for (const name of CREDENTIAL_HEADERS) delete nextHeaders[name];
-          return visit(next.href, redirectsLeft - 1, nextHeaders);
+          let next;
+          try {
+            next = new URL(location, target);
+          } catch {
+            // Thrown here it would be uncaught: this runs in an event listener, not in the promise.
+            return reject(Object.assign(new Error("The server sent a redirect to an address that can't be read"), { retryable: false }));
+          }
+          return visit(next.href, redirectsLeft - 1, forSite(next.href, hdrs));
         }
         res.finalUrl = target.href;
         resolve(res);
@@ -172,7 +185,7 @@ export function request(url, { method = "GET", headers = {}, maxRedirects = 10, 
       req.end();
     };
 
-    visit(url, maxRedirects, lowerKeys(headers));
+    visit(url, maxRedirects, forSite(url, lowerKeys(headers)));
   });
 }
 

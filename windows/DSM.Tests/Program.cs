@@ -119,6 +119,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("with no validators in common, more of the part is compared", RebindWithoutValidators),
     ("a new address gets the session only on the same site, or when a fresh one is given", RebindSession),
     ("a check of a new address gives way to a start, a cancel and a restart", RebindRaces),
+    ("a new address works after a restart of the app", RebindAfterRestart),
     ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
@@ -2808,6 +2809,37 @@ static async Task RebindRaces()
                 refuse = true;
             }
         }
+    });
+}
+
+static async Task RebindAfterRestart()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    var refuse = false;
+    using var a = new RangeServer(body) { DelayFor = _ => 25, Accepts = _ => !refuse };
+    using var b = new RangeServer(body) { DelayFor = _ => 2 };
+    await WithDataDir(async dir =>
+    {
+        var list = Path.Combine(dir, "data", "downloads.json");
+        var first = SecretsQueue(dir);
+        var added = first.Add(new AddRequest(a.BaseUrl + "/file?sig=old", Connections: 4));
+        await WaitUntil(() => added.Received >= 2 * MB, "the first 2 MB");
+        await first.ShutdownAsync();
+        refuse = true;
+
+        var queue = SecretsQueue(dir);
+        queue.Load();
+        var item = queue.Items.Single();
+        var result = await queue.RebindAsync(item, new NewAddress(b.BaseUrl + "/file"));
+        Check(result.Ok && result.HadProgress, $"{result.Outcome}: {result.Message}");
+        var record = Json.Read<List<DownloadRecord>>(list)![0];
+        Check(record.Url == b.BaseUrl + "/file" && record.FirstAddress == a.BaseUrl + "/file" && record.RefreshedAt is not null && !record.LinkExpired,
+            $"the list at once: {record.Url}, {record.FirstAddress}");
+        await WaitUntil(() => item.Status is DownloadStatus.Completed or DownloadStatus.Error, "the download to finish");
+        Check(item.Status == DownloadStatus.Completed, item.Error);
+        Check(Same(body, item.TargetPath!), "content differs");
+        Check(b.BytesServed < body.Length - MB, $"the new address served {b.BytesServed} bytes: the download started over");
+        await queue.ShutdownAsync();
     });
 }
 

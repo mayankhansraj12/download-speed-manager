@@ -66,9 +66,7 @@ public sealed class DownloadQueue
     {
         var uri = new Uri(request.Url);
         if (uri.Scheme is not ("http" or "https")) throw new ArgumentException("Only http and https links are supported.");
-        var headers = (request.Headers ?? new Dictionary<string, string>())
-            .Where(h => ForwardedHeaders.Contains(h.Key) && !string.IsNullOrEmpty(h.Value) && h.Value.IndexOfAny(['\r', '\n']) < 0)
-            .ToDictionary(h => h.Key.ToLowerInvariant(), h => h.Value);
+        var headers = Pick(request.Headers);
         var record = new DownloadRecord
         {
             Url = uri.AbsoluteUri,
@@ -92,6 +90,42 @@ public sealed class DownloadQueue
     {
         item.Queue();
         Pump();
+    }
+
+    private static Dictionary<string, string> Pick(IReadOnlyDictionary<string, string>? headers) =>
+        (headers ?? new Dictionary<string, string>())
+            .Where(h => ForwardedHeaders.Contains(h.Key) && !string.IsNullOrEmpty(h.Value) && h.Value.IndexOfAny(['\r', '\n']) < 0)
+            .ToDictionary(h => h.Key.ToLowerInvariant(), h => h.Value);
+
+    /// <summary>Give a download a new address (see <see cref="DownloadItem.RebindAsync"/>). A running or queued download is
+    /// paused for the check; it continues afterwards, with the new address when the check passed and the old one when not.</summary>
+    public async Task<RebindResult> RebindAsync(DownloadItem item, NewAddress address, bool resume = true, CancellationToken ct = default)
+    {
+        if (!Uri.TryCreate(address.Url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+            return new RebindResult(RebindOutcome.BadAddress, "Only http and https links are supported."); // a typo pauses nothing
+        var wasActive = item.IsRunning || item.Status == DownloadStatus.Queued;
+        if (wasActive) await item.PauseAsync();
+        RebindResult result;
+        try
+        {
+            result = await item.RebindAsync(address with { Headers = Pick(address.Headers) }, ct);
+        }
+        catch
+        {
+            if (wasActive) Resume(item); // the window was closed during the check: put back what was paused for it
+            throw;
+        }
+        if (result.Ok) Flush(); // the new address and its sign-in are on disk before anything else happens
+        if (result.Ok ? resume : wasActive) Resume(item);
+        return result;
+    }
+
+    /// <summary>Download again from the beginning, under the same name. What is on disk is discarded when the new run begins.</summary>
+    public async Task RestartAsync(DownloadItem item)
+    {
+        if (item.Status == DownloadStatus.Completed) return;
+        if (item.IsRunning) await item.PauseAsync();
+        if (item.StartOver()) Resume(item);
     }
 
     public async Task RemoveAsync(DownloadItem item, bool deleteFile)

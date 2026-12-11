@@ -155,6 +155,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("an address no adapter has is given up at once", NetworkWithoutAdapter),
     ("networks that come and go are followed", NetworksComeAndGo),
     ("a download that waits for the network stops its extra networks too", WaitingStopsExtraNetworks),
+    ("small downloads and downloads told to use one network stay on one", OneNetworkOnly),
     ("which networks may be used: the rules", NetworkRules),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
@@ -3841,6 +3842,41 @@ static async Task WaitingStopsExtraNetworks()
         Check(server.BytesFrom(NetA) > before, "the extra network was not used again after the wait");
         NeverFailed(statuses, "a wait with two networks");
     })));
+}
+
+static async Task OneNetworkOnly()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 20 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        // Below the size from which extra networks are worth their check.
+        DownloadItem.LaneMinBytes = 16 * MB;
+        var small = New(server.BaseUrl + "/file", dir, 4);
+        await small.StartAsync();
+        Check(small.Status == DownloadStatus.Completed, small.Error);
+        Check(server.Log.All(r => r.Remote == Own), "a small download asked over an extra network");
+        Check(small.SnapshotLanes().Length == 1, "a small download has an extra lane");
+
+        // Told to use one network.
+        DownloadItem.LaneMinBytes = 0;
+        var one = New(server.BaseUrl + "/file", dir, 4);
+        one.SetOneNetwork(true);
+        await one.StartAsync();
+        Check(one.Status == DownloadStatus.Completed, one.Error);
+        Check(server.Log.All(r => r.Remote == Own), "a download told to use one network used another");
+        Check(one.ToRecord().OneNetwork && new DownloadItem(one.ToRecord()).OneNetwork, "the choice is not saved with the download");
+
+        // Nearly done by the own route's speed: the network is checked, and then left alone.
+        DownloadItem.LaneMinSeconds = 10;
+        using var steady = new RangeServer(RandomNumberGenerator.GetBytes(16 * MB)) { DelayFor = _ => 60 }; // about four seconds in all
+        var quick = New(steady.BaseUrl + "/file", dir, 4);
+        await quick.StartAsync();
+        Check(quick.Status == DownloadStatus.Completed, quick.Error);
+        var asked = steady.Log.Where(r => r.Remote == NetA).ToList();
+        Check(asked.Count <= 3 && asked.All(r => r.End - r.Start + 1 <= 16 * KB), $"{asked.Count} requests over a network that could not have helped");
+        Check(LaneOf(quick, "A").State == LaneState.Resting && LaneOf(quick, "A").Reason == "the download is nearly done", $"{LaneOf(quick, "A").State}: {LaneOf(quick, "A").Reason}");
+    }));
 }
 
 static Task NetworkRules()

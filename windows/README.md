@@ -19,9 +19,9 @@ taskbar buttons and File Explorer copy dialogs show:
 
 | Colour | Meaning | Where |
 |---|---|---|
-| Green | Running fine, or done | Downloading and Complete status, progress bars and segment maps, *Resume* and *Start download* / *Open* buttons, "Receiving data", resume supported, a browser whose extension is connected, live speed |
-| Yellow | Paused, waiting or limited | Paused, Queued and Connecting status, waiting for the network or the server, Unfinished, *Pause* / *Pause all*, waiting to retry, "can't resume", an active speed limit, a download that waits for its start time, a browser that is ready but hasn't heard from its extension yet |
-| Red | Failed or destructive | Error and Cancelled status, *Delete* and *Stop*, error messages, a browser that isn't set up |
+| Green | Running fine, or done | Downloading and Complete status, a file that matches its checksum, progress bars and segment maps, *Resume* and *Start download* / *Open* buttons, "Receiving data", resume supported, a browser whose extension is connected, live speed |
+| Yellow | Paused, waiting or limited | Paused, Queued and Connecting status, waiting for the network or the server, Unfinished, *Pause* / *Pause all*, waiting to retry, "can't resume", an active speed limit, a download that waits for its start time, a browser that is ready but hasn't heard from its extension yet, a file that was not checked against its checksum |
+| Red | Failed or destructive | Error and Cancelled status, a file that doesn't match its checksum, *Delete* and *Stop*, error messages, a browser that isn't set up |
 | Blue | Brand and selection | Logo, *Add URL*, the selected category, *OK* buttons |
 
 The app's taskbar button and every progress window's taskbar button show progress in the same colours:
@@ -54,7 +54,7 @@ setting is followed: columns, rows, menus and dialogs grow with the text.
 | Ctrl+A | Download list | Select all |
 | Esc | Search box | Clear, then back to the list |
 | Esc | Progress window | Close the window; the download carries on |
-| Esc | Properties, Refresh address | Close the window |
+| Esc | Properties, Refresh address, Checksum | Close the window |
 | Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Down, Ctrl+Page Up | Options | Next or previous section |
 | Up, Down | A time field | A quarter of an hour later or earlier |
 | Enter, Delete | Options → Connection, the list of limits | Edit or remove the selected limit |
@@ -116,6 +116,8 @@ if needed. No local web server is involved.
 | Survives bad connections | Silent connections are reconnected after 6 s; a connection that keeps failing hands its part back while the others carry on; servers that refuse extra connections (HTTP 429/503) get fewer, re-tested every 10 s |
 | Pause / resume, even after a restart or crash | Progress is kept in a `.part.dsm` file next to the download; ETag/Last-Modified guard against changed files, and Resume never discards progress without asking |
 | Refresh address | A download whose link stopped working takes a new one, pasted or from the browser, and continues from what is on disk when it is the same file. See [When a link expires](#when-a-link-expires) |
+| Checksums | Give a download the checksum its website shows (*New download → Checksum*, **Downloads → Checksum…**, `--checksum`); the finished file is compared with it before it gets its name. Checksums servers publish are used by themselves. See [Checksums](#checksums) |
+| SHA-256 of any finished file | **Downloads → Checksum…**, **Check now**, **Copy**; Properties shows it once it is known |
 | Properties | **Alt+Enter** on a download: its whole address, the page it came from, where it is saved, size, version tag and dates, in fields Tab reaches and that can be copied. **Show progress** opens the progress window |
 | Queue | Set how many downloads run at once; *Download later* adds paused |
 | Speed limits | Overall (toolbar, tray), per download (progress window), and by time of day (**Options → Connection**) |
@@ -218,6 +220,39 @@ for a fresh one by itself and carries on.
 The app must be running at the start time: turn on **Start Download Speed Manager when Windows starts**. A copy started
 with `DSM_DATA_DIR` never sleeps, hibernates or shuts down the PC and arms no wake timer; it says where it would have.
 
+## Checksums
+
+A checksum proves as much as its source, so the app keeps the source with the value and names it in every sentence.
+
+| Where the checksum comes from | A match is called |
+|---|---|
+| You: *New download → Checksum*, **Downloads → Checksum…**, or `--checksum` | **Complete, verified** |
+| The link's own site, in a digest header while it sends the download on to a mirror | **Complete, verified** |
+| The server that sends the file: `Repr-Digest`, `Digest`, `x-goog-hash`; `Content-Digest` and `Content-MD5` on a reply with the whole file | **Complete, intact** |
+| A checksum file next to the address: `name.sha256`, `SHA256SUMS`, `checksums.txt`, `SHA256SUMS.txt`, `name.sha512` | **Complete, intact** |
+
+- **What is read**: SHA-256, SHA-384 and SHA-512 as they are usually copied (plain, `sha256:…`, a line of
+  `SHA256SUMS`, `certutil`'s or `Get-FileHash`'s output, base64). MD5 and SHA-1 are checked too, with a note: a
+  match shows the file arrived undamaged, not that nobody replaced it on purpose, so it is never called verified.
+  **Paste** reads the clipboard only when it is pressed.
+- **When**: once the transfer is done, the file is read once while it still has its `.part` name, before the mark
+  from the internet, its name and Windows' own check. About a second per gigabyte on a fast drive, minutes for a large
+  file on a hard disk. The list shows *Verifying… 42%*; one file is read at a time, and a download being checked
+  doesn't count against **Downloads at the same time**. A download with one connection is hashed while it is written.
+- **Stopping**: **Pause** (in the progress window **Skip check**), **Pause all**, a scheduled pause and **Exit** end the
+  check and keep the finished file: *Complete, not verified*, in yellow. **Check now** does it later. A file another
+  program holds for more than two seconds is not verified either; the download is never failed for it.
+- **A file that doesn't match** is red, *Checksum doesn't match*, and stays under its name. Nothing is deleted or
+  downloaded again by itself: the completion dialog and the Checksum window offer **Download again…** and **Delete
+  file…**, each after a question, and opening the file from the app asks first. If the value you gave was wrong,
+  correct it in the Checksum window: the file isn't read again.
+- **The Checksum window** (**Downloads → Checksum…**, the row's menu, Properties' **Checksum…**): the expected value,
+  the SHA-256 of the file with **Copy**, and **Check now**, which with an empty field works out the SHA-256 of any
+  finished file. A file changed on disk since it was checked is noticed by its size and time when the window opens.
+- **The search for checksum files** runs only for programs, archives and disc images that have no checksum yet, after
+  the transfer: five small requests to the download's own server, within four seconds, with the browser's name and
+  without the sign-in, the page or the link's query. **Options → Save to** turns it off.
+
 ## Updates
 
 Installed copies keep themselves up to date from this repository's GitHub Releases.
@@ -242,12 +277,13 @@ without asking whenever nothing is downloading. Nothing besides these requests i
 The app accepts the switches IDM documents, so existing scripts keep working:
 
 ```
-DownloadSpeedManager.exe /d <url> [/p <folder>] [/f <file name>] [/n] [/a]
+DownloadSpeedManager.exe /d <url> [/p <folder>] [/f <file name>] [/n] [/a] [--checksum <value>]
 DownloadSpeedManager.exe /s        start everything waiting in the queue, except downloads with a start time still ahead
 DownloadSpeedManager.exe --tray    start hidden in the notification area
 ```
 
-`/n` adds without asking, and `/a` adds without starting. If the app is already running, the command is handed to it.
+`/n` adds without asking, and `/a` adds without starting. `--checksum` takes the value as a website shows it, SHA-256
+or another kind; it has no slash form. If the app is already running, the command is handed to it.
 
 ## Project layout
 

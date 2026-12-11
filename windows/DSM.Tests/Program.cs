@@ -5456,6 +5456,22 @@ static Task ChecksumReading()
     Check(Why($"{sha}\n{Sha("other"u8)}")!.Contains("more than one"), "two different checksums");
     Check(Read($"{sha}\n{sha}") == want, "the same checksum twice is one");
     Check(Checksums.FromSaved(want.ToString()) == want && Checksums.FromSaved("sha256:XYZ") is null && Checksums.FromSaved("crc32:00000000") is null, "the saved form");
+
+    var other = Sha("other"u8);
+    var list = $"{other}  first.iso\n{sha} *tool.zip\n{other}  ./sub/tool.zip.sig\n";
+    string[] name = ["tool.zip"];
+    Check(Checksums.FromSumsFile(list, name, "sha256", false) == want, "a list in sha256sum's form");
+    Check(Checksums.FromSumsFile($"SHA256 (tool.zip) = {sha}\nSHA512 (tool.zip) = {new string('a', 128)}\n", name, "sha256", false) == want, "a list in the BSD form");
+    Check(Checksums.FromSumsFile($"{sha}  ./pool/main/tool.zip\n", name, "sha256", false) == want, "a name with its folder");
+    Check(Checksums.FromSumsFile(list, ["missing.zip"], "sha256", false) is null, "a file the list doesn't name");
+    Check(Checksums.FromSumsFile($"{sha}  tool.zip\n{other}  tool.zip\n", name, "sha256", false) is null, "two values for one name");
+    Check(Checksums.FromSumsFile(sha, name, "sha256", true) == want, "a file with nothing but the checksum");
+    Check(Checksums.FromSumsFile(sha, name, "sha256", false) is null, "a checksum without a name in a list");
+    Check(Checksums.FromSumsFile($"{sha}  built-under-another-name.zip\n", name, "sha256", true) == want, "the file's own checksum file with another name inside");
+    Check(Checksums.FromSumsFile($"{sha}  a.zip\n{other}  b.zip\n", name, "sha256", true) is null, "a list posing as the file's own");
+    Check(Checksums.FromSumsFile($"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n{sha}  tool.zip\n-----BEGIN PGP SIGNATURE-----\nabc\n", name, "sha256", false) == want, "a signed list");
+    Check(Checksums.FromSumsFile("<html><body>Not found</body></html>", name, "sha256", true) is null, "a web page");
+    Check(Checksums.FromSumsFile($"SHA256 hash of tool.zip:\r\n{sha}\r\nCertUtil: -hashfile command completed successfully.\r\n", name, "sha256", true) == want, "certutil's output as the file's own");
     return Task.CompletedTask;
 }
 

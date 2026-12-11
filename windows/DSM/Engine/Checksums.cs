@@ -140,4 +140,40 @@ public static partial class Checksums
 
     [GeneratedRegex(@"^[0-9A-Fa-f]{2}(?:[ :][0-9A-Fa-f]{2}){15,}$")]
     private static partial Regex Paired();     // 9f 86 d0 …, or 9F:86:D0:…
+
+    /// <summary>
+    /// The checksum a checksum file gives for a download. Lines of sha256sum ("hex  name", "hex *name") and of the BSD tools
+    /// ("SHA256 (name) = hex") count when they name the file; in a file that belongs to this download alone
+    /// (<paramref name="ownFile"/>: "name.iso.sha256") a single checksum counts whatever name stands beside it.
+    /// Null when the file isn't listed, or is listed with two different values.
+    /// </summary>
+    internal static Checksum? FromSumsFile(string text, IReadOnlyCollection<string> names, string algorithm, bool ownFile)
+    {
+        var length = Bytes(algorithm) * 2;
+        var named = new HashSet<string>();
+        var all = new HashSet<string>();
+        foreach (var raw in text.Split('\n'))
+        {
+            var line = raw.Trim('\r', ' ', '\t', '﻿');
+            if (line.Length == 0 || line[0] is '#' or '\\') continue; // a comment, or a name written with escapes
+            string hex, name;
+            if (Tagged().Match(line) is { Success: true } tag)
+            {
+                if (Name(tag.Groups[1].Value) != algorithm) continue;
+                (hex, name) = (tag.Groups[3].Value, tag.Groups[2].Value);
+            }
+            else
+            {
+                var gap = line.IndexOfAny([' ', '\t']);
+                (hex, name) = gap < 0 ? (line, "") : (line[..gap], line[gap..].TrimStart(' ', '\t').TrimStart('*'));
+            }
+            if (hex.Length != length || !hex.All(Uri.IsHexDigit)) continue;
+            hex = hex.ToLowerInvariant();
+            all.Add(hex);
+            var last = name.Replace('\\', '/').Split('/')[^1];
+            if (names.Contains(last, StringComparer.Ordinal)) named.Add(hex);
+        }
+        if (named.Count == 1) return new Checksum(algorithm, named.First());
+        return named.Count == 0 && ownFile && all.Count == 1 ? new Checksum(algorithm, all.First()) : null;
+    }
 }

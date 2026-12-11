@@ -1,10 +1,11 @@
+using Dsm.Engine;
 using Dsm.Integration;
 using Dsm.Platform;
 using Dsm.Updates;
 
 namespace Dsm.Ui;
 
-internal enum OptionsTab { General, Connection, Folders, Browser, Updates }
+internal enum OptionsTab { General, Connection, Scheduler, Folders, Browser, Updates }
 
 /// <summary>Options: a navigation pane on the left and one page per section.</summary>
 internal sealed class OptionsForm : Form
@@ -22,6 +23,19 @@ internal sealed class OptionsForm : Form
     private readonly NumericUpDown _concurrent = Number(1, 16);
     private readonly NumericUpDown _limit = Number(0, 1_000_000);
     private readonly CheckBox _ipv4 = Check("Prefer &IPv4 connections (falls back to IPv6 automatically)");
+    private readonly CheckBox _schedStart = Check("&Start downloads at");
+    private readonly TimeBox _schedStartTime = new() { AccessibleName = "Start time", Margin = new Padding(6, 3, 0, 0) };
+    private readonly CheckBox _schedStop = Check("&Pause all downloads at");
+    private readonly TimeBox _schedStopTime = new() { AccessibleName = "Pause time", Margin = new Padding(6, 3, 0, 0) };
+    private readonly DaysPicker _schedDays = new(once: true);
+    private readonly Label _schedNote = Note("");
+    private readonly ComboBox _whenDone = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = UiKit.Em(190) };
+    private readonly List<WhenDone> _whenDoneChoices = [];
+    private readonly CheckBox _wake = Check("Wa&ke the PC from sleep for a start");
+    private readonly Label _wakeNote = Note("");
+    private string _wakeLine = ""; // what the power plan says about wake timers
+    private readonly Func<DateTime> _now;
+    private readonly int _schedulerSection;
     private readonly TextBox _folder = new();
     private readonly CheckBox _byCategory = Check("Save files into &category folders (Video, Audio, Documents, …)");
     private readonly CheckBox _mark = Check("&Mark downloaded files as coming from the internet (recommended)");
@@ -43,6 +57,7 @@ internal sealed class OptionsForm : Form
     public OptionsForm(Shell shell, OptionsTab tab)
     {
         _settings = shell.Settings;
+        _now = () => shell.Queue.Now;
         UiKit.Dialog(this, "Options");
         Icon = shell.AppIcon;
         AutoSize = false; // the page area fills the window, so it can't size itself
@@ -79,6 +94,8 @@ internal sealed class OptionsForm : Form
             Row("Overall speed &limit (KB/s, 0 = no limit)", _limit),
             _ipv4,
             Note("More connections help on slow or distant servers. Some servers refuse extra connections; the app then uses fewer automatically.")));
+        _schedulerSection = _sections.Count;
+        AddSection(nav, "Scheduler", Glyphs.Clock, SchedulerPage());
         AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download &folder"), folderRow, _byCategory, _mark,
             Note("Windows then checks downloaded programs with SmartScreen and opens downloaded Office documents in Protected View, " +
                  "as it does for files saved by a browser. Drives formatted as FAT32 or exFAT can't keep this mark."),
@@ -116,6 +133,34 @@ internal sealed class OptionsForm : Form
         _concurrent.Value = Math.Clamp(_settings.MaxConcurrent, 1, 16);
         _limit.Value = Math.Clamp(_settings.GlobalSpeedLimit / 1024, 0, 1_000_000);
         _ipv4.Checked = _settings.PreferIPv4;
+        var schedule = _settings.Schedule;
+        _schedStart.Checked = schedule.StartEnabled;
+        _schedStartTime.Value = schedule.StartTime;
+        _schedStop.Checked = schedule.StopEnabled;
+        _schedStopTime.Value = schedule.StopTime;
+        _schedDays.Value = schedule.Days;
+        if (schedule.OnceOn is not null) _schedDays.Once = true;
+        var (canSleep, canHibernate) = PowerActions.Can();
+        foreach (var action in Enum.GetValues<WhenDone>())
+        {
+            // Only what this PC can do, and whatever is set already (settings can come from another PC).
+            if (action == WhenDone.Sleep && !canSleep && schedule.WhenDone != action) continue;
+            if (action == WhenDone.Hibernate && !canHibernate && schedule.WhenDone != action) continue;
+            _whenDoneChoices.Add(action);
+            _whenDone.Items.Add(WhenDoneText(action));
+        }
+        _whenDone.SelectedIndex = Math.Max(0, _whenDoneChoices.IndexOf(schedule.WhenDone));
+        _wake.Checked = schedule.Wake;
+        _wakeLine = WakeTimer.Describe(WakeTimer.Policy().Mains, canSleep || canHibernate);
+        ShowSchedule();
+        _schedStart.CheckedChanged += (_, _) => ShowSchedule();
+        _schedStop.CheckedChanged += (_, _) => ShowSchedule();
+        _schedStartTime.TextChanged += (_, _) => ShowSchedule();
+        _schedStopTime.TextChanged += (_, _) => ShowSchedule();
+        _schedDays.Changed += (_, _) => ShowSchedule();
+        _startup.CheckedChanged += (_, _) => ShowSchedule();
+        _wake.CheckedChanged += (_, _) => ShowSchedule();
+        _keepAwake.CheckedChanged += (_, _) => ShowSchedule();
         _folder.Text = _settings.DownloadFolder;
         _byCategory.Checked = _settings.SortByCategory;
         _mark.Checked = _settings.MarkDownloads;
@@ -149,6 +194,80 @@ internal sealed class OptionsForm : Form
         _pages.AccessibleName = "";
         AcceptButton = ok;
         CancelButton = cancel;
+    }
+
+    /// <summary>"Shut down the PC", "Do nothing": the choices for after the downloads.</summary>
+    internal static string WhenDoneText(WhenDone action) => action switch
+    {
+        WhenDone.ExitApp => "Exit Download Speed Manager",
+        WhenDone.Sleep => "Put the PC to sleep",
+        WhenDone.Hibernate => "Hibernate the PC",
+        WhenDone.ShutDown => "Shut down the PC",
+        _ => "Do nothing",
+    };
+
+    private FlowLayoutPanel SchedulerPage()
+    {
+        static FlowLayoutPanel Line(params Control[] controls)
+        {
+            var line = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty }.Called("");
+            line.Controls.AddRange(controls);
+            return line;
+        }
+        return Page(
+            Line(_schedStart, _schedStartTime),
+            Line(_schedStop, _schedStopTime),
+            Row("&Days", _schedDays.Choice),
+            _schedDays.List,
+            _schedNote,
+            Row("&When those downloads have finished", _whenDone),
+            _wake,
+            _wakeNote);
+    }
+
+    /// <summary>The schedule as the page has it, or the field that is wrong and what to say about it.</summary>
+    private (ScheduleSettings? Schedule, Control? Field, string? Problem) ReadSchedule()
+    {
+        var (start, stop) = (_schedStart.Checked, _schedStop.Checked);
+        if (start && _schedStartTime.Value is null) return (null, _schedStartTime, "Type the time to start at, for example 01:00.");
+        if (stop && _schedStopTime.Value is null) return (null, _schedStopTime, "Type the time to pause at, for example 07:00.");
+        if (start && stop && _schedStartTime.Value == _schedStopTime.Value) return (null, _schedStopTime, "The start and the pause can't be at the same time.");
+        if ((start || stop) && _schedDays.Value == Days.None) return (null, _schedDays.Choice, "Choose at least one day.");
+        var read = new ScheduleSettings
+        {
+            StartEnabled = start, StartTime = _schedStartTime.Value ?? _settings.Schedule.StartTime,
+            StopEnabled = stop, StopTime = _schedStopTime.Value ?? _settings.Schedule.StopTime,
+            Days = _schedDays.Once ? _settings.Schedule.Days : _schedDays.Value,
+            WhenDone = _whenDoneChoices[Math.Max(0, _whenDone.SelectedIndex)],
+            Wake = _wake.Checked,
+        };
+        // "Only once" means the next time that time comes: today if it is still ahead, otherwise tomorrow.
+        if (_schedDays.Once && (start || stop)) read.OnceOn = DateOnly.FromDateTime(Schedule.NextTime(start ? read.StartTime : read.StopTime, _now()));
+        return (read, null, null);
+    }
+
+    /// <summary>The line under the times: what will happen next, or what is wrong. Fields that don't apply are greyed.</summary>
+    private void ShowSchedule()
+    {
+        _schedStartTime.Enabled = _schedStart.Checked;
+        _schedStopTime.Enabled = _schedStop.Checked;
+        _schedDays.Enabled = _schedStart.Checked || _schedStop.Checked;
+        _whenDone.Enabled = _wake.Enabled = _schedStart.Checked;
+        var (read, _, problem) = ReadSchedule();
+        var now = _now();
+        var text = problem
+            ?? (read is null ? "" : Schedule.NextStart(read, now) is { } next
+                ? $"Next start: {Schedule.Describe(next, now)}. It starts everything that is paused or failed, as Resume all does."
+                  + (read.StopEnabled ? $" Everything still running is paused at {TimeBox.Show(read.StopTime)}." : "")
+                  + (_startup.Checked ? " The app must be running at that time." : " The app must be running at that time, and it isn't set to start with Windows (General).")
+                : Schedule.NextStop(read, now) is { } stop ? $"Next pause: {Schedule.Describe(stop, now)}. Everything running or queued is paused."
+                : "Nothing is scheduled. Downloads added with Download later wait for a start.");
+        if (_schedNote.Text != text) _schedNote.Text = text;
+        _schedNote.ForeColor = problem is null ? Theme.Muted : Theme.DangerText;
+        // A PC that is woken with nobody there sleeps again after two minutes unless something keeps it awake.
+        var wake = _wakeLine + (_wake.Checked && !_keepAwake.Checked
+            ? " With \"Keep the PC awake while downloads are running\" off (General), it goes back to sleep after two minutes." : "");
+        if (_wakeNote.Text != wake) _wakeNote.Text = wake;
     }
 
     /// <summary>Warn when the download folder is on a drive that can't keep the Mark of the Web (FAT32, exFAT).</summary>
@@ -375,6 +494,21 @@ internal sealed class OptionsForm : Form
 
     private void Save()
     {
+        var (schedule, field, problem) = ReadSchedule();
+        if (schedule is null || field is not null)
+        {
+            // Not saved with a time that can't be read: go to the field and say what it needs.
+            _sections[_schedulerSection].Nav.Checked = true;
+            ShowSchedule();
+            field!.AccessibleDescription = problem;
+            field.Focus();
+            Announcer.Say(problem!, important: true);
+            return;
+        }
+        // Field by field: what the scheduler noted (LastStart, LastStop, RunOpen) and LateStartMinutes are not Options' to write.
+        var kept = _settings.Schedule;
+        (kept.StartEnabled, kept.StartTime, kept.StopEnabled, kept.StopTime) = (schedule.StartEnabled, schedule.StartTime, schedule.StopEnabled, schedule.StopTime);
+        (kept.Days, kept.OnceOn, kept.WhenDone, kept.Wake) = (schedule.Days, schedule.OnceOn, schedule.WhenDone, schedule.Wake);
         _settings.LaunchOnStartup = _startup.Checked;
         _settings.MonitorClipboard = _clipboard.Checked;
         _settings.ShowProgressWindow = _progress.Checked;

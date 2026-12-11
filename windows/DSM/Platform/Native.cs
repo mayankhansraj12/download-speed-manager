@@ -156,6 +156,22 @@ internal static partial class Native
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool ProcessIdToSessionId(uint processId, out uint sessionId);
 
+    // Whether the power plan allows wake timers (WakeTimer.Policy): only read, never changed.
+    internal static readonly Guid SleepSettings = new("238C9FA8-0AAD-41ED-83F4-97BE242C8F20");   // GUID_SLEEP_SUBGROUP
+    internal static readonly Guid AllowWakeTimers = new("BD3B718A-0680-4D9D-8AB2-E1D2B4AC806D"); // RTCWAKE: 0 no, 1 yes, 2 Windows' own timers only
+
+    [LibraryImport("powrprof.dll")]
+    internal static partial uint PowerGetActiveScheme(nint rootKey, out nint scheme);
+
+    [LibraryImport("powrprof.dll")]
+    internal static partial uint PowerReadACValueIndex(nint rootKey, in Guid scheme, in Guid subgroup, in Guid setting, out uint value);
+
+    [LibraryImport("powrprof.dll")]
+    internal static partial uint PowerReadDCValueIndex(nint rootKey, in Guid scheme, in Guid subgroup, in Guid setting, out uint value);
+
+    [LibraryImport("kernel32.dll")]
+    internal static partial nint LocalFree(nint memory);
+
     // The timer that wakes the PC for a scheduled start (WakeTimer).
     [LibraryImport("kernel32.dll", EntryPoint = "CreateWaitableTimerExW", SetLastError = true)]
     internal static partial SafeWaitHandle CreateWaitableTimerEx(nint attributes, nint name, uint flags, uint access);

@@ -77,6 +77,7 @@ public sealed class Scheduler : IDisposable
         if (s.LastStart - now > ClockJump) (s.LastStart, changed) = (now, true);
         if (s.LastStop - now > ClockJump) (s.LastStop, changed) = (now, true);
 
+        var noted = s.LastStart; // the start that was dealt with before this tick: the one an unfinished run began with
         var stop = Schedule.StopDue(s, now) is { } stopAt && !(s.LastStop >= stopAt) ? stopAt : (DateTime?)null;
         var start = Schedule.StartDue(s, now) is { } startAt && !(s.LastStart >= startAt) ? startAt : (DateTime?)null;
 
@@ -106,6 +107,23 @@ public sealed class Scheduler : IDisposable
             else
             {
                 Say($"The scheduled start at {Schedule.Describe(due, now)} was missed: the PC was asleep or off, or the app wasn't running.", false);
+            }
+        }
+
+        // A run that a restart of Windows or a crash cut short continues when the app is back, while its time lasts.
+        // (Exiting the app ends a run: see EndRun. The downloads came back paused, as every interrupted download does.)
+        if (first && s.RunOpen && _run is null && noted is { } began)
+        {
+            var until = Schedule.StopFor(s, began);
+            if (until is { } end ? now < end : now - began < TimeSpan.FromHours(24))
+            {
+                Volatile.Write(ref _endedLast, 0);
+                var count = _queue.ResumeAll();
+                if (count > 0 || Busy())
+                {
+                    _run = new Run(until);
+                    Say($"The scheduled downloads continue{(until is { } e ? $", until {Schedule.Describe(e, now)}" : "")}.", true);
+                }
             }
         }
 
@@ -157,7 +175,19 @@ public sealed class Scheduler : IDisposable
             }
         }
 
+        // Saved, so that a run survives a restart of Windows.
+        if (s.RunOpen != (_run is not null)) (s.RunOpen, changed) = (_run is not null, true);
         if (changed) _save();
+    }
+
+    /// <summary>The app is exiting because the user said so: what is running is no longer "the schedule's", and the next
+    /// start of the app continues nothing by itself.</summary>
+    public void EndRun()
+    {
+        _run = null;
+        if (!_queue.Settings.Schedule.RunOpen) return;
+        _queue.Settings.Schedule.RunOpen = false;
+        _save();
     }
 
     /// <summary>Something is running or waits for a slot.</summary>

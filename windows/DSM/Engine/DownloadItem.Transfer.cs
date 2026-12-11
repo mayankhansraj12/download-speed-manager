@@ -306,6 +306,8 @@ public sealed partial class DownloadItem
                     foreach (var seg in _segments) seg.Failures = 0; // a network that is back is a new start
                     var now = Environment.TickCount64;
                     _limit = Connections;
+                    foreach (var lane in _lanes) lane.Limit = lane.Cap;
+                    WakeLanes();
                     _lastCappedAt = now;
                     _lastProgressAt = now;
                     _changeCheck = null;

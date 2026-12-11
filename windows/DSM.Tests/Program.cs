@@ -24,9 +24,9 @@ const string Own = "127.0.0.1", NetA = "127.0.0.2", NetB = "127.0.0.3";
 
 // The tests never write the registry or the real data folders; this makes sure a mistake can't either.
 AppPaths.Isolated = true;
-var testData = Path.Combine(Path.GetTempPath(), "dsm-test-data-" + Guid.NewGuid().ToString("N"));
-AppPaths.DataDir = Path.Combine(testData, "data");
-AppPaths.LocalDir = Path.Combine(testData, "local");
+var testData = Path.Join(Path.GetTempPath(), "dsm-test-data-" + Guid.NewGuid().ToString("N"));
+AppPaths.DataDir = Path.Join(testData, "data");
+AppPaths.LocalDir = Path.Join(testData, "local");
 // Finished test downloads must not call the real Windows attachment API; the mark tests turn it on through WithMark.
 MarkOfTheWeb.Enabled = false;
 MarkOfTheWeb.HeldOff = true;
@@ -285,7 +285,7 @@ static async Task NoRanges()
         await d.StartAsync();
         Check(d.Status == DownloadStatus.Completed, d.Error);
         Check(!d.Resumable, "should not be resumable");
-        Check(Same(body, Path.Combine(dir, "plain.bin")), "content differs");
+        Check(Same(body, Path.Join(dir, "plain.bin")), "content differs");
     });
 }
 
@@ -399,7 +399,7 @@ static async Task PauseAndResume()
         await run;
         Check(first.Status == DownloadStatus.Paused, $"status was {first.Status}");
         Check(first.Received < body.Length, "finished before the pause");
-        Check(File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "resume file missing");
+        Check(File.Exists(Path.Join(dir, "test file.bin.part.dsm")), "resume file missing");
 
         var servedBefore = server.BytesServed;
         var resumed = New(server.BaseUrl + "/file", dir, 4, fileName: first.FileName);
@@ -455,7 +455,7 @@ static async Task CancelAfterFinish()
             await WaitUntil(() => d.Received == body.Length || d.Status == DownloadStatus.Completed, "the whole body");
             await d.CancelAsync();
             await run;
-            var path = Path.Combine(dir, "test file.bin");
+            var path = Path.Join(dir, "test file.bin");
             if (d.Status == DownloadStatus.Completed) Check(File.Exists(path) && Same(body, path), $"run {i}: completed but the file is wrong");
             else if (d.Status == DownloadStatus.Cancelled) Check(Names(dir).Length == 0 && d.Received == 0, $"run {i}: cancelled but left {string.Join(", ", Names(dir))}, {d.Received} bytes");
             else throw new Exception($"run {i}: unexpected status {d.Status}");
@@ -556,8 +556,8 @@ static async Task WrongTotalNeverWritten()
         await d.StartAsync();
         Check(d.Status == DownloadStatus.Error, $"status was {d.Status}");
         Check(d.Error?.Contains($"{body.Length + 1000}") == true && d.Error.Contains($"{body.Length}"), "the error names both sizes: " + d.Error);
-        Check(!File.Exists(Path.Combine(dir, "test file.bin")), "no finished file");
-        var part = File.ReadAllBytes(Path.Combine(dir, "test file.bin.part"));
+        Check(!File.Exists(Path.Join(dir, "test file.bin")), "no finished file");
+        var part = File.ReadAllBytes(Path.Join(dir, "test file.bin.part"));
         Check(part.Skip(4 * MB).All(b => b == 0), "bytes from another file were written");
         Check(server.Faults >= 2, $"{server.Faults} faults");
     });
@@ -577,7 +577,7 @@ static async Task FileChangesMidDownload()
             await d.StartAsync();
             Check(d.Status == DownloadStatus.Error, $"{newLength}: status was {d.Status}");
             Check(d.Error == DownloadItem.FileChanged, $"{newLength}: error was {d.Error}");
-            Check(!File.Exists(Path.Combine(dir, "test file.bin")), $"{newLength}: no finished file");
+            Check(!File.Exists(Path.Join(dir, "test file.bin")), $"{newLength}: no finished file");
 
             var again = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName));
             again.StartOver();
@@ -621,7 +621,7 @@ static async Task NoRangesSizeChange()
         var d = new DownloadItem(new DownloadRecord { Url = server.BaseUrl + "/norange", Folder = dir, Connections = 8, SuggestedName = "plain.bin" });
         await d.StartAsync();
         Check(d.Status == DownloadStatus.Completed, d.Error);
-        Check(Same(bodyB, Path.Combine(dir, "plain.bin")), "content differs from the file on the server now");
+        Check(Same(bodyB, Path.Join(dir, "plain.bin")), "content differs from the file on the server now");
         Check(d.Size == bodyB.Length, $"size {d.Size}");
     });
 }
@@ -718,9 +718,9 @@ static async Task QueueConcurrency()
         for (var i = 0; i < 4; i++) queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: $"f{i}.bin"));
         await WaitUntil(() => queue.Items.All(i => i.Status == DownloadStatus.Completed), "all queued downloads", seconds: 30);
         Check(maxActive <= 2, $"{maxActive} downloads ran at once");
-        foreach (var i in Enumerable.Range(0, 4)) Check(Same(body, Path.Combine(dir, $"f{i}.bin")), $"f{i}.bin differs");
+        foreach (var i in Enumerable.Range(0, 4)) Check(Same(body, Path.Join(dir, $"f{i}.bin")), $"f{i}.bin differs");
         await queue.ShutdownAsync(); // saves the list and stops its save timer, which would write into the next test's folder
-        Check(File.Exists(Path.Combine(dir, "data", "downloads.json")), "download list was not saved");
+        Check(File.Exists(Path.Join(dir, "data", "downloads.json")), "download list was not saved");
     });
 }
 
@@ -748,7 +748,7 @@ static async Task ShutdownStartsNothing()
         await Task.Delay(500);
         CheckStopped("500 ms later");
 
-        var saved = Json.Read<List<DownloadRecord>>(Path.Combine(dir, "data", "downloads.json"));
+        var saved = Json.Read<List<DownloadRecord>>(Path.Join(dir, "data", "downloads.json"));
         var savedStatuses = saved is null ? "nothing" : string.Join(", ", saved.Select(r => r.Status));
         Check(savedStatuses == "Paused, Queued, Queued", "the saved list has " + savedStatuses);
 
@@ -791,7 +791,7 @@ static Task FileNames()
     Check(Categories.For("movie.mkv") == "Video" && Categories.For("x.unknown") == "Other", "categories");
 
     // The cases shared with the Node.js tests (test/file-names.json): both cleaners must give the same names.
-    using var cases = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "file-names.json")));
+    using var cases = JsonDocument.Parse(File.ReadAllText(Path.Join(AppContext.BaseDirectory, "file-names.json")));
     static string Escaped(string text) => string.Concat(text.Select(c => c is >= ' ' and < (char)0x7F ? c.ToString() : $"\\u{(int)c:X4}"));
     foreach (var pair in cases.RootElement.GetProperty("clean").EnumerateArray())
     {
@@ -823,7 +823,7 @@ static Task FileNames()
     var name202 = new string('n', 198) + ".bin";
     var fitted = Http.FitToFolder(folder36, name202);
     Check(fitted.Length == 200 && fitted.EndsWith(".bin"), $"{fitted.Length} units in a 36-character folder");
-    Check(Path.Combine(folder36, fitted).Length + " (999)".Length + ".part.dsm.tmp".Length == 256, "the longest helper path is 256 characters");
+    Check(Path.Join(folder36, fitted).Length + " (999)".Length + ".part.dsm.tmp".Length == 256, "the longest helper path is 256 characters");
     var deep = Http.FitToFolder(@"C:\" + new string('f', 247), new string('n', 100) + ".pdf");
     Check(deep.Length == 32 && deep.EndsWith(".pdf"), $"a deep folder gives '{deep}'");
 
@@ -992,7 +992,7 @@ static async Task BrowserSeenRecords()
 {
     await WithTemp(dir =>
     {
-        var folder = Path.Combine(dir, "native-messaging");
+        var folder = Path.Join(dir, "native-messaging");
         BrowserSeen.FolderOverride = folder;
         try
         {
@@ -1026,9 +1026,9 @@ static async Task BrowserSeenRecords()
             Check(BrowserSeen.Read("Chrome") is { Self: null, Code: null }, "only versions and the known answers are stored");
             Check(BrowserSeen.Read("Brave") is { Self: null, Code: null }, "a record from an older extension has neither");
 
-            var blocker = Path.Combine(dir, "a file");
+            var blocker = Path.Join(dir, "a file");
             File.WriteAllText(blocker, "");
-            BrowserSeen.FolderOverride = Path.Combine(blocker, "native-messaging");
+            BrowserSeen.FolderOverride = Path.Join(blocker, "native-messaging");
             Check(Ok(Ping("""{"type":"ping","browser":"Chrome"}""")), "the ping answers ok even when the record can't be written");
         }
         finally
@@ -1066,7 +1066,7 @@ static Task VersionStrings()
     Check(AppPaths.VersionText == AppPaths.Version.ToString(3), AppPaths.VersionText);
 
     var previous = BrowserSeen.FolderOverride;
-    BrowserSeen.FolderOverride = Path.Combine(Path.GetTempPath(), "dsm-test-" + Guid.NewGuid().ToString("N"));
+    BrowserSeen.FolderOverride = Path.Join(Path.GetTempPath(), "dsm-test-" + Guid.NewGuid().ToString("N"));
     try
     {
         using var ping = JsonDocument.Parse("""{"type":"ping"}""");
@@ -1076,10 +1076,10 @@ static Task VersionStrings()
         Check(reply.GetProperty("protocol").GetInt32() == NativeHost.Protocol && NativeHost.Protocol == 1, "ping protocol");
         // The extension this copy ships: the folder next to the app (or the source tree), and the version in its manifest.
         var bundled = BrowserIntegration.BundledExtension();
-        Check(bundled is { Version: not null } && File.Exists(Path.Combine(bundled.Value.Folder, "manifest.json")), $"bundled extension: {bundled}");
+        Check(bundled is { Version: not null } && File.Exists(Path.Join(bundled.Value.Folder, "manifest.json")), $"bundled extension: {bundled}");
         Check(reply.GetProperty("extensionVersion").GetString() == bundled!.Value.Version, "ping extensionVersion: " + reply.GetProperty("extensionVersion"));
         Check(reply.GetProperty("extensionDir").GetString() == bundled.Value.Folder, "ping extensionDir");
-        var manifest = Path.Combine(BrowserSeen.FolderOverride, "manifest.json");
+        var manifest = Path.Join(BrowserSeen.FolderOverride, "manifest.json");
         Directory.CreateDirectory(BrowserSeen.FolderOverride);
         File.WriteAllText(manifest, """{ "version": "1.5.1" }""");
         Check(BrowserIntegration.ManifestVersion(manifest) == "1.5.1", "a manifest's version is read");
@@ -1258,7 +1258,7 @@ static async Task BackgroundErrorsLogged()
     var previous = AppPaths.DataDir;
     await WithTemp(async dir =>
     {
-        AppPaths.DataDir = Path.Combine(dir, "data");
+        AppPaths.DataDir = Path.Join(dir, "data");
         try
         {
             ErrorLog.HookBackground();
@@ -1286,13 +1286,13 @@ static async Task BackgroundErrorsLogged()
 
             File.AppendAllText(ErrorLog.FilePath, new string('x', 1024 * 1024 + 10));
             ErrorLog.Write(new InvalidOperationException("after rotation " + marker), "test");
-            var dataDir = Path.Combine(dir, "data");
-            Check(File.Exists(Path.Combine(dataDir, "errors.old.log")), "a full log moves to errors.old.log");
+            var dataDir = Path.Join(dir, "data");
+            Check(File.Exists(Path.Join(dataDir, "errors.old.log")), "a full log moves to errors.old.log");
             Check(new FileInfo(ErrorLog.FilePath).Length < 64 * 1024, "the new log starts small");
 
-            var blocker = Path.Combine(dir, "a file");
+            var blocker = Path.Join(dir, "a file");
             File.WriteAllText(blocker, "");
-            AppPaths.DataDir = Path.Combine(blocker, "data");
+            AppPaths.DataDir = Path.Join(blocker, "data");
             ErrorLog.Write(new InvalidOperationException("nowhere to write " + marker), "test"); // must not throw
         }
         finally
@@ -1316,10 +1316,10 @@ static async Task ListenerErrorsContained()
     var previous = AppPaths.DataDir;
     await WithTemp(async dir =>
     {
-        AppPaths.DataDir = Path.Combine(dir, "data");
+        AppPaths.DataDir = Path.Join(dir, "data");
         try
         {
-            var folder = Path.Combine(dir, "files");
+            var folder = Path.Join(dir, "files");
             var d = New(server.BaseUrl + "/file", folder, 4);
             var marker = "listener " + Guid.NewGuid().ToString("N");
             d.StatusChanged += _ => throw new InvalidOperationException(marker);
@@ -1341,7 +1341,7 @@ static async Task SecretsAtRest()
     using var server = new RangeServer(body) { Accepts = head => head.Contains("Cookie: session=SECRET-COOKIE") };
     await WithDataDir(async dir =>
     {
-        var list = Path.Combine(dir, "data", "downloads.json");
+        var list = Path.Join(dir, "data", "downloads.json");
         await SaveSignedInDownload(server, dir);
         var text = File.ReadAllText(list);
         Check(!text.Contains("SECRET-COOKIE") && !text.Contains("SECRET-TOKEN"), "the list holds a readable secret:\n" + text);
@@ -1372,7 +1372,7 @@ static async Task SecretsMigration()
 {
     await WithDataDir(dir =>
     {
-        var list = Path.Combine(dir, "data", "downloads.json");
+        var list = Path.Join(dir, "data", "downloads.json");
         Directory.CreateDirectory(Path.GetDirectoryName(list)!);
         File.WriteAllText(list, $$"""
             [
@@ -1407,7 +1407,7 @@ static async Task SecretsUnreadableElsewhere()
     {
         await WithDataDir(async dir =>
         {
-            var list = Path.Combine(dir, "data", "downloads.json");
+            var list = Path.Join(dir, "data", "downloads.json");
             await SaveSignedInDownload(server, dir);
             var records = Json.Read<List<DownloadRecord>>(list)!;
             change(records[0]);
@@ -1438,7 +1438,7 @@ static async Task SecretsUnreadableElsewhere()
         try
         {
             await SaveSignedInDownload(server, dir);
-            var text = File.ReadAllText(Path.Combine(dir, "data", "downloads.json"));
+            var text = File.ReadAllText(Path.Join(dir, "data", "downloads.json"));
             Check(!text.Contains("SECRET") && text.Contains("\"secrets\": null"), "when Windows can't encrypt, nothing secret is written:\n" + text);
             Check(File.Exists(ErrorLog.FilePath) && !File.ReadAllText(ErrorLog.FilePath).Contains("SECRET"), "one log line, without the value");
         }
@@ -1479,7 +1479,7 @@ static async Task SaveSignedInDownload(RangeServer server, string dir)
 }
 
 static DownloadQueue SecretsQueue(string dir) =>
-    new(new AppSettings { DownloadFolder = Path.Combine(dir, "files"), SortByCategory = false, MaxConcurrent = 2 });
+    new(new AppSettings { DownloadFolder = Path.Join(dir, "files"), SortByCategory = false, MaxConcurrent = 2 });
 
 /// <summary>A temporary folder that is also the data folder (dir\data), put back afterwards.</summary>
 static async Task WithDataDir(Func<string, Task> run)
@@ -1487,7 +1487,7 @@ static async Task WithDataDir(Func<string, Task> run)
     var previous = AppPaths.DataDir;
     await WithTemp(async dir =>
     {
-        AppPaths.DataDir = Path.Combine(dir, "data");
+        AppPaths.DataDir = Path.Join(dir, "data");
         try { await run(dir); }
         finally { AppPaths.DataDir = previous; }
     });
@@ -1684,8 +1684,8 @@ static async Task MarkWithWindows()
             async Task<string?> Finish(string folder, string name, byte[] content, string source)
             {
                 Directory.CreateDirectory(folder);
-                var part = Path.Combine(folder, name + ".part");
-                var target = Path.Combine(folder, name);
+                var part = Path.Join(folder, name + ".part");
+                var target = Path.Join(folder, name);
                 File.WriteAllBytes(part, content);
                 var stamp = MarkOfTheWeb.Stamp(part, [source], source, null);
                 Check(!expectMark || stamp == MarkResult.Marked, $"{name}: stamped {stamp}");
@@ -1704,7 +1704,7 @@ static async Task MarkWithWindows()
             mark = await Finish(dir, "long address.bin", RandomNumberGenerator.GetBytes(64 * KB), longSource);
             if (expectMark) Check(mark?.Contains("HostUrl=about:internet") == true && !mark.Contains("aaaa"), "a long address is recorded as about:internet: " + mark);
 
-            var deep = Path.Combine(dir, new string('d', 120), new string('e', 120));
+            var deep = Path.Join(dir, new string('d', 120), new string('e', 120));
             mark = await Finish(deep, "deep.bin", RandomNumberGenerator.GetBytes(64 * KB), "https://example.com/deep.bin");
             if (expectMark) Check(mark?.Contains("ZoneId=3") == true && mark.Contains("HostUrl=https://example.com/deep.bin"), "a long path is stamped: " + mark);
 
@@ -1893,7 +1893,7 @@ static async Task ServerWaitIsBounded()
         await run.WaitAsync(TimeSpan.FromSeconds(6));
         Check(d.Status == DownloadStatus.Error && d.Error?.StartsWith("The server can't be reached") == true, $"{d.Status}: {d.Error}");
         Check(d.Error!.EndsWith("Resume to try again."), d.Error);
-        Check(File.Exists(Path.Combine(dir, "test file.bin.part")) && File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the partial files are kept");
+        Check(File.Exists(Path.Join(dir, "test file.bin.part")) && File.Exists(Path.Join(dir, "test file.bin.part.dsm")), "the partial files are kept");
 
         server.Down = false;
         var servedBefore = server.BytesServed;
@@ -1918,7 +1918,7 @@ static async Task NetworkWaitIsBounded()
         NetworkGone(server, set);
         await run.WaitAsync(TimeSpan.FromSeconds(6));
         Check(d.Status == DownloadStatus.Error && d.Error?.Contains("network") == true, $"{d.Status}: {d.Error}");
-        Check(File.Exists(Path.Combine(dir, "test file.bin.part")) && File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the partial files are kept");
+        Check(File.Exists(Path.Join(dir, "test file.bin.part")) && File.Exists(Path.Join(dir, "test file.bin.part.dsm")), "the partial files are kept");
     }));
 }
 
@@ -2010,7 +2010,7 @@ static async Task SignInPageKeepsProgress()
             set(NetState.NoInternet);
             server.Portal = true;
             await WaitUntil(() => d.Waiting == WaitReason.Network && d.ActiveConnections == 0, "(a) waiting for the network", seconds: 10);
-            CheckPart(body, Path.Combine(dir, "test file.bin.part"), d.SnapshotSegments(), "(a)");
+            CheckPart(body, Path.Join(dir, "test file.bin.part"), d.SnapshotSegments(), "(a)");
             NeverFailed(statuses, "(a)");
             server.Portal = false;
             set(NetState.Online);
@@ -2048,7 +2048,7 @@ static async Task SignInPageKeepsProgress()
             await WaitUntil(() => first.Received >= 4 * MB, "about half");
             await first.PauseAsync();
             await run;
-            var partPath = Path.Combine(dir, "test file.bin.part");
+            var partPath = Path.Join(dir, "test file.bin.part");
             var metaPath = partPath + ".dsm";
             var segments = first.SnapshotSegments();
             var (partHash, metaHash) = (SHA256.HashData(File.ReadAllBytes(partPath)), SHA256.HashData(File.ReadAllBytes(metaPath)));
@@ -2064,7 +2064,7 @@ static async Task SignInPageKeepsProgress()
                 Check(resumed.Status == DownloadStatus.Error && resumed.Error == DownloadItem.WebPageInstead, $"{part} {resumed.Status}: {resumed.Error}");
                 Check(SHA256.HashData(File.ReadAllBytes(partPath)).SequenceEqual(partHash), part + " the partial file changed");
                 Check(SHA256.HashData(File.ReadAllBytes(metaPath)).SequenceEqual(metaHash), part + " the progress file changed");
-                Check(!File.Exists(Path.Combine(dir, "test file.bin")), part + " a finished file was made from the page");
+                Check(!File.Exists(Path.Join(dir, "test file.bin")), part + " a finished file was made from the page");
                 return;
             }
             await WaitUntil(() => resumed.Waiting == WaitReason.Network, part + " waiting for the network", seconds: 5);
@@ -2072,7 +2072,7 @@ static async Task SignInPageKeepsProgress()
             Check(resumed.Status == DownloadStatus.Connecting && resumed.Waiting == WaitReason.Network, $"{part} {resumed.Status}, {resumed.Waiting}: {resumed.Error}");
             Check(new FileInfo(partPath).Length == body.Length, part + " the partial file was cut");
             CheckPart(body, partPath, segments, part);
-            Check(!File.Exists(Path.Combine(dir, "test file.bin")), part + " a finished file was made from the page");
+            Check(!File.Exists(Path.Join(dir, "test file.bin")), part + " a finished file was made from the page");
             server.Portal = false;
             set(NetState.Online);
             NetworkWatch.RaiseChanged();
@@ -2161,7 +2161,7 @@ static async Task PauseWhileWaiting()
         await run;
         Check(watch.Elapsed.TotalSeconds < 1, $"pause took {watch.Elapsed.TotalSeconds:F2} s");
         Check(d.Status == DownloadStatus.Paused && d.Waiting == WaitReason.None, $"{d.Status}, {d.Waiting}");
-        Check(File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the progress file is missing");
+        Check(File.Exists(Path.Join(dir, "test file.bin.part.dsm")), "the progress file is missing");
 
         NetworkBack(server, set);
         var again = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName));
@@ -2399,7 +2399,7 @@ static async Task DiskSpaceRules()
     {
         var free = DiskSpace.Free(temp);
         Check(free > 0, $"free space of the temp folder: {free}");
-        var notYet = DiskSpace.Free(Path.Combine(temp, "dsm-test-" + Guid.NewGuid().ToString("N"), "deeper"));
+        var notYet = DiskSpace.Free(Path.Join(temp, "dsm-test-" + Guid.NewGuid().ToString("N"), "deeper"));
         Check(notYet is long n && Math.Abs(n - free!.Value) < 256L * MB, $"a folder that doesn't exist yet: {notYet} vs {free}");
         var watch = Stopwatch.StartNew();
         Check(DiskSpace.Free(@"\\127.0.0.1\no-such-share-xyz\x") is null, "a share that doesn't exist");
@@ -2444,7 +2444,7 @@ static async Task DiskFillsWhileDownloading()
         await run.WaitAsync(TimeSpan.FromSeconds(10));
         Check(d.Status == DownloadStatus.Error && d.Error?.Contains("Not enough free space") == true, $"{d.Status}: {d.Error}");
         Check(watch.Elapsed.TotalSeconds < 3, $"stopped {watch.Elapsed.TotalSeconds:F1} s after the space ran out");
-        Check(File.Exists(Path.Combine(dir, "test file.bin.part")) && File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the partial files are kept");
+        Check(File.Exists(Path.Join(dir, "test file.bin.part")) && File.Exists(Path.Join(dir, "test file.bin.part.dsm")), "the partial files are kept");
         Check(server.BytesServed < 6 * MB, $"{server.BytesServed} bytes served");
 
         DiskSpace.FreeOverride = _ => null;
@@ -2477,7 +2477,7 @@ static async Task WriteFailureStopsAtOnce()
         Check(firstFailure.IsRunning && firstFailure.Elapsed.TotalSeconds < 2, $"stopped {firstFailure.Elapsed.TotalSeconds:F1} s after the first failed write");
         Check(server.Requests <= 5, $"{server.Requests} requests");
         lock (statuses) Check(statuses.Count(s => s == DownloadStatus.Error) == 1, "statuses: " + string.Join(", ", statuses));
-        Check(File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the progress file is missing");
+        Check(File.Exists(Path.Join(dir, "test file.bin.part.dsm")), "the progress file is missing");
     }));
 }
 
@@ -3001,7 +3001,7 @@ static async Task RebindContinues()
         refuse = true;
         await d.StartAsync();
         Check(d.Status == DownloadStatus.Error && d.Error?.Contains("403") == true && d.LinkExpired, $"expired: {d.Status}, {d.Error}, {d.LinkExpired}");
-        Check(File.Exists(Path.Combine(dir, "test file.bin.part")) && File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the part and its sidecar are kept");
+        Check(File.Exists(Path.Join(dir, "test file.bin.part")) && File.Exists(Path.Join(dir, "test file.bin.part.dsm")), "the part and its sidecar are kept");
 
         var statuses = Record(d);
         var watch = Stopwatch.StartNew();
@@ -3010,7 +3010,7 @@ static async Task RebindContinues()
         Check(result.Ok && result.Validators == ValidatorMatch.Same && result.Samples is >= 1 and <= 8 && result.HadProgress, $"{result.Outcome}: {result.Message}");
         Check(d.Status == DownloadStatus.Paused && d.Error is null && !d.LinkExpired && d.Url == b.BaseUrl + "/file?sig=new", $"after the check: {d.Status}, {d.Url}");
         Check(d.FirstAddress == a.BaseUrl + "/file" && d.RefreshedAt is not null, $"first address: {d.FirstAddress}");
-        Check(File.ReadAllText(Path.Combine(dir, "test file.bin.part.dsm")).Contains("sig=new"), "the sidecar has the new address");
+        Check(File.ReadAllText(Path.Join(dir, "test file.bin.part.dsm")).Contains("sig=new"), "the sidecar has the new address");
 
         var compared = b.BytesServed;
         await d.StartAsync();
@@ -3046,7 +3046,7 @@ static async Task RebindRefuses()
             var d = await PausedWithProgress(a, dir);
             refuse = true;
             await d.StartAsync();
-            var sidecar = Path.Combine(dir, "test file.bin.part.dsm");
+            var sidecar = Path.Join(dir, "test file.bin.part.dsm");
             string State() => $"{d.Url}|{string.Join(";", d.Headers.OrderBy(h => h.Key))}|{d.Status}|{d.Error}|{d.LinkExpired}|{d.FirstAddress}|{File.ReadAllText(sidecar)}";
             var before = State();
             var cases = new (string Url, RebindOutcome Expect)[]
@@ -3201,7 +3201,7 @@ static async Task RebindAfterRestart()
     using var b = new RangeServer(body) { DelayFor = _ => 2 };
     await WithDataDir(async dir =>
     {
-        var list = Path.Combine(dir, "data", "downloads.json");
+        var list = Path.Join(dir, "data", "downloads.json");
         var first = SecretsQueue(dir);
         var added = first.Add(new AddRequest(a.BaseUrl + "/file?sig=old", Connections: 4));
         await WaitUntil(() => added.Received >= 2 * MB, "the first 2 MB");
@@ -3260,7 +3260,7 @@ static async Task ResumeAsksFirst()
         {
             var d = await PausedWithProgress(server, dir);
             var segments = d.SnapshotSegments();
-            var part = Path.Combine(dir, "test file.bin.part");
+            var part = Path.Join(dir, "test file.bin.part");
             if (variant == "no ranges any more") noRanges = true;
             else server.ReplaceAfter(server.Requests, bodyB, "\"v2\"");
 
@@ -4264,7 +4264,7 @@ static async Task WaitUntil(Func<bool> condition, string what, int seconds = 15)
 
 static async Task WithTemp(Func<string, Task> run)
 {
-    var dir = Path.Combine(Path.GetTempPath(), "dsm-test-" + Guid.NewGuid().ToString("N"));
+    var dir = Path.Join(Path.GetTempPath(), "dsm-test-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(dir);
     try { await run(dir); }
     finally
@@ -4288,8 +4288,8 @@ static Task OnUi(Func<Shell, DownloadQueue, string, Task> run, params DownloadRe
         Exception? failure = null;
         try
         {
-            AppPaths.DataDir = Path.Combine(dir, "data");
-            Json.WriteAtomic(Path.Combine(AppPaths.DataDir, "downloads.json"), seed.ToList());
+            AppPaths.DataDir = Path.Join(dir, "data");
+            Json.WriteAtomic(Path.Join(AppPaths.DataDir, "downloads.json"), seed.ToList());
             Shell.Headless = true;
             Theme.Use(false);
             var settings = new AppSettings
@@ -4803,11 +4803,11 @@ static Task ContrastTheme()
 static Task NoColourOutsideThePalette()
 {
     var folder = new DirectoryInfo(AppContext.BaseDirectory);
-    while (folder is not null && !Directory.Exists(Path.Combine(folder.FullName, "windows", "DSM", "Ui"))) folder = folder.Parent;
+    while (folder is not null && !Directory.Exists(Path.Join(folder.FullName, "windows", "DSM", "Ui"))) folder = folder.Parent;
     Check(folder is not null, "the repository's windows/DSM/Ui folder was not found above " + AppContext.BaseDirectory);
     var banned = new Regex(@"Color\.FromArgb\(|Color\.White\b|Color\.Black\b|\bBrushes\.|\bPens\.|SystemColors\.");
     var found = new List<string>();
-    foreach (var file in Directory.GetFiles(Path.Combine(folder!.FullName, "windows", "DSM", "Ui"), "*.cs"))
+    foreach (var file in Directory.GetFiles(Path.Join(folder!.FullName, "windows", "DSM", "Ui"), "*.cs"))
     {
         if (Path.GetFileName(file) is "Theme.cs" or "Glyphs.cs") continue;
         var lines = File.ReadAllLines(file);
@@ -4877,7 +4877,7 @@ static Task DpiModeSetting() => WithTemp(dir =>
 {
     // The mode itself is per process and can't be tried here; the setting that picks it can.
     Check(new AppSettings().StartDpiMode == HighDpiMode.SystemAware, "the default must stay SystemAware");
-    var file = Path.Combine(dir, "settings.json");
+    var file = Path.Join(dir, "settings.json");
     File.WriteAllText(file, """{ "dpiMode": "PerMonitorV2", "theme": "Light" }""");
     var read = Json.Read<AppSettings>(file)!;
     Check(read.DpiMode == "PerMonitorV2" && read.StartDpiMode == HighDpiMode.PerMonitorV2, $"read '{read.DpiMode}'");
@@ -4993,7 +4993,7 @@ static Task WakeTimerRules()
 
 static Task ScheduleSettingsFile() => WithTemp(dir =>
 {
-    var file = Path.Combine(dir, "settings.json");
+    var file = Path.Join(dir, "settings.json");
     File.WriteAllText(file, """{ "theme": "Light", "globalSpeedLimit": 1024 }"""); // settings from before 1.7.0
     var old = Json.Read<AppSettings>(file)!;
     Check(old.Schedule is { StartEnabled: false, StopEnabled: false, Wake: false, WhenDone: WhenDone.Nothing, Days: Days.All, LateStartMinutes: 60 } && old.Schedule.Limits.Count == 0, "older settings: nothing scheduled");
@@ -5133,7 +5133,7 @@ static async Task SchedulerStartsAndStops()
         clock.Set(At(15, 1)); // the next night continues them
         scheduler.Tick();
         await WaitUntil(() => items.All(i => i.Status == DownloadStatus.Completed), "the downloads to finish the next night", seconds: 40);
-        foreach (var i in Enumerable.Range(0, 3)) Check(Same(body, Path.Combine(dir, $"f{i}.bin")), $"f{i}.bin differs");
+        foreach (var i in Enumerable.Range(0, 3)) Check(Same(body, Path.Join(dir, $"f{i}.bin")), $"f{i}.bin differs");
     });
 }
 
@@ -5414,7 +5414,7 @@ static async Task StartAtPerDownload()
         Check(timed.Status == DownloadStatus.Paused && timed.StartAt == At(15, 3), "still waiting");
 
         queue.Flush();
-        var saved = File.ReadAllText(Path.Combine(dir, "data", "downloads.json"));
+        var saved = File.ReadAllText(Path.Join(dir, "data", "downloads.json"));
         Check(saved.Contains("\"startAt\": \"2026-12-15T03:00:00\"", StringComparison.Ordinal), saved);
         var again = new DownloadQueue(queue.Settings, clock);
         again.Load();
@@ -5948,7 +5948,7 @@ static Task WhenDoneFlow()
             await WaitUntil(() => { lock (done) return done.Count > 0; }, "the action", seconds: 8);
             Check(done.SequenceEqual([WhenDone.Hibernate]) && shell.Countdown is null && !shell.IsExiting, string.Join(", ", done));
             Check(shell.Scheduler.Armed == WhenDone.Nothing, "the choice is for one time");
-            Check(File.Exists(Path.Combine(AppPaths.DataDir, "downloads.json")), "the list was not saved before the action");
+            Check(File.Exists(Path.Join(AppPaths.DataDir, "downloads.json")), "the list was not saved before the action");
 
             // Cancelled: nothing happens, and that is said.
             Shell.CountdownSeconds = 60;
@@ -6410,13 +6410,13 @@ static Task ChecksumReading()
 static Task FileHashing() => WithTemp(dir =>
 {
     var body = RandomNumberGenerator.GetBytes(3 * MB + 123);
-    var path = Path.Combine(dir, "data.bin");
+    var path = Path.Join(dir, "data.bin");
     File.WriteAllBytes(path, body);
     var steps = new List<(long At, long Length)>();
     var hashes = FileHasher.Hash(path, ["sha256", "md5", "sha256"], (at, length) => steps.Add((at, length)), CancellationToken.None);
     Check(hashes.Count == 2 && hashes["sha256"] == Sha(body) && hashes["md5"] == Convert.ToHexString(MD5.HashData(body)).ToLowerInvariant(), "two algorithms in one pass");
     Check(steps.Count == 5 && steps[0] == (0, body.Length) && steps[^1] == (body.Length, body.Length), $"progress: {string.Join(", ", steps)}");
-    Check(FileHasher.Stamp(path)?.Size == body.Length && FileHasher.Stamp(Path.Combine(dir, "missing.bin")) is null, "a file's size and time");
+    Check(FileHasher.Stamp(path)?.Size == body.Length && FileHasher.Stamp(Path.Join(dir, "missing.bin")) is null, "a file's size and time");
 
     var (tries, wait) = (FileHasher.OpenTries, FileHasher.OpenWait);
     FileHasher.OpenWait = TimeSpan.FromMilliseconds(10);
@@ -6504,7 +6504,7 @@ static Task ChecksumRecord() => WithDataDir(async dir =>
         "a saved value that can't be read is no value");
 
     // A later version's words in the list must not make this version lose the list.
-    var path = Path.Combine(AppPaths.DataDir, "downloads.json");
+    var path = Path.Join(AppPaths.DataDir, "downloads.json");
     Json.WriteAtomic(path, new List<DownloadRecord> { item.ToRecord(), record });
     var text = File.ReadAllText(path);
     Check(text.Contains("\"verify\": \"Mismatch\"") && text.Contains("\"checksumFrom\": \"You\""), "saved as text: " + text);
@@ -6845,7 +6845,7 @@ static async Task ChecksumsInTheList()
         await queue.ShutdownAsync();
 
         // A later version's words in the list must not make this version lose the list.
-        var path = Path.Combine(AppPaths.DataDir, "downloads.json");
+        var path = Path.Join(AppPaths.DataDir, "downloads.json");
         var text = File.ReadAllText(path);
         Check(text.Contains("\"verify\": \"Verified\"") && text.Contains("\"verify\": \"Mismatch\"") && text.Contains("\"checksumFrom\": \"You\""), "what the list holds: " + text);
         File.WriteAllText(path, text.Replace("\"verify\": \"Mismatch\"", "\"verify\": \"SomethingNew\"").Replace("\"checksumFrom\": \"You\"", "\"checksumFrom\": \"AnOracle\""));
@@ -7161,7 +7161,7 @@ static Task ChecksumWindow() => WithTemp(async folder =>
 {
     var body = RandomNumberGenerator.GetBytes(3 * MB);
     var sha = Sha(body);
-    foreach (var name in new[] { "plain.zip", "mismatch.zip" }) File.WriteAllBytes(Path.Combine(folder, name), body);
+    foreach (var name in new[] { "plain.zip", "mismatch.zip" }) File.WriteAllBytes(Path.Join(folder, name), body);
     var (heard, copied) = (new List<string>(), new List<string>());
     string? clipboard = null;
     Announcer.Heard = (text, _) => heard.Add(text);
@@ -7236,7 +7236,7 @@ static Task ChecksumWindow() => WithTemp(async folder =>
             form = shell.ShowChecksum(mismatch);
             ShowOffScreen(form);
             Press("&Delete file…").PerformClick();
-            await WaitUntil(() => queue.Find("m1") is null && !File.Exists(Path.Combine(folder, "mismatch.zip")), "the file and its entry to go");
+            await WaitUntil(() => queue.Find("m1") is null && !File.Exists(Path.Join(folder, "mismatch.zip")), "the file and its entry to go");
             Check(form.IsDisposed, "the window of a deleted download stays open");
 
             // An unfinished download: the value is saved, and compared when the download ends.

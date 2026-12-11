@@ -83,4 +83,23 @@ public static class NetLinks
         }
         return views;
     }
+
+    /// <summary>Pure. The networks to pin connections to, or none and the reason.
+    /// None while Windows' own route is not one of the plain adapters: with a VPN on, nothing may go around it.</summary>
+    public static (IReadOnlyList<NetLink> Links, string? Why) Extra(IReadOnlyList<LinkView> views, IReadOnlyCollection<string> chosen,
+        bool useMetered, bool limited)
+    {
+        var own = views.FirstOrDefault(v => v.Use == LinkUse.OwnRoute);
+        if (own is null) return ([], "Windows' own route couldn't be told");
+        if (own.Kind is LinkKind.Vpn or LinkKind.Virtual) return ([], $"{own.Adapter.Name} is a VPN: other networks would go around it");
+        var links = new List<NetLink>();
+        foreach (var v in views)
+        {
+            if (!chosen.Contains(v.Adapter.Id)) continue;
+            var ok = v.Use is LinkUse.Usable or LinkUse.SameRouter                 // ticked by hand: the user decides about the same router
+                || (v.Use == LinkUse.Metered && useMetered && !limited);           // paid data is not spent on going faster than the limit
+            if (ok && v.Link is { } link) links.Add(link);
+        }
+        return (links, links.Count == 0 ? "no other network is ready" : null);
+    }
 }

@@ -138,6 +138,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
     ("a connection pinned to a network leaves from its address, and never borrows another network's", PinnedConnections),
+    ("an extra network carries part of the file", ExtraNetworkCarriesBytes),
     ("which networks may be used: the rules", NetworkRules),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
@@ -3330,6 +3331,29 @@ static async Task RedirectTargetExpires()
 static NetLink Fake(string name, string address, bool metered = false) =>
     new("test-" + name, name, NetworkInterface.LoopbackInterfaceIndex, IPAddress.Parse(address), metered);
 
+/// <summary>Run with these as every download's extra networks, of any size. Fails when the lane code met something it didn't expect.</summary>
+static async Task WithNetworks(Func<IReadOnlyList<NetLink>> links, Func<Task> run)
+{
+    var previous = NetLinks.Override;
+    var (min, seconds) = (DownloadItem.LaneMinBytes, DownloadItem.LaneMinSeconds);
+    NetLinks.Override = _ => links();
+    DownloadItem.LaneMinBytes = 0;
+    DownloadItem.LaneMinSeconds = 0;
+    DownloadItem.LaneFault = null;
+    try
+    {
+        await run();
+        Check(DownloadItem.LaneFault is null, "the lane code met something unexpected: " + DownloadItem.LaneFault);
+    }
+    finally
+    {
+        NetLinks.Override = previous;
+        (DownloadItem.LaneMinBytes, DownloadItem.LaneMinSeconds) = (min, seconds);
+    }
+}
+
+static LaneInfo LaneOf(DownloadItem d, string name) => d.SnapshotLanes().Single(l => l.Name == name);
+
 static async Task PinnedConnections()
 {
     var body = RandomNumberGenerator.GetBytes(64 * KB);
@@ -3375,6 +3399,43 @@ static async Task PinnedConnections()
         Http.Retire(a);
         Http.Retire(b);
     }
+}
+
+static async Task ExtraNetworkCarriesBytes()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 30 };
+    await WithNetworks(() => [Fake("A", NetA), Fake("B", NetB, metered: true)], () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var statuses = Record(d);
+        var paid = DownloadItem.MeteredBytes;
+        var run = d.StartAsync();
+        var most = new int[3]; // the most connections each network had at once, as the download itself counts them
+        while (!run.IsCompleted)
+        {
+            var seen = d.SnapshotLanes();
+            for (var i = 0; i < seen.Length; i++) most[i] = Math.Max(most[i], seen[i].Connections);
+            await Task.Delay(2);
+        }
+        await run;
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        foreach (var remote in new[] { Own, NetA, NetB })
+            Check(server.BytesFrom(remote) > 512 * KB, $"{remote} carried {server.BytesFrom(remote)} bytes");
+        var lanes = d.SnapshotLanes();
+        Check(lanes.Length == 3 && lanes[0].Own && lanes.Skip(1).All(l => l.State == LaneState.Active), string.Join(", ", lanes));
+        Check(lanes.Sum(l => l.Bytes) == body.Length, $"the networks' bytes add up to {lanes.Sum(l => l.Bytes)}");
+        Check(LaneOf(d, "A").Bytes <= server.BytesFrom(NetA), "A is credited with more than it was sent");
+        Check(DownloadItem.MeteredBytes - paid == LaneOf(d, "B").Bytes && LaneOf(d, "B").Metered, "the metered network's bytes are not counted as paid data");
+        Check(most.SequenceEqual([4, 4, 4]), $"connections at once per network: {string.Join(", ", most)}; each may have 4");
+        // The check of a network: one probe, then two samples of 16 KiB the own route had already written.
+        var asked = server.Log.Where(r => r.Remote == NetA).Take(3).ToList();
+        Check(asked[0].Probe && asked.Skip(1).All(r => r.End - r.Start + 1 == 16 * KB), string.Join("; ", asked.Select(r => $"{r.Start}-{r.End}")));
+        Check(Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
+        Check(!Http.HasClient(Fake("A", NetA)) && !Http.HasClient(Fake("B", NetB)), "a network's client was kept after the last download let go of it");
+        NeverFailed(statuses, "two extra networks");
+    }));
 }
 
 static Task NetworkRules()

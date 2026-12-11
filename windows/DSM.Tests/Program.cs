@@ -158,6 +158,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the schedule is saved with the settings, and old settings still load", ScheduleSettingsFile),
     ("schedule arithmetic: starts, stops and days", ScheduleMath),
     ("the queue starts and pauses at its times", SchedulerStartsAndStops),
+    ("a start that was missed runs late only while it still makes sense", SchedulerMissedStarts),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4166,6 +4167,153 @@ static async Task SchedulerStartsAndStops()
         scheduler.Tick();
         await WaitUntil(() => items.All(i => i.Status == DownloadStatus.Completed), "the downloads to finish the next night", seconds: 40);
         foreach (var i in Enumerable.Range(0, 3)) Check(Same(body, Path.Combine(dir, $"f{i}.bin")), $"f{i}.bin differs");
+    });
+}
+
+static async Task SchedulerMissedStarts()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 60 };
+    var n = 0;
+    DownloadItem Add(DownloadQueue queue, bool start = false) => queue.Add(new AddRequest(server.BaseUrl + $"/file?m={++n}", FileName: $"m{n}.bin", StartNow: start));
+    ScheduleSettings Window() => new() { StartEnabled = true, StartTime = new(1, 0), StopEnabled = true, StopTime = new(7, 0), LastStart = At(13, 1), LastStop = At(13, 7) };
+    ScheduleSettings StartOnly() => new() { StartEnabled = true, StartTime = new(1, 0), LastStart = At(13, 1) };
+
+    // The app starts (or the PC wakes) inside the window: the start runs late.
+    await WithScheduler(Window(), At(14, 3), (queue, scheduler, _, said, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status != DownloadStatus.Paused && scheduler.Running, "late, inside the window");
+        Check(said.SequenceEqual([$"Scheduled start: 1 download, until {At(14, 7):t}."]), string.Join(" / ", said));
+        return Task.CompletedTask;
+    });
+    // After the window: nothing starts, and that is said, quietly.
+    await WithScheduler(Window(), At(14, 9), (queue, scheduler, _, said, _) =>
+    {
+        var notice = true;
+        scheduler.Said += (_, important) => notice = important;
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status == DownloadStatus.Paused && !scheduler.Running, "after the window");
+        Check(said.Count == 1 && said[0] == $"The scheduled start at {At(14, 1):t} was missed: the PC was asleep or off, or the app wasn't running." && !notice, string.Join(" / ", said));
+        Check(queue.Settings.Schedule.LastStart == At(14, 1) && queue.Settings.Schedule.LastStop == At(14, 7), "both are dealt with");
+        scheduler.Tick();
+        Check(said.Count == 1, "said once");
+        return Task.CompletedTask;
+    });
+    // No stop time, every day: an hour's grace.
+    await WithScheduler(StartOnly(), At(14, 1, 59), (queue, scheduler, _, _, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status != DownloadStatus.Paused, "59 minutes late");
+        return Task.CompletedTask;
+    });
+    await WithScheduler(StartOnly(), At(14, 2, 1), (queue, scheduler, _, said, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status == DownloadStatus.Paused && said.Count == 1 && said[0].Contains("was missed", StringComparison.Ordinal), "61 minutes late");
+        return Task.CompletedTask;
+    });
+    var patient = StartOnly();
+    patient.LateStartMinutes = 600;
+    await WithScheduler(patient, At(14, 9), (queue, scheduler, _, _, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status != DownloadStatus.Paused, "the grace is a setting");
+        return Task.CompletedTask;
+    });
+    // Once, with no stop time: whenever it is found. Then the schedule unticks itself.
+    await WithScheduler(new ScheduleSettings { StartEnabled = true, StartTime = new(1, 0), OnceOn = new DateOnly(2026, 12, 14) }, At(16, 9), (queue, scheduler, _, _, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status != DownloadStatus.Paused, "a one-time start found two days late");
+        Check(queue.Settings.Schedule is { StartEnabled: false, OnceOn: null }, "once is over");
+        scheduler.Tick();
+        Check(scheduler.Running, "the run it started is still the schedule's");
+        return Task.CompletedTask;
+    });
+    // Once, with a stop time that has passed: missed, and over.
+    await WithScheduler(new ScheduleSettings { StartEnabled = true, StartTime = new(1, 0), StopEnabled = true, StopTime = new(7, 0), OnceOn = new DateOnly(2026, 12, 14) }, At(14, 8), (queue, scheduler, _, said, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status == DownloadStatus.Paused && said.Count == 1 && said[0].Contains("was missed", StringComparison.Ordinal), "a one-time window that has passed");
+        Check(queue.Settings.Schedule is { StartEnabled: false, StopEnabled: false, OnceOn: null }, "once is over");
+        return Task.CompletedTask;
+    });
+    // Once, inside its window: the start runs, and the boxes stay until the stop has come too.
+    await WithScheduler(new ScheduleSettings { StartEnabled = true, StartTime = new(1, 0), StopEnabled = true, StopTime = new(7, 0), OnceOn = new DateOnly(2026, 12, 14) }, At(14, 1), async (queue, scheduler, clock, said, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status != DownloadStatus.Paused && queue.Settings.Schedule is { StartEnabled: true, StopEnabled: true }, "the one-time start");
+        await WaitUntil(() => item.Status == DownloadStatus.Downloading, "downloading");
+        clock.Set(At(14, 7));
+        scheduler.Tick();
+        await WaitUntil(() => item.Status == DownloadStatus.Paused, "the one-time stop");
+        Check(queue.Settings.Schedule is { StartEnabled: false, StopEnabled: false, OnceOn: null }, "once is over after its stop");
+    });
+    // A stop that passed while the PC slept is carried out when it wakes.
+    var handled = Window();
+    handled.LastStart = At(14, 1);
+    await WithScheduler(handled, At(14, 5), async (queue, scheduler, clock, said, _) =>
+    {
+        var item = Add(queue, start: true);
+        await WaitUntil(() => item.Status == DownloadStatus.Downloading, "downloading");
+        scheduler.Tick();
+        clock.Set(At(14, 9)); // asleep from 05:00 to 09:00
+        scheduler.Tick();
+        await WaitUntil(() => item.Status == DownloadStatus.Paused, "the late stop");
+        Check(said.SequenceEqual(["Scheduled stop: the downloads are paused."]), string.Join(" / ", said));
+    });
+    // But not when the app has only just started: what runs then was started after that stop.
+    handled = Window();
+    handled.LastStart = At(14, 1);
+    await WithScheduler(handled, At(14, 9), async (queue, scheduler, _, said, _) =>
+    {
+        var item = Add(queue, start: true); // as "/s" on the command line does
+        await WaitUntil(() => item.Status == DownloadStatus.Downloading, "downloading");
+        scheduler.Tick();
+        await Task.Delay(200);
+        Check(item.Status == DownloadStatus.Downloading && said.Count == 0, "a stop from before the app started stops nothing");
+        Check(queue.Settings.Schedule.LastStop == At(14, 7), "it is dealt with all the same");
+    });
+    // Asleep from one night into the next: the old stop is moot, the new start runs, and what was running keeps running.
+    handled = Window();
+    handled.LastStart = At(14, 1);
+    await WithScheduler(handled, At(14, 5), async (queue, scheduler, clock, said, _) =>
+    {
+        var running = Add(queue, start: true);
+        var paused = Add(queue);
+        await WaitUntil(() => running.Status == DownloadStatus.Downloading, "downloading");
+        scheduler.Tick();
+        clock.Set(At(15, 2));
+        scheduler.Tick();
+        await Task.Delay(200);
+        Check(running.Status is DownloadStatus.Downloading or DownloadStatus.Completed && paused.Status != DownloadStatus.Paused, $"{running.Status}, {paused.Status}");
+        Check(said.SequenceEqual([$"Scheduled start: 1 download, until {At(15, 7):t}."]), string.Join(" / ", said));
+        Check(queue.Settings.Schedule.LastStop == At(14, 7) && scheduler.Running, "the old stop is dealt with, the new run is on");
+    });
+    // A start that finds everything running already is still the schedule's run.
+    await WithScheduler(Window(), At(14, 0, 59), async (queue, scheduler, clock, said, _) =>
+    {
+        var item = Add(queue, start: true);
+        await WaitUntil(() => item.Status == DownloadStatus.Downloading, "downloading");
+        scheduler.Tick();
+        clock.Set(At(14, 1));
+        scheduler.Tick();
+        Check(scheduler.Running && said.SequenceEqual([$"Scheduled start: the downloads were already running, until {At(14, 7):t}."]), string.Join(" / ", said));
+    });
+    await WithScheduler(Window(), At(14, 1), (queue, scheduler, _, said, _) =>
+    {
+        scheduler.Tick();
+        Check(!scheduler.Running && said.SequenceEqual(["Scheduled start: there was nothing to download."]), string.Join(" / ", said));
+        return Task.CompletedTask;
     });
 }
 

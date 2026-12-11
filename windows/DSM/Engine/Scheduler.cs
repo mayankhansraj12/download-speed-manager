@@ -80,6 +80,19 @@ public sealed class Scheduler
             if (!moot) _run = null;
         }
 
+        // A one-time schedule that is over unchecks itself.
+        if (s.OnceOn is { } day)
+        {
+            var onceStart = s.StartEnabled ? day.ToDateTime(s.StartTime) : (DateTime?)null;
+            var onceStop = !s.StopEnabled ? null : onceStart is { } from ? Schedule.StopFor(s, from) : day.ToDateTime(s.StopTime);
+            if ((onceStart is null || s.LastStart >= onceStart) && (onceStop is null || s.LastStop >= onceStop))
+            {
+                s.StartEnabled = s.StopEnabled = false;
+                s.OnceOn = null;
+                changed = true;
+            }
+        }
+
         if (changed) _save();
     }
 

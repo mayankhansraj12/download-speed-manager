@@ -139,6 +139,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
     ("a connection pinned to a network leaves from its address, and never borrows another network's", PinnedConnections),
     ("an extra network carries part of the file", ExtraNetworkCarriesBytes),
+    ("a fast extra network takes most of a slow download", FastExtraNetwork),
+    ("a slow extra network gets little, and costs no more time than the takeover needs to notice it", SlowExtraNetwork),
     ("an extra network that drops never fails or parks the download", ExtraNetworkDrops),
     ("an extra network that goes silent is rested", ExtraNetworkGoesSilent),
     ("an extra network the server refuses is not used", ExtraNetworkRefused),
@@ -3443,6 +3445,41 @@ static async Task ExtraNetworkCarriesBytes()
         Check(Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
         Check(!Http.HasClient(Fake("A", NetA)) && !Http.HasClient(Fake("B", NetB)), "a network's client was kept after the last download let go of it");
         NeverFailed(statuses, "two extra networks");
+    }));
+}
+
+static async Task FastExtraNetwork()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    // The own route: 4 connections of 320 KiB/s, so 12.8 s alone. The extra network is ten times as fast.
+    using var server = new RangeServer(body) { DelayBy = r => r.Remote == Own ? 200 : 20 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(watch.Elapsed.TotalSeconds < 6, $"took {watch.Elapsed.TotalSeconds:F1} s; the own route alone needs 12.8 s");
+        Check(LaneOf(d, "A").Bytes > body.Length * 0.6, $"the fast network carried {LaneOf(d, "A").Bytes * 100 / body.Length} %");
+    }));
+}
+
+static async Task SlowExtraNetwork()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    // The own route alone: 4 connections of 3.2 MiB/s, 1.25 s. The extra network is ten times slower.
+    using var server = new RangeServer(body) { DelayBy = r => r.Remote == Own ? 20 : 200 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var watch = Stopwatch.StartNew();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        // The takeover of slow tails sees a connection's speed after 1.5 s, at a tick of one second: up to about 3 s late.
+        Check(watch.Elapsed.TotalSeconds < 1.25 + 3.5, $"took {watch.Elapsed.TotalSeconds:F1} s; the own route alone needs 1.25 s");
+        Check(LaneOf(d, "A").Bytes < body.Length * 0.3, $"the slow network carried {LaneOf(d, "A").Bytes * 100 / body.Length} %");
     }));
 }
 

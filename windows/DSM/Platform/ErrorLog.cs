@@ -11,7 +11,7 @@ public static class ErrorLog
     private static readonly Dictionary<string, DateTime> Recent = [];
     private static int _hooked;
 
-    public static string FilePath => Path.Combine(AppPaths.DataDir, "errors.log");
+    public static string FilePath => Path.Join(AppPaths.DataDir, "errors.log");
 
     /// <summary>Append one entry. The same source, type and message within a minute is written once.</summary>
     public static void Write(Exception? exception, string source)
@@ -32,7 +32,7 @@ public static class ErrorLog
                 var path = FilePath;
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 var file = new FileInfo(path);
-                if (file.Exists && file.Length > MaxBytes) File.Move(path, Path.Combine(file.DirectoryName!, "errors.old.log"), overwrite: true);
+                if (file.Exists && file.Length > MaxBytes) File.Move(path, Path.Join(file.DirectoryName!, "errors.old.log"), overwrite: true);
                 var time = now.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture);
                 File.AppendAllText(path, $"{time} [{AppPaths.VersionText}] {source}\n{exception?.ToString() ?? "(no details)"}\n\n");
             }

@@ -237,7 +237,7 @@ public sealed partial class DownloadItem
     public DateTime? WaitingSince { get; private set; }
 
     public string DisplayName => FileName ?? SuggestedName ?? Http.FileNameFromUrl(new Uri(Url));
-    public string? TargetPath => FileName is null || Folder.Length == 0 ? null : Path.Combine(Folder, FileName);
+    public string? TargetPath => FileName is null || Folder.Length == 0 ? null : Path.Join(Folder, FileName);
     private string PartPath => TargetPath + ".part";
     private string MetaPath => TargetPath + ".part.dsm";
     public bool IsRunning { get { lock (_sync) return _running is { IsCompleted: false }; } }

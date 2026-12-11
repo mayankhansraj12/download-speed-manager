@@ -53,7 +53,7 @@ public sealed class DownloadQueue
     public event Action<DownloadItem>? ItemProgress;
     public event Action<DownloadItem>? ItemCompleted;
 
-    private static string ListPath => Path.Combine(AppPaths.DataDir, "downloads.json");
+    private static string ListPath => Path.Join(AppPaths.DataDir, "downloads.json");
 
     public IReadOnlyList<DownloadItem> Items
     {

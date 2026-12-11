@@ -732,7 +732,7 @@ public sealed partial class DownloadItem
     {
         foreach (var candidate in Candidates(name))
         {
-            var target = Path.Combine(folder, candidate);
+            var target = Path.Join(folder, candidate);
             if (File.Exists(target)) continue;
             try
             {
@@ -760,7 +760,7 @@ public sealed partial class DownloadItem
         var part = PartPath;
         var meta = MetaPath;
         if (File.Exists(TargetPath))
-            FileName = Candidates(FileName!).First(c => !File.Exists(Path.Combine(Folder, c)));
+            FileName = Candidates(FileName!).First(c => !File.Exists(Path.Join(Folder, c)));
         File.Move(part, TargetPath!);
         TryDelete(meta);
     }

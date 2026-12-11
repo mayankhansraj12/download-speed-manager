@@ -10,11 +10,11 @@ public static class AppPaths
 
     /// <summary>Roaming data: settings and the download list.</summary>
     public static string DataDir { get; set; } =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppId);
+        Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), AppId);
 
     /// <summary>Machine-local data: browser integration manifests.</summary>
     public static string LocalDir { get; set; } =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppId);
+        Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppId);
 
     /// <summary>True when DSM_DATA_DIR gives this copy a private data folder (development and tests).
     /// Such a copy never writes the browser registration or the start-with-Windows entry.</summary>
@@ -27,7 +27,7 @@ public static class AppPaths
 
     /// <summary>The folders a DSM_DATA_DIR value asks for, or null when it is unset.</summary>
     public static (string DataDir, string LocalDir)? IsolatedFolders(string? dataDir) =>
-        string.IsNullOrEmpty(dataDir) ? null : (dataDir, Path.Combine(dataDir, "local"));
+        string.IsNullOrEmpty(dataDir) ? null : (dataDir, Path.Join(dataDir, "local"));
 
     /// <summary>Apply DSM_DATA_DIR: keep every file of this copy, and nothing else, in that folder.</summary>
     public static void UseDataDir(string? dataDir)
@@ -46,7 +46,7 @@ public static class AppPaths
 
     private static Version Normalize(Version? v) => v is null ? new Version(0, 0, 0) : new Version(v.Major, v.Minor, Math.Max(0, v.Build));
 
-    public static string ExecutablePath => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, AppId + ".exe");
+    public static string ExecutablePath => Environment.ProcessPath ?? Path.Join(AppContext.BaseDirectory, AppId + ".exe");
 }
 
 public static class Json

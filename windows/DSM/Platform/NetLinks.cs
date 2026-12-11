@@ -38,6 +38,23 @@ public static class NetLinks
     private static readonly string[] VirtualWords = ["hyper-v", "virtualbox", "vmware", "virtual", "vethernet", "loopback", "npcap"];
     private static readonly string[] PhoneWords = ["remote ndis", "rndis", "mobile device ethernet", "usb tethering"];
 
+    /// <summary>Settings, set by the queue (as <c>Http.PreferIPv4</c> is).</summary>
+    public static bool Enabled { get; set; }
+    public static IReadOnlyCollection<string> Chosen { get; set; } = [];
+    public static bool UseMetered { get; set; }
+
+    /// <summary>Tests: the extra networks of a download, instead of asking Windows.</summary>
+    internal static Func<Uri, IReadOnlyList<NetLink>>? Override;
+
+    /// <summary>Tests: the adapters, instead of asking Windows.</summary>
+    internal static Func<IReadOnlyList<Adapter>>? Adapters;
+
+    /// <summary>Tests: the local address Windows would use to reach a server, instead of asking the route table.</summary>
+    internal static Func<IPAddress, IPAddress?>? Route;
+
+    /// <summary>An address nobody has (TEST-NET-1): the route to it is the route to the internet in general.</summary>
+    public static readonly IPAddress Anywhere = IPAddress.Parse("192.0.2.1");
+
     public static LinkKind KindOf(Adapter a)
     {
         var text = (a.Description + " " + a.Name).ToLowerInvariant();
@@ -105,11 +122,47 @@ public static class NetLinks
         return (links, links.Count == 0 ? "no other network is ready" : null);
     }
 
+    /// <summary>The local address Windows would use to reach <paramref name="server"/>. Nothing is sent: a UDP socket
+    /// that is "connected" only asks the route table.</summary>
+    public static IPAddress? RouteTo(IPAddress server)
+    {
+        if (Route is { } fake) return fake(server);
+        try
+        {
+            using var socket = new Socket(server.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            socket.Connect(new IPEndPoint(server, 9));
+            return (socket.LocalEndPoint as IPEndPoint)?.Address;
+        }
+        catch (SocketException)
+        {
+            return null; // no route at all
+        }
+    }
+
+    /// <summary>The extra networks for a download from <paramref name="url"/>, whose server is at <paramref name="server"/>.</summary>
+    public static (IReadOnlyList<NetLink> Links, string? Why, string? Own) ExtraFor(Uri url, IPAddress? server, bool limited)
+    {
+        if (Override is { } fake) return (fake(url), null, null);
+        if (!Enabled || Chosen.Count == 0) return ([], null, null);
+        if (server is null || server.AddressFamily != AddressFamily.InterNetwork) return ([], "the server is reached over IPv6", null);
+        if (IPAddress.IsLoopback(server)) return ([], "the server is this PC", null);
+        try
+        {
+            if (HttpClient.DefaultProxy.GetProxy(url) is { } proxy && proxy != url && !HttpClient.DefaultProxy.IsBypassed(url))
+                return ([], "downloads go through a proxy", null);
+        }
+        catch (Exception ex) when (ex is PlatformNotSupportedException or InvalidOperationException) { /* no proxy to ask */ }
+        var views = Describe(Read(), RouteTo(server));
+        var (links, why) = Extra(views, Chosen, UseMetered, limited);
+        return (links, why, views.FirstOrDefault(v => v.Use == LinkUse.OwnRoute)?.Adapter.Name);
+    }
+
     /// <summary>Every adapter with what Windows knows about it. Slow (tens of milliseconds, an ARP question per gateway the
     /// first time): not for the UI thread. <paramref name="keep"/>: adapters to list also when they are not connected.</summary>
     public static IReadOnlyList<Adapter> Read(IReadOnlyCollection<string>? keep = null)
     {
-        keep ??= [];
+        if (Adapters is { } fake) return fake();
+        keep ??= Chosen;
         var nlm = ReadConnections();
         var list = new List<Adapter>();
         foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())

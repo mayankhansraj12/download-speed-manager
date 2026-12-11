@@ -35,6 +35,9 @@ NetworkWatch.Override = () => NetState.Online;
 // "Unknown" free space: a nearly full temp drive must not fail a download test. Disk tests set their own and put this back.
 Func<string, long?> unknownSpace = _ => null;
 DiskSpace.FreeOverride = unknownSpace;
+// No test asks Windows for its adapters or its routes: a PC with a VPN or a phone plugged in must give the same results.
+NetLinks.Adapters = () => [];
+NetLinks.Route = _ => null;
 // No test takes a real power request by accident; KeepAwakeWithWindows asks Windows on purpose and puts this back.
 KeepAwake.Apply = _ => true;
 // No test sleeps, hibernates or shuts down the PC. Tests that need to see the call put their own hook here and restore this one.

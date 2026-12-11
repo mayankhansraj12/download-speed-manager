@@ -40,7 +40,9 @@ internal sealed partial class MainForm
             NeedsSelection(Item("&Open", Glyphs.OpenFile, (_, _) => OpenSelected(), keyText: "Enter")),
             NeedsSelection(Item("Open f&older", Glyphs.Folder, (_, _) => OpenFolder())),
             NeedsSelection(Item("&Copy link", Glyphs.Copy, (_, _) => CopyLink(), keyText: "Ctrl+C")),
-            NeedsSelection(Item("Proper&ties", Glyphs.Info, (_, _) => ShowSelectedProgress(), keyText: "Alt+Enter")),
+            new ToolStripSeparator(),
+            NeedsSelection(Item("Sho&w progress", Glyphs.Speed, (_, _) => ShowSelectedProgress())),
+            NeedsSelection(Item("Proper&ties", Glyphs.Info, (_, _) => ShowSelectedProperties(), keyText: "Alt+Enter")),
         ]);
 
         var speed = new ToolStripMenuItem("&Speed limit", Glyphs.Render(Glyphs.Speed, 16));
@@ -152,7 +154,7 @@ internal sealed partial class MainForm
         }
         if (keyData == (Keys.Alt | Keys.Enter) && _list.Focused)
         {
-            ShowSelectedProgress(); // Properties, as in Explorer
+            ShowSelectedProperties(); // as in Explorer
             return true;
         }
         return base.ProcessCmdKey(ref msg, keyData);
@@ -188,13 +190,14 @@ internal sealed partial class MainForm
             Item("Copy link", Glyphs.Copy, (_, _) => CopyLink()),
             Item("Delete…", Glyphs.Delete, (_, _) => DeleteSelected(), tint: Theme.Danger),
             new ToolStripSeparator(),
-            Item("Properties", Glyphs.Info, (_, _) => ShowSelectedProgress()),
+            Item("Show progress", Glyphs.Speed, (_, _) => ShowSelectedProgress()),
+            Item("Properties", Glyphs.Info, (_, _) => ShowSelectedProperties()),
         ]);
         _rowMenu.Opening += (_, e) => e.Cancel = _list.SelectedItems.Count == 0;
         _list.KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Delete) DeleteSelected();
-            else if (e.KeyCode == Keys.Enter && e.Alt) ShowSelectedProgress();
+            else if (e.KeyCode == Keys.Enter && e.Alt) ShowSelectedProperties();
             else if (e.KeyCode == Keys.Enter) OpenSelected();
             // Space on a selected row pauses or resumes. Windows keeps its own meaning elsewhere: Ctrl+Space toggles the
             // selection, and Space on a row that isn't selected selects it.
@@ -347,6 +350,11 @@ internal sealed partial class MainForm
     private void ShowSelectedProgress()
     {
         foreach (var d in Selected().Take(5)) _shell.ShowProgress(d);
+    }
+
+    private void ShowSelectedProperties()
+    {
+        foreach (var d in Selected().Take(5)) _shell.ShowProperties(d);
     }
 
     private void AddFromClipboard()

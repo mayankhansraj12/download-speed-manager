@@ -451,6 +451,7 @@ internal sealed class Shell : ApplicationContext
             };
             _properties[item.Id] = form = created;
         }
+        if (Headless) return form; // tests: no window appears on the desktop
         form.Show();
         if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal;
         form.Activate();

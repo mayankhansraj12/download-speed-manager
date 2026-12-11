@@ -7,7 +7,7 @@ var DSM =
     // the two equal in the source. An extension page reads this file from the folder every time it opens; the
     // background worker keeps the copy it was registered with. So a worker whose VERSION differs from
     // chrome.runtime.getManifest().version is older code than the manifest the browser has loaded.
-    const VERSION = "1.7.0";
+    const VERSION = "1.8.0";
 
     // Same categories as the Windows app.
     const CATEGORIES = {

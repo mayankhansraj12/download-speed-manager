@@ -9,6 +9,44 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-11
+
+### Added
+
+- **Checksums.** Give a download the checksum its website shows (**New download → Checksum**, or
+  **Downloads → Checksum…** at any time) and the finished file is compared with it before it gets its name.
+  SHA-256, SHA-384 and SHA-512 are read in every form they are usually copied in, also as a line of a
+  checksum file or the output of `certutil`; **Paste** takes one from the clipboard. MD5 and SHA-1 are
+  accepted too, with a note that they only show the file arrived undamaged.
+- The list says what was found: **Complete, verified** or **Complete, intact** in green, **Checksum
+  doesn't match** in red, **Complete, not verified** in yellow. Properties, the completion dialog and the
+  notification say whose checksum the file was compared with.
+- A file that doesn't match is **kept**. Nothing is deleted or downloaded again by itself: the completion
+  dialog and the Checksum window offer **Download again…** and **Delete file…**, and opening the file
+  from the app asks first.
+- Checksums that servers publish are used without asking: the `Repr-Digest`, `Digest`, `x-goog-hash` and
+  (for a reply with the whole file) `Content-Digest` and `Content-MD5` headers, also when the download's
+  own site names the checksum and sends the download on to a mirror; and, for programs, archives and disc
+  images, a checksum file next to the address (`name.sha256`, `SHA256SUMS`, `checksums.txt`,
+  `SHA256SUMS.txt`, `name.sha512`). That search sends neither the download's sign-in nor its link's token,
+  and **Options → Save to** turns it off. A file is called "verified" only against a checksum you gave or
+  its own site named; a match with what its server says is called "intact".
+- **The SHA-256 of any finished file**: **Downloads → Checksum…**, **Check now**, **Copy**. Properties
+  shows it once it is known.
+- While a file is checked the list shows **Verifying… 42%**. **Pause** (in the progress window: **Skip
+  check**) ends the check and keeps the finished download; **Check now** does it later. A download that is
+  only being checked no longer counts against **Downloads at the same time**.
+- `--checksum <value>` on the command line.
+- Node.js engine and web interface: `checksum` when a download is added or changed, `POST
+  /api/downloads/<id>/verify`, the digest headers, a checksum field and **Verify** and **Copy SHA-256**
+  buttons in the page, and `--checksum` on the command line (exit code 3 when the file doesn't match).
+
+### Changed
+
+- A download whose transfer is done is finished only after its checksum was compared, when it has one.
+  On a large file that takes a moment: about a second per gigabyte on a fast drive, longer on a hard disk.
+- Node.js engine: the progress file is no longer written once the transfer is done.
+
 ## [1.7.0] - 2026-12-11
 
 ### Added

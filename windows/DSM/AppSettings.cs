@@ -24,6 +24,16 @@ public sealed class AppSettings
     public int UpdateCheckHours { get; set; } = 6; // how often to check: 1, 6 or 24
     public DateTime? LastUpdateCheck { get; set; }
 
+    /// <summary>
+    /// No box in Options: "PerMonitorV2" makes text sharp on a second screen with another scale, and is still being tried
+    /// (the windows are built for one scale). Anything else means "SystemAware", Microsoft's advice for Windows Forms.
+    /// </summary>
+    public string DpiMode { get; set; } = "SystemAware";
+
+    /// <summary>The mode to start in, from <see cref="DpiMode"/>.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public HighDpiMode StartDpiMode => string.Equals(DpiMode, "PerMonitorV2", StringComparison.OrdinalIgnoreCase) ? HighDpiMode.PerMonitorV2 : HighDpiMode.SystemAware;
+
     private static string FilePath => Path.Combine(AppPaths.DataDir, "settings.json");
 
     public static AppSettings Load() => Json.Read<AppSettings>(FilePath) ?? new AppSettings();

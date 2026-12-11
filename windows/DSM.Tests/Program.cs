@@ -127,6 +127,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("no colour outside the palette", NoColourOutsideThePalette),
     ("a contrast switch builds the main window again", ContrastSwitchRebuilds),
     ("sizes that hold text follow the font", TextSizes),
+    ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -3134,3 +3135,19 @@ static Task TextSizes()
     }
     return Task.CompletedTask;
 }
+
+static Task DpiModeSetting() => WithTemp(dir =>
+{
+    // The mode itself is per process and can't be tried here; the setting that picks it can.
+    Check(new AppSettings().StartDpiMode == HighDpiMode.SystemAware, "the default must stay SystemAware");
+    var file = Path.Combine(dir, "settings.json");
+    File.WriteAllText(file, """{ "dpiMode": "PerMonitorV2", "theme": "Light" }""");
+    var read = Json.Read<AppSettings>(file)!;
+    Check(read.DpiMode == "PerMonitorV2" && read.StartDpiMode == HighDpiMode.PerMonitorV2, $"read '{read.DpiMode}'");
+    Json.WriteAtomic(file, read);
+    Check(File.ReadAllText(file).Contains("\"dpiMode\": \"PerMonitorV2\"", StringComparison.Ordinal), "dpiMode is not written back as it was");
+    Check(!File.ReadAllText(file).Contains("startDpiMode", StringComparison.OrdinalIgnoreCase), "a worked-out value was saved as a setting");
+    foreach (var odd in new[] { "", "PerMonitor", "Unaware", "nonsense" })
+        Check(new AppSettings { DpiMode = odd }.StartDpiMode == HighDpiMode.SystemAware, $"'{odd}' must mean SystemAware");
+    return Task.CompletedTask;
+});

@@ -26,11 +26,12 @@ internal static class Program
         }
         if (command.Type == "exit") return 0; // nothing running, nothing to close
 
+        var settings = AppSettings.Load(); // before the start-up code: it only reads a file
+        // Must come before ApplicationConfiguration.Initialize(): the first call decides, and Initialize() makes one for SystemAware.
+        if (settings.StartDpiMode == HighDpiMode.PerMonitorV2) Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         ApplicationConfiguration.Initialize();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, e) => ReportCrash(e.Exception);
-
-        var settings = AppSettings.Load();
 #if DEBUG
         // Screenshots in a contrast theme or at a larger Windows Text size, without changing either setting:
         // DSM_CAPTURE_CONTRAST=1 and DSM_CAPTURE_TEXT=150 (percent). The text size is what Windows Forms applies by itself.

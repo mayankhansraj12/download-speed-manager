@@ -193,6 +193,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("checksums are saved with the list and read back", ChecksumsInTheList),
     ("a download being checked gives up its place, and one file is read at a time", VerifyingFreesItsPlace),
     ("checking a finished file again doesn't set off the action after the downloads", CheckIsNotAnEnd),
+    ("a server's digest headers are used, and never against the user's own value", DigestHeaders),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -6021,6 +6022,53 @@ static async Task CheckIsNotAnEnd()
         await Ticks(scheduler);
         lock (due) Check(due.Count == 0, "a finished file checked again is not a download that ended: " + string.Join(", ", due));
         scheduler.Armed = WhenDone.Nothing;
+    });
+}
+
+static async Task DigestHeaders()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    var right = Convert.ToBase64String(SHA256.HashData(body));
+    var wrong = Convert.ToBase64String(SHA256.HashData("another file"u8));
+    async Task<DownloadItem> Run(Func<RangeServer.Request, string> extra, string path = "/file", string? own = null)
+    {
+        using var server = new RangeServer(body) { Extra = extra };
+        DownloadItem? item = null;
+        await WithTemp(async dir =>
+        {
+            var d = item = own is null ? New(server.BaseUrl + path, dir, 4) : Expecting(server.BaseUrl + path, dir, 4, own);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, d.Error);
+            Check(Same(body, d.TargetPath!), "content differs");
+        });
+        return item!;
+    }
+
+    var good = await Run(_ => $"Repr-Digest: sha-256=:{right}:\r\n");
+    Check(good.Verify == VerifyState.Verified && good.ExpectedFrom == ChecksumFrom.Server && good.ExpectedWhere == "127.0.0.1", $"Repr-Digest: {good.Verify} from {good.ExpectedFrom} ({good.ExpectedWhere})");
+    var old = await Run(_ => $"Digest: SHA-256={right}\r\n");
+    Check(old.Verify == VerifyState.Verified, $"Digest: {old.Verify}");
+    var bad = await Run(_ => $"Repr-Digest: sha-256=:{wrong}:\r\n");
+    Check(bad.Verify == VerifyState.Mismatch && bad.Status == DownloadStatus.Completed, $"a file that isn't what its server says: {bad.Verify}");
+    // A server that takes "Digest" to mean "of this reply": the probe's reply carries one byte.
+    var misread = await Run(r => $"Digest: SHA-256={Convert.ToBase64String(SHA256.HashData(body.AsSpan((int)r.Start, (int)((r.End ?? body.Length - 1) - r.Start + 1))))}\r\n");
+    Check(misread.Verify == VerifyState.None && misread.Expected is null && misread.Sha256 == Sha(body), $"a digest of the reply is not held against the file: {misread.Verify}");
+    var part = await Run(_ => $"Content-MD5: {Convert.ToBase64String(MD5.HashData("x"u8))}\r\nContent-Digest: sha-256=:{wrong}:\r\n");
+    Check(part.Expected is null && part.Verify == VerifyState.None, "headers about one part's content are not used");
+    var whole = await Run(_ => $"Content-MD5: {Convert.ToBase64String(MD5.HashData(body))}\r\n", "/norange");
+    Check(whole.Verify == VerifyState.Verified && whole.Expected is { Algorithm: "md5", Legacy: true }, $"Content-MD5 with the whole file: {whole.Verify}");
+    var own = await Run(_ => $"Repr-Digest: sha-256=:{wrong}:\r\n", own: Sha(body));
+    Check(own.Verify == VerifyState.Verified && own.ExpectedFrom == ChecksumFrom.You, "the user's own value is never replaced by the server's");
+
+    // The link's own site names the checksum and sends the download on to another server (Metalink/HTTP, as MirrorBrain does).
+    using var mirror = new RangeServer(body);
+    using var site = new RangeServer(body) { Location = () => mirror.BaseUrl + "/file", Extra = _ => $"Digest: SHA-256={right}\r\n" };
+    await WithTemp(async dir =>
+    {
+        var d = New(site.BaseUrl + "/redirect", dir, 4);
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && d.Verify == VerifyState.Verified, $"{d.Status}, {d.Verify}: {d.Error}");
+        Check(d.ExpectedFrom == ChecksumFrom.Site && d.ExpectedWhere == "127.0.0.1", $"said by the site, not by the mirror: {d.ExpectedFrom} ({d.ExpectedWhere})");
     });
 }
 

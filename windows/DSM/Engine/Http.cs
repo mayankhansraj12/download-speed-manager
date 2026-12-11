@@ -30,7 +30,15 @@ public sealed class StorageError(string message, Exception? inner = null) : IOEx
 public enum ValidatorMatch { None, Same, Differ }
 
 public sealed record ProbeResult(Uri FinalUri, long? Size, bool Resumable, string? ETag, string? LastModified,
-    string? ContentType, string FileName);
+    string? ContentType, string FileName)
+{
+    /// <summary>The checksum the reply's headers give for the whole file, when they give one.</summary>
+    public Checksum? Digest { get; init; }
+
+    /// <summary>The host that said so, when it was the download's own site on a redirect to another server; null when
+    /// the server that sends the file said it.</summary>
+    public string? DigestSite { get; init; }
+}
 
 public static partial class Http
 {
@@ -133,7 +141,8 @@ public static partial class Http
     /// for, when <paramref name="url"/> is a redirect target that is asked directly. They only ever go to its site, and once
     /// a hop leaves that site they are dropped for good.</summary>
     public static async Task<(HttpResponseMessage Response, Uri FinalUri)> GetAsync(Uri url,
-        IReadOnlyDictionary<string, string> headers, long? from, long? to, string? ifRange, CancellationToken ct, Uri? credentialsFor = null)
+        IReadOnlyDictionary<string, string> headers, long? from, long? to, string? ifRange, CancellationToken ct, Uri? credentialsFor = null,
+        Action<Uri, HttpResponseMessage>? onRedirect = null)
     {
         var uri = url;
         var firstAuthority = (credentialsFor ?? url).GetLeftPart(UriPartial.Authority);
@@ -159,6 +168,7 @@ public static partial class Http
             var code = (int)response.StatusCode;
             if (code is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
             {
+                onRedirect?.Invoke(uri, response); // a redirector may say what the file should hash to (Metalink/HTTP)
                 response.Dispose();
                 if (hop >= 10) throw new DownloadError("Too many redirects");
                 uri = location.IsAbsoluteUri ? location : new Uri(uri, location);
@@ -242,11 +252,20 @@ public static partial class Http
     /// <summary>Discover size, range support, validators and a file name without downloading the body.</summary>
     public static async Task<ProbeResult> ProbeAsync(Uri url, IReadOnlyDictionary<string, string> headers, CancellationToken ct)
     {
-        var (response, finalUri) = await GetAsync(url, headers, 0, 0, null, ct);
+        Checksum? onTheWay = null;
+        string? site = null, siteAt = null;
+        var (response, finalUri) = await GetAsync(url, headers, 0, 0, null, ct, onRedirect: (from, reply) =>
+        {
+            // The first site that names a checksum on the way counts: it is the one the link belongs to.
+            if (onTheWay is null && Checksums.FromHeaders(reply, whole: false) is { } sum) (onTheWay, site, siteAt) = (sum, from.Host, from.Authority);
+        });
         using (response)
         {
             var code = (int)response.StatusCode;
             if (code >= 400 && code != 416) throw new HttpStatusError(code, finalUri.Host);
+            // Said by another site than the one that sends the file: the stronger word. Otherwise the file's own server's.
+            if (siteAt == finalUri.Authority) site = null;
+            var digest = onTheWay ?? Checksums.FromHeaders(response, whole: code == 200);
             long? size = null;
             var resumable = false;
             if (code is 206 or 416 && response.Content.Headers.ContentRange?.Length is long total)
@@ -260,7 +279,7 @@ public static partial class Http
             }
             return new ProbeResult(finalUri, size, resumable, response.Headers.ETag?.ToString(),
                 response.Content.Headers.LastModified?.ToString("R"),
-                response.Content.Headers.ContentType?.MediaType, FileNameFrom(response, finalUri));
+                response.Content.Headers.ContentType?.MediaType, FileNameFrom(response, finalUri)) { Digest = digest, DigestSite = site };
         }
     }
 

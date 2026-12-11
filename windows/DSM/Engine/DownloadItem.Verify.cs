@@ -164,6 +164,12 @@ public sealed partial class DownloadItem
             }
             Phase(verifying: true, looking: false);
             var hashes = inline is not null && inline.ContainsKey(expected.Algorithm) ? inline : await HashAsync(PartPath, Wanted(), ct);
+            // A server that misreads the Digest header describes its reply (nothing, or the one byte that was asked for)
+            // instead of the file. Such a value says nothing about the file: forget it rather than call the file wrong.
+            if (ExpectedFrom is ChecksumFrom.Server or ChecksumFrom.Site && hashes[expected.Algorithm] != expected.Hex && DescribesAReply(expected, PartPath))
+            {
+                lock (_sync) Expected = null;
+            }
             Remember(hashes);
         }
         catch (OperationCanceledException)
@@ -200,6 +206,18 @@ public sealed partial class DownloadItem
         }
         CheckedStamp = null;
         _inline = null;
+    }
+
+    /// <summary>What the server's reply says the file should hash to. The user's own word is never replaced.</summary>
+    private void Adopt(Checksum? sum, ChecksumFrom from, string? where)
+    {
+        lock (_sync)
+        {
+            if (sum is null || (Expected is not null && ExpectedFrom <= from)) return; // nothing, or nothing better
+            Expected = sum;
+            ExpectedFrom = from;
+            ExpectedWhere = where;
+        }
     }
 
     private void Remember(Dictionary<string, string> hashes)
@@ -265,6 +283,14 @@ public sealed partial class DownloadItem
         {
             OnePass.Release();
         }
+    }
+
+    private static bool DescribesAReply(Checksum expected, string path)
+    {
+        Span<byte> first = stackalloc byte[1];
+        using var file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var read = RandomAccess.Read(file, first, 0);
+        return expected.Hex == Checksums.Of(expected.Algorithm, []) || expected.Hex == Checksums.Of(expected.Algorithm, first[..read]);
     }
 
     private static string Unreadable(Exception ex) => (ex.HResult & 0xFFFF) is 32 or 33

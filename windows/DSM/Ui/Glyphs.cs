@@ -31,6 +31,7 @@ internal static class Glyphs
     public const char Copy = '';
     public const char Info = '';
     public const char Search = '';
+    public const char Globe = '\uE774';
     public const char Cancel = '';
 
     private static readonly Dictionary<(char, int, int), Bitmap> Cache = [];

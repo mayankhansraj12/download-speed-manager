@@ -4205,7 +4205,7 @@ static Task AccessibleValues() => OnUi(async (shell, queue, _) =>
     var options = new OptionsForm(shell, OptionsTab.Browser);
     ShowOffScreen(options);
     var sections = AllControls(options).OfType<RadioButton>().ToList();
-    Check(sections.Count == 6 && sections.All(s => s.AccessibleRole == AccessibleRole.PageTab), "the sections of Options aren't tabs");
+    Check(sections.Count == 7 && sections.All(s => s.AccessibleRole == AccessibleRole.PageTab), "the sections of Options aren't tabs");
     Check(sections.Single(s => s.Checked).Text == "Browser", "the wrong section is selected");
     options.Close();
 

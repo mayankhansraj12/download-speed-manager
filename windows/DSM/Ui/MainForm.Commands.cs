@@ -40,6 +40,8 @@ internal sealed partial class MainForm
             NeedsSelection(Item("&Open", Glyphs.OpenFile, (_, _) => OpenSelected(), keyText: "Enter")),
             NeedsSelection(Item("Open f&older", Glyphs.Folder, (_, _) => OpenFolder())),
             NeedsSelection(Item("&Copy link", Glyphs.Copy, (_, _) => CopyLink(), keyText: "Ctrl+C")),
+            NeedsUnfinished(Item("Refresh &address…", Glyphs.Link, (_, _) => RefreshSelected())),
+            NeedsUnfinished(Item("Restart from the &beginning…", Glyphs.Download, (_, _) => RestartSelected())),
             new ToolStripSeparator(),
             NeedsSelection(Item("Sho&w progress", Glyphs.Speed, (_, _) => ShowSelectedProgress())),
             NeedsSelection(Item("Proper&ties", Glyphs.Info, (_, _) => ShowSelectedProperties(), keyText: "Alt+Enter")),
@@ -190,6 +192,8 @@ internal sealed partial class MainForm
             Item("Copy link", Glyphs.Copy, (_, _) => CopyLink()),
             Item("Delete…", Glyphs.Delete, (_, _) => DeleteSelected(), tint: Theme.Danger),
             new ToolStripSeparator(),
+            NeedsUnfinished(Item("Refresh address…", Glyphs.Link, (_, _) => RefreshSelected())),
+            NeedsUnfinished(Item("Restart from the beginning…", Glyphs.Download, (_, _) => RestartSelected())),
             Item("Show progress", Glyphs.Speed, (_, _) => ShowSelectedProgress()),
             Item("Properties", Glyphs.Info, (_, _) => ShowSelectedProperties()),
         ]);
@@ -229,6 +233,12 @@ internal sealed partial class MainForm
         return item;
     }
 
+    private ToolStripItem NeedsUnfinished(ToolStripItem item)
+    {
+        _needsUnfinished.Add(item);
+        return item;
+    }
+
     internal static void FillSpeedMenu(ToolStripItemCollection items, Shell shell)
     {
         items.Clear();
@@ -252,6 +262,11 @@ internal sealed partial class MainForm
         foreach (var item in _needsSelection)
         {
             if (item.Enabled != any) item.Enabled = any;
+        }
+        var unfinished = Selected().Any(d => d.Status != DownloadStatus.Completed);
+        foreach (var item in _needsUnfinished)
+        {
+            if (item.Enabled != unfinished) item.Enabled = unfinished;
         }
     }
 
@@ -350,6 +365,32 @@ internal sealed partial class MainForm
     private void ShowSelectedProgress()
     {
         foreach (var d in Selected().Take(5)) _shell.ShowProgress(d);
+    }
+
+    private void RefreshSelected()
+    {
+        if (Selected().FirstOrDefault(d => d.Status != DownloadStatus.Completed) is { } d) _shell.ShowRefresh(d);
+    }
+
+    /// <summary>Download the selection again from the beginning, after asking: what is on disk is discarded.</summary>
+    private async void RestartSelected()
+    {
+        var items = Selected().Where(d => d.Status != DownloadStatus.Completed).ToList();
+        if (items.Count == 0) return;
+        var onDisk = items.Sum(d => d.Received);
+        var restart = new TaskDialogButton("Restart");
+        var page = new TaskDialogPage
+        {
+            Caption = "Download Speed Manager",
+            Heading = items.Count == 1 ? $"Download \"{items[0].DisplayName}\" again from the beginning?" : $"Download {items.Count} files again from the beginning?",
+            Text = onDisk > 0 ? $"The {Format.Bytes(onDisk)} already downloaded will be discarded." : "Nothing has been downloaded yet.",
+            Icon = TaskDialogIcon.Warning,
+            Buttons = { restart, TaskDialogButton.Cancel },
+            DefaultButton = TaskDialogButton.Cancel,
+        };
+        if (TaskDialog.ShowDialog(this, page) != restart) return;
+        foreach (var d in items) await _shell.Queue.RestartAsync(d);
+        Announcer.Say(Did("Restarted", items));
     }
 
     private void ShowSelectedProperties()

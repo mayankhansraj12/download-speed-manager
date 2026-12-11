@@ -30,6 +30,7 @@ internal sealed partial class MainForm : Form
     private readonly Dictionary<string, ListViewItem> _rows = [];
     private readonly Dictionary<string, string> _navLabels = []; // what each sidebar row shows; its Text is what a screen reader reads
     private readonly List<ToolStripItem> _needsSelection = [];
+    private readonly List<ToolStripItem> _needsUnfinished = []; // enabled while the selection holds a download that isn't complete
     private string _filter = "All";
     private bool _listDirty = true;
     private int _hoverRow = -1;

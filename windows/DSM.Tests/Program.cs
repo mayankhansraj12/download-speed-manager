@@ -120,6 +120,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a new address gets the session only on the same site, or when a fresh one is given", RebindSession),
     ("a check of a new address gives way to a start, a cancel and a restart", RebindRaces),
     ("a new address works after a restart of the app", RebindAfterRestart),
+    ("Restart from the beginning downloads the whole file again", RestartFromQueue),
     ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
@@ -129,6 +130,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Properties shows what a download knows, with every field in reach of Tab", PropertiesWindow),
     ("Properties never shows a cookie", PropertiesKeepsSecrets),
     ("Properties opens a window for each selected download, at most five", PropertiesCommand),
+    ("Refresh address and Restart need a download that isn't complete", UnfinishedCommands),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
@@ -2737,6 +2739,23 @@ static Task PropertiesCommand() => OnUi(async (shell, queue, _) =>
     foreach (var form in open.Values.Cast<Form>().ToList()) form.Dispose();
 }, [.. SampleList(), Paused("a5", "one.zip"), Paused("a6", "two.zip")]);
 
+static Task UnfinishedCommands() => OnUi(async (shell, queue, _) =>
+{
+    var main = shell.MainWindow;
+    ShowOffScreen(main);
+    await Task.Delay(700); // the window fills its list from a 500 ms timer
+    var list = Only<ListView>(main);
+    ListViewItem Row(string name) => list.Items.Cast<ListViewItem>().Single(r => r.Text == name);
+    bool Enabled() => MenuItem(main, "Refresh &address…").Enabled && MenuItem(main, "Restart from the &beginning…").Enabled;
+    Row("setup.iso").Selected = true;
+    Check(!Enabled(), "a complete download offers Refresh address or Restart");
+    Row("holiday.mp4").Selected = true;
+    Check(Enabled(), "a selection with a paused download doesn't offer them");
+    Row("setup.iso").Selected = false;
+    Row("holiday.mp4").Selected = false;
+    Check(!Enabled(), "nothing selected, and still enabled");
+}, SampleList());
+
 /// <summary>A paused download of the sample kind, for lists that need more rows.</summary>
 static DownloadRecord Paused(string id, string name) => new()
 {
@@ -2994,6 +3013,26 @@ static async Task RebindAfterRestart()
         Check(item.Status == DownloadStatus.Completed, item.Error);
         Check(Same(body, item.TargetPath!), "content differs");
         Check(b.BytesServed < body.Length - MB, $"the new address served {b.BytesServed} bytes: the download started over");
+        await queue.ShutdownAsync();
+    });
+}
+
+static async Task RestartFromQueue()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithDataDir(async dir =>
+    {
+        var queue = SecretsQueue(dir);
+        var item = queue.Add(new AddRequest(server.BaseUrl + "/file", Connections: 4));
+        await WaitUntil(() => item.Received >= 2 * MB, "the first 2 MB");
+        await queue.RestartAsync(item); // pauses the running download, then starts it again
+        var servedBefore = server.BytesServed;
+        await WaitUntil(() => item.Status is DownloadStatus.Completed or DownloadStatus.Error, "the download to finish", 30);
+        Check(item.Status == DownloadStatus.Completed && Same(body, item.TargetPath!), $"{item.Status}: {item.Error}");
+        Check(server.BytesServed - servedBefore >= body.Length, $"{server.BytesServed - servedBefore} bytes after the restart: it continued");
+        await queue.RestartAsync(item);
+        Check(item.Status == DownloadStatus.Completed && File.Exists(item.TargetPath), "a complete download was restarted");
         await queue.ShutdownAsync();
     });
 }

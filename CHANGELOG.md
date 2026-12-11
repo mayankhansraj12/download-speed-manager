@@ -9,6 +9,41 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-11
+
+### Added
+
+- A scheduler. **Options → Scheduler** starts the downloads at a time and pauses them at another, every
+  day, on the days you choose, or once. A start does what **Resume all** does, so downloads added with
+  **Download later** wait for it. If the PC was asleep or the app wasn't running at that time, the start
+  runs when they are back, as long as the pause time hasn't passed (or within an hour, when there is
+  none). A night's run that a restart of Windows interrupts continues afterwards.
+- A start time for a single download: tick **Start at** in **New download**, or use **Downloads → Start
+  at…**. The download waits, shows "Starts 01:00" in the list, its progress window and Properties, and
+  starts by itself.
+- Speed limits by time of day (**Options → Connection**): for example 1 MB/s from 09:00 to 18:00 on
+  weekdays and no limit at night. During its hours such a limit replaces the overall limit. A limit you
+  choose in the speed menu during those hours holds until the schedule's limit changes.
+- After the downloads: exit the app, put the PC to sleep, hibernate it or shut it down. **Tools → When
+  downloads finish** sets it for one time; **Options → Scheduler** sets it for the runs the schedule
+  starts. A countdown of 60 seconds comes first, and Cancel, Esc or Enter stops it. It never happens while
+  someone else is signed in to the PC, never closes a program with unsaved work by force, and never
+  follows a pause by hand. On battery below 20 %, sleep becomes hibernate. Only what your PC can do is
+  offered: a PC with Modern Standby has no "sleep" in the list.
+- **Wake the PC from sleep for a start** (off by default). Windows decides whether it wakes; Options
+  says what your power plan allows.
+- The status bar shows what the schedule does next ("Next start tomorrow 01:00", "Scheduled downloads run
+  until 07:00, then hibernate") and a scheduled limit ("Limit 1 MB/s until 18:00 (schedule)").
+- Node.js engine: a daily start and stop and speed limits by time of day, through `schedule` in
+  `PUT /api/settings` and a small form in the web page.
+
+### Changed
+
+- **Resume all** and `/s` leave a download alone while it waits for a start time of its own.
+- The Options window is taller, so the Connection page shows its list of limits without scrolling.
+- A copy started with a test data folder (`DSM_DATA_DIR`) never sleeps, hibernates or shuts down the PC
+  and arms no wake timer. It shows where it would have.
+
 ## [1.6.0] - 2026-12-11
 
 ### Added

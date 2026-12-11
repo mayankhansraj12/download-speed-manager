@@ -2379,13 +2379,14 @@ static async Task DiskSpaceRules()
     var temp = Path.GetTempPath();
     Check(DiskSpace.Promised(temp, new object()) == 0, "something is still promised after the earlier tests");
     var owner = new object();
-    var promise = DiskSpace.Announce(temp, owner, () => 5 * MB);
-    Check(DiskSpace.Promised(temp, new object()) == 5 * MB, "another download's promise counts");
-    Check(DiskSpace.Promised(temp, owner) == 0, "a download's own promise doesn't");
-    var otherVolume = DiskSpace.Volume(temp).StartsWith("Q:", StringComparison.OrdinalIgnoreCase) ? @"R:\x" : @"Q:\x";
-    Check(DiskSpace.Promised(otherVolume, new object()) == 0, "a promise on another drive doesn't count");
-    promise.Dispose();
-    promise.Dispose();
+    using (var promise = DiskSpace.Announce(temp, owner, () => 5 * MB))
+    {
+        Check(DiskSpace.Promised(temp, new object()) == 5 * MB, "another download's promise counts");
+        Check(DiskSpace.Promised(temp, owner) == 0, "a download's own promise doesn't");
+        var otherVolume = DiskSpace.Volume(temp).StartsWith("Q:", StringComparison.OrdinalIgnoreCase) ? @"R:\x" : @"Q:\x";
+        Check(DiskSpace.Promised(otherVolume, new object()) == 0, "a promise on another drive doesn't count");
+        promise.Dispose(); // and once more when the block ends: twice is harmless
+    }
     Check(DiskSpace.Promised(temp, new object()) == 0, "a released promise still counts");
 
     Check(DiskSpace.WriteFailed(new IOException("full", unchecked((int)0x80070070)), temp).Message.Contains("is full"), "disk full");
@@ -4634,11 +4635,11 @@ static Task AltLetters() => OnUi((shell, queue, _) =>
     return Task.CompletedTask;
 }, SampleList());
 
-static Task Notices()
+static async Task Notices()
 {
     var body = RandomNumberGenerator.GetBytes(2 * MB);
-    var server = new RangeServer(body) { DelayFor = _ => 5, Accepts = head => !head.Contains("/gone", StringComparison.Ordinal) };
-    return OnUi(async (shell, queue, _) =>
+    using var server = new RangeServer(body) { DelayFor = _ => 5, Accepts = head => !head.Contains("/gone", StringComparison.Ordinal) };
+    await OnUi(async (shell, queue, _) =>
     {
         var said = new List<string>();
         var noticed = new List<string>();
@@ -4662,7 +4663,6 @@ static Task Notices()
         finally
         {
             (Announcer.Heard, Shell.Noticed, Digest.QuietMs) = (heard, shown, quiet);
-            server.Dispose();
         }
     });
 }
@@ -4692,10 +4692,10 @@ static Task UpdateBarSaysOnce() => OnUi((shell, _, _) =>
     return Task.CompletedTask;
 });
 
-static Task LinkCheckSaidOnce()
+static async Task LinkCheckSaidOnce()
 {
-    var server = new RangeServer(RandomNumberGenerator.GetBytes(MB));
-    return OnUi(async (shell, _, _) =>
+    using var server = new RangeServer(RandomNumberGenerator.GetBytes(MB));
+    await OnUi(async (shell, _, _) =>
     {
         var said = new List<string>();
         var (heard, free) = (Announcer.Heard, DiskSpace.FreeOverride);
@@ -4716,7 +4716,6 @@ static Task LinkCheckSaidOnce()
         finally
         {
             (Announcer.Heard, DiskSpace.FreeOverride) = (heard, free);
-            server.Dispose();
         }
     });
 }
@@ -5910,10 +5909,10 @@ static Task CountdownRules() => OnUi((shell, _, _) =>
     return Task.CompletedTask;
 }, SampleList());
 
-static Task WhenDoneFlow()
+static async Task WhenDoneFlow()
 {
-    var server = new RangeServer(RandomNumberGenerator.GetBytes(MB)) { DelayFor = _ => 10 };
-    return OnUi(async (shell, queue, _) =>
+    using var server = new RangeServer(RandomNumberGenerator.GetBytes(MB)) { DelayFor = _ => 10 };
+    await OnUi(async (shell, queue, _) =>
     {
         var (apply, users, can, battery, seconds, noticed, heard) = (PowerActions.Apply, PowerActions.OtherUsersOverride, PowerActions.CanOverride, PowerActions.BatteryOverride, Shell.CountdownSeconds, Shell.Noticed, Announcer.Heard);
         var done = new List<WhenDone>();
@@ -5972,7 +5971,6 @@ static Task WhenDoneFlow()
         finally
         {
             (PowerActions.Apply, PowerActions.OtherUsersOverride, PowerActions.CanOverride, PowerActions.BatteryOverride, Shell.CountdownSeconds, Shell.Noticed, Announcer.Heard) = (apply, users, can, battery, seconds, noticed, heard);
-            server.Dispose();
         }
     });
 }
@@ -6290,7 +6288,7 @@ static Task ScheduleShown() => OnUi(async (shell, queue, _) =>
         Check(Bar().Contains("Next start ", StringComparison.Ordinal) && Bar().Contains("Limit 512 KB/s until ", StringComparison.Ordinal) && Bar().EndsWith("(schedule)", StringComparison.Ordinal), Bar());
 
         // The speed menu shows the limit in force first; the presets are not ticked while it applies.
-        var menu = new ToolStripMenuItem();
+        using var menu = new ToolStripMenuItem();
         MainForm.FillSpeedMenu(menu.DropDownItems, shell);
         var first = (ToolStripMenuItem)menu.DropDownItems[0];
         Check(first.Text!.StartsWith("Limit 512 KB/s until ", StringComparison.Ordinal) && first.Checked && !first.Enabled, first.Text);
@@ -6313,7 +6311,6 @@ static Task ScheduleShown() => OnUi(async (shell, queue, _) =>
         {
             PowerActions.CanOverride = can;
         }
-        menu.Dispose();
         await Task.Delay(700);
         Check(Bar().Contains(", then shut down", StringComparison.Ordinal), Bar());
 

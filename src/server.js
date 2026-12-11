@@ -142,7 +142,7 @@ export async function startServer({
       return;
     }
 
-    const match = /^\/api\/downloads\/([\w-]+)(?:\/(pause|resume|cancel|address))?$/.exec(pathname);
+    const match = /^\/api\/downloads\/([\w-]+)(?:\/(pause|resume|cancel|address|restart))?$/.exec(pathname);
     if (match) {
       const [, id, action] = match;
       if (req.method === "POST" && action === "address") {
@@ -155,6 +155,7 @@ export async function startServer({
         });
         return send(res, 200, { ...download.toJSON(), check });
       }
+      if (req.method === "POST" && action === "restart") return send(res, 200, (await manager.restart(id)).toJSON());
       if (req.method === "POST" && action === "pause") {
         await manager.pause(id);
         return send(res, 200, manager.get(id).toJSON());

@@ -31,6 +31,13 @@ export { formatBytes };
 const formatEta = (seconds) =>
   seconds === null ? "--:--" : `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 
+// Text from servers and files goes to the terminal: drop line breaks and control characters so it can't
+// forge or hide output lines.
+const printable = (text) =>
+  String(text ?? "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+
 const SIDECAR = ".part.dsm";
 // Refusals that mean the new link gives another file: starting over is the way on.
 const ANOTHER_FILE = new Set(["different-size", "different-version", "different-content", "not-resumable", "web-page"]);
@@ -120,7 +127,7 @@ async function main() {
           : "Nothing on disk to compare. Starting with the new link.",
       );
     } catch (err) {
-      console.error(err.message);
+      console.error(printable(err.message));
       if (ANOTHER_FILE.has(err.reason)) console.error("Run again with --restart to download it from the beginning.");
       process.exit(1);
     }
@@ -131,7 +138,7 @@ async function main() {
     if (status === "downloading") {
       const n = download.connections;
       const mode = download.resumable ? `${n} connection${n === 1 ? "" : "s"}` : "single connection (no range support)";
-      console.log(`${resumeName && !values.restart ? "Resuming" : "Downloading"} ${download.fileName} (${formatBytes(download.size)}), ${mode}`);
+      console.log(`${resumeName && !values.restart ? "Resuming" : "Downloading"} ${printable(download.fileName)} (${formatBytes(download.size)}), ${mode}`);
     }
   });
   download.on("progress", (d) => {

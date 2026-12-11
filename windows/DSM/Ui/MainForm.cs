@@ -525,7 +525,7 @@ internal sealed partial class MainForm : Form
         Set(row, 4, downloading ? Format.Eta(d.EtaSeconds) : "");
         Set(row, 5, d.Status == DownloadStatus.Error ? $"Error: {d.Error}" : Format.Status(d));
         Set(row, 6, Format.Date(d.CreatedAt));
-        var tip = d.Status == DownloadStatus.Error ? $"{d.Error}\n{d.Url}"
+        var tip = d.Status == DownloadStatus.Error ? $"{d.Error}\n{(Format.Advice(d) is { Length: > 0 } advice ? advice + "\n" : "")}{d.Url}"
             : d.Waiting != WaitReason.None && d.WaitingSince is { } since ? $"{Format.Status(d)} Since {since:t}. The download continues by itself.\n{d.Url}"
             : d.Url;
         if (Http.DescribeRisk(d.DisplayName) is { } warning) tip = $"{warning}\n{tip}";

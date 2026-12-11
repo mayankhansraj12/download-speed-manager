@@ -215,7 +215,7 @@ internal static partial class Theme
     private static void StyleButton(Button button)
     {
         var role = button.Tag is ButtonRole tagged ? tagged
-            : button == button.FindForm()?.AcceptButton ? ButtonRole.Primary : ButtonRole.Normal;
+            : ReferenceEquals(button, button.FindForm()?.AcceptButton) ? ButtonRole.Primary : ButtonRole.Normal;
         if (HighContrast) return; // Windows draws every button in the contrast theme's colours; a button's meaning is its text
         if (role == ButtonRole.Normal && !IsDark) return; // light theme keeps the native button look
         button.FlatStyle = FlatStyle.Flat;

@@ -128,6 +128,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
     ("Properties shows what a download knows, with every field in reach of Tab", PropertiesWindow),
     ("Properties never shows a cookie", PropertiesKeepsSecrets),
+    ("Properties opens a window for each selected download, at most five", PropertiesCommand),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
@@ -2721,6 +2722,32 @@ static Task PropertiesKeepsSecrets() => OnUi((shell, queue, _) =>
     Headers = new() { ["cookie"] = "session=SECRET", ["referer"] = "https://example.com/watch/42" },
     CreatedAt = new DateTime(2026, 12, 11, 5, 0, 0),
 });
+
+static Task PropertiesCommand() => OnUi(async (shell, queue, _) =>
+{
+    var main = shell.MainWindow;
+    ShowOffScreen(main);
+    await Task.Delay(700); // the window fills its list from a 500 ms timer
+    var list = Only<ListView>(main);
+    foreach (ListViewItem row in list.Items) row.Selected = true;
+    Check(list.SelectedItems.Count == 6, $"{list.SelectedItems.Count} rows selected");
+    MenuItem(main, "Proper&ties").PerformClick();
+    var open = (System.Collections.IDictionary)typeof(Shell).GetField("_properties", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(shell)!;
+    Check(open.Count == 5, $"{open.Count} Properties windows");
+    foreach (var form in open.Values.Cast<Form>().ToList()) form.Dispose();
+}, [.. SampleList(), Paused("a5", "one.zip"), Paused("a6", "two.zip")]);
+
+/// <summary>A paused download of the sample kind, for lists that need more rows.</summary>
+static DownloadRecord Paused(string id, string name) => new()
+{
+    Id = id, Url = "http://example.com/files/" + name, FileName = name, Folder = @"C:\Downloads", Category = "Compressed",
+    Status = DownloadStatus.Paused, Size = 10 * MB, Received = MB, Resumable = true, CreatedAt = new DateTime(2026, 12, 11, 4, 0, 0),
+};
+
+/// <summary>An item of the main window's Downloads menu, by its text.</summary>
+static ToolStripMenuItem MenuItem(Form main, string text) =>
+    main.MainMenuStrip!.Items.OfType<ToolStripMenuItem>().Single(m => m.Text == "&Downloads")
+        .DropDownItems.OfType<ToolStripMenuItem>().Single(m => m.Text == text);
 
 // ---- 1.6.0: a new address for a download ------------------------------------------------------------
 

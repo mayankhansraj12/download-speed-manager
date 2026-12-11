@@ -117,6 +117,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a new address continues the download from the saved progress", RebindContinues),
     ("a new address that gives another file is refused, and nothing changes", RebindRefuses),
     ("with no validators in common, more of the part is compared", RebindWithoutValidators),
+    ("a new address gets the session only on the same site, or when a fresh one is given", RebindSession),
+    ("a check of a new address gives way to a start, a cancel and a restart", RebindRaces),
     ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
@@ -2718,6 +2720,94 @@ static async Task RebindWithoutValidators()
         Check(weak.Ok && weak.Validators == ValidatorMatch.None, $"a weak tag that agrees: {weak.Outcome}, {weak.Validators}: {weak.Message}");
         await d.StartAsync();
         Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
+    });
+}
+
+static async Task RebindSession()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    var headsA = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    var headsB = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    using var a = new RangeServer(body) { DelayFor = _ => 25, Accepts = head => { headsA.Enqueue(head); return true; } };
+    using var b = new RangeServer(body) { Accepts = head => { headsB.Enqueue(head); return true; } };
+    var elsewhere = b.BaseUrl.Replace("127.0.0.1", "localhost"); // another origin
+    await WithTemp(async dir =>
+    {
+        var d = await PausedWithProgress(a, dir, headers: new Dictionary<string, string>
+        {
+            ["cookie"] = "session=FIRST", ["authorization"] = "Bearer FIRST", ["referer"] = "http://example.com/page", ["user-agent"] = "Probe/1",
+        });
+        headsA.Clear();
+        var same = await d.RebindAsync(new NewAddress(a.BaseUrl + "/file?sig=2"));
+        Check(same.Ok && d.Headers.GetValueOrDefault("cookie") == "session=FIRST" && d.Headers.GetValueOrDefault("authorization") == "Bearer FIRST", $"same site keeps the sign-in: {same.Outcome}");
+        Check(headsA.Count > 1 && headsA.All(h => h.Contains("Cookie: session=FIRST")), "the same site got the cookie with every request of the check");
+
+        var moved = await d.RebindAsync(new NewAddress(elsewhere + "/file"));
+        Check(moved.Ok && !d.Headers.ContainsKey("cookie") && !d.Headers.ContainsKey("authorization"), $"another site gets no sign-in: {moved.Outcome}: {moved.Message}");
+        Check(d.Headers.GetValueOrDefault("referer") == "http://example.com/page" && d.Headers.GetValueOrDefault("user-agent") == "Probe/1", "referrer and user agent stay");
+        Check(headsB.Count > 1 && headsB.All(h => !h.Contains("Cookie:") && !h.Contains("Authorization:") && h.Contains("Referer: http://example.com/page") && h.Contains("User-Agent: Probe/1")),
+            "the other site saw the referrer and user agent, and no sign-in");
+
+        headsB.Clear();
+        var fresh = await d.RebindAsync(new NewAddress(elsewhere + "/file?sig=3", new Dictionary<string, string> { ["cookie"] = "session=SECOND" }));
+        Check(fresh.Ok && d.Headers.Count == 1 && d.Headers.GetValueOrDefault("cookie") == "session=SECOND", "a fresh sign-in replaces everything: " + string.Join(", ", d.Headers.Keys));
+        Check(headsB.All(h => h.Contains("Cookie: session=SECOND") && !h.Contains("Referer:")), "the check used the fresh sign-in");
+
+        var record = d.ToRecord();
+        Check(record.Secrets is not null && !JsonSerializer.Serialize(record, Json.Options).Contains("SECOND"), "the record holds no readable secret");
+        Check(Secrets.Unprotect(record.Secrets, d.Url)?.GetValueOrDefault("cookie") == "session=SECOND", "sealed for the new site");
+        Check(Secrets.Unprotect(record.Secrets, a.BaseUrl + "/file") is null, "and not for the old one");
+    });
+}
+
+static async Task RebindRaces()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    var refuse = false;
+    TaskCompletionSource holding = new(), release = new();
+    using var a = new RangeServer(body) { DelayFor = _ => 25, Accepts = _ => !refuse };
+    using var b = new RangeServer(body)
+    {
+        HoldFor = async request =>
+        {
+            if (request.Probe) return;
+            holding.TrySetResult(); // the check is in the middle of its samples
+            await release.Task;
+        },
+    };
+    await WithTemp(async dir =>
+    {
+        var d = await PausedWithProgress(a, dir);
+        refuse = true;
+        var steps = new (string Name, Func<Task> Act)[]
+        {
+            ("a start that fails at once", () => d.StartAsync()),
+            ("a second check", async () => Check((await d.RebindAsync(new NewAddress(b.BaseUrl + "/file"))).Outcome == RebindOutcome.Busy, "a second check runs beside the first")),
+            ("a restart", () => { Check(d.StartOver(), "restart refused"); return Task.CompletedTask; }),
+            ("a cancel", () => d.CancelAsync()),
+        };
+        foreach (var (name, act) in steps)
+        {
+            (holding, release) = (new TaskCompletionSource(), new TaskCompletionSource());
+            var url = d.Url;
+            var check = d.RebindAsync(new NewAddress(b.BaseUrl + "/file"));
+            await holding.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await act();
+            release.SetResult();
+            var result = await check;
+            var expect = name == "a second check" ? RebindOutcome.Accepted : RebindOutcome.Busy;
+            Check(result.Outcome == expect, $"{name}: {result.Outcome} ({result.Message})");
+            if (expect == RebindOutcome.Busy) Check(d.Url == url, $"{name}: the address changed all the same");
+            else
+            {
+                // put the old address back for the next round
+                refuse = false;
+                (holding, release) = (new TaskCompletionSource(), new TaskCompletionSource());
+                release.SetResult();
+                Check((await d.RebindAsync(new NewAddress(a.BaseUrl + "/file"))).Ok, "back to the first address");
+                refuse = true;
+            }
+        }
     });
 }
 

@@ -160,6 +160,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the Networks page lists what can be used, says why not, and saves what is ticked", NetworksPage),
     ("the list says how many networks a download uses, and which", NetworkTexts),
     ("the progress window shows each network, and why one isn't used", ProgressNetworks),
+    ("the status bar shows each network's speed, and only while two are used", StatusBarNetworks),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
@@ -4077,6 +4078,30 @@ static Task ProgressNetworks() => OnUi(async (shell, queue, dir) =>
     Check(!AllControls(plain).OfType<Label>().Any(l => l.Text == "Networks" && l.Visible), "a download on one network shows the row");
     Check(Only<ListView>(plain).Columns.Count == 4, "a download on one network has the Network column");
     plain.Close();
+}, SampleList());
+
+static Task StatusBarNetworks() => OnUi(async (shell, queue, dir) =>
+{
+    var main = shell.MainWindow;
+    ShowOffScreen(main);
+    await Task.Delay(700); // the window fills its status bar from a 500 ms timer
+    var bar = Only<StatusStrip>(main);
+    string[] Shown() => [.. bar.Items.Cast<ToolStripItem>().Where(i => i.Available && !(i.AccessibleName ?? i.Text ?? "").StartsWith("Metered", StringComparison.Ordinal))
+        .Select(i => i is ToolStripSeparator ? "|" : i.AccessibleName ?? i.Text ?? "")];
+    var one = Shown();
+    Check(one.Length == 4 && one[2] == "|" && !one.Any(s => s.StartsWith("Speed by network", StringComparison.Ordinal)), string.Join(" ; ", one));
+
+    var body = RandomNumberGenerator.GetBytes(24 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 60 };
+    await WithNetworks(() => [Fake("A", NetA)], async () =>
+    {
+        var item = queue.Add(new AddRequest(server.BaseUrl + "/file", Folder: dir, Connections: 4));
+        await WaitUntil(() => item.Networks == 2 && bar.Items.Cast<ToolStripItem>().Any(i => i.Available && i.AccessibleName?.StartsWith("Speed by network: ") == true),
+            "the speeds by network in the status bar");
+        var shown = bar.Items.Cast<ToolStripItem>().Single(i => i.Available && i.AccessibleName?.StartsWith("Speed by network: ") == true);
+        Check(shown.Text!.StartsWith(DownloadItem.OwnRouteName + " ", StringComparison.Ordinal) && shown.Text.Contains(" · A "), shown.Text);
+        await item.PauseAsync();
+    });
 }, SampleList());
 
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>

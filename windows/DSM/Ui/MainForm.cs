@@ -24,6 +24,8 @@ internal sealed partial class MainForm : Form
     private readonly ToolStripStatusLabel _scheduleLabel = new() { Visible = false };
     private readonly ToolStripSeparator _scheduleSeparator = new() { Visible = false };
     private readonly ToolStripStatusLabel _speedLabel = new();
+    private readonly ToolStripStatusLabel _networksLabel = new() { Visible = false }; // speed by network, while downloads use two
+    private readonly ToolStripStatusLabel _meteredLabel = new() { Visible = false };  // paid data used since the app started
     private readonly ToolStripStatusLabel _limitLabel = new();
     private readonly ContextMenuStrip _rowMenu = new();
     private readonly UpdateBar _updateBar = new();
@@ -359,7 +361,7 @@ internal sealed partial class MainForm : Form
         _speedLabel.Image = Glyphs.Render(Glyphs.Download, 16, Glyphs.Accent);
         _limitLabel.Image = Glyphs.Render(Glyphs.Speed, 16);
         _scheduleLabel.Image = Glyphs.Render(Glyphs.Clock, 16);
-        _status.Items.AddRange([_countLabel, _scheduleLabel, _scheduleSeparator, _speedLabel, new ToolStripSeparator(), _limitLabel]);
+        _status.Items.AddRange([_countLabel, _scheduleLabel, _scheduleSeparator, _speedLabel, _networksLabel, _meteredLabel, new ToolStripSeparator(), _limitLabel]);
     }
 
     /// <summary>
@@ -577,6 +579,7 @@ internal sealed partial class MainForm : Form
         var speedName = $"Download speed {_speedLabel.Text}";
         if (_speedLabel.AccessibleName != speedName) _speedLabel.AccessibleName = speedName;
         Tint(_speedLabel, Glyphs.Download, speed > 0 ? Theme.Success : null, speed > 0 ? Theme.SuccessText : null);
+        ShowNetworks(items);
         // What the schedule does next ("Next start tomorrow 01:00", "Scheduled downloads run until 07:00, then hibernate").
         var schedule = _shell.Scheduler.Status();
         if (_scheduleLabel.Text != schedule) _scheduleLabel.Text = schedule;
@@ -590,6 +593,36 @@ internal sealed partial class MainForm : Form
             : "Download Speed Manager";
         if (Text != title) Text = title;
         UpdateTaskbar(items);
+    }
+
+    /// <summary>"Wi-Fi 3.10 MB/s · Ethernet 2 1.20 MB/s", summed over the running downloads, while one of them uses two
+    /// networks or more; and the metered data used so far. Both hidden otherwise.</summary>
+    private void ShowNetworks(IReadOnlyList<DownloadItem> items)
+    {
+        var speeds = new List<(string Name, double Speed)>();
+        var several = false;
+        foreach (var d in items.Where(d => d.Status == DownloadStatus.Downloading && d.Waiting == WaitReason.None))
+        {
+            var used = d.SnapshotLanes().Where(l => l.Own || l.State == LaneState.Active).ToList();
+            several |= used.Count > 1;
+            foreach (var lane in used)
+            {
+                var at = speeds.FindIndex(s => s.Name == lane.Name);
+                if (at < 0) speeds.Add((lane.Name, lane.Speed));
+                else speeds[at] = (lane.Name, speeds[at].Speed + lane.Speed);
+            }
+        }
+        var text = several ? string.Join(" · ", speeds.Select(s => $"{s.Name} {Format.Speed(s.Speed, "0 B/s")}")) : "";
+        if (_networksLabel.Text != text)
+        {
+            _networksLabel.Text = text;
+            _networksLabel.AccessibleName = $"Speed by network: {text}";
+        }
+        _networksLabel.Visible = text.Length > 0;
+        var paid = DownloadItem.MeteredBytes;
+        var metered = paid > 0 ? $"Metered: {Format.Bytes(paid)}" : "";
+        if (_meteredLabel.Text != metered) _meteredLabel.Text = metered;
+        _meteredLabel.Visible = metered.Length > 0;
     }
 
     /// <summary>Status-bar label with its icon and text in a status colour (or neutral).</summary>

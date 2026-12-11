@@ -91,7 +91,21 @@ export async function startServer({
     origin === `http://localhost:${actualPort}` ||
     EXTENSION_ORIGIN.test(origin);
 
-  const snapshot = () => JSON.stringify({ downloads: manager.list(), settings: manager.settings });
+  manager.on("schedule", (text) => console.log("[dsm]", String(text).replace(/\n|\r/g, "")));
+  // Once a second: the schedule's start, stop and limit of the hour. It reads the clock each time, so nothing here depends
+  // on a timer being on time (after sleep it simply finds what is due).
+  const scheduleTimer = setInterval(() => {
+    try {
+      manager.tick();
+    } catch (err) {
+      console.warn("[dsm]", String(err.message).replace(/\n|\r/g, ""));
+    }
+  }, 1000);
+  scheduleTimer.unref();
+
+  // speedLimit is the limit in force (the schedule's during its hours); limitScheduled says whether it is the schedule's.
+  const snapshot = () =>
+    JSON.stringify({ downloads: manager.list(), settings: manager.settings, speedLimit: manager.speedLimit, limitScheduled: manager.limitScheduled });
   let lastPayload = "";
   const pushTimer = setInterval(() => {
     if (!clients.size) return;
@@ -198,6 +212,7 @@ export async function startServer({
   const close = () =>
     (closing ??= (async () => {
       clearInterval(pushTimer);
+      clearInterval(scheduleTimer);
       for (const client of clients) client.end();
       await new Promise((resolve) => server.close(resolve));
       await manager.shutdown();

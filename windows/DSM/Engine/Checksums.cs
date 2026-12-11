@@ -1,5 +1,7 @@
+using System.Buffers;
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace Dsm.Engine;
 
@@ -215,4 +217,79 @@ public static partial class Checksums
     /// the Digest header describes its reply instead of the file.</summary>
     internal static string Of(string algorithm, ReadOnlySpan<byte> bytes) =>
         Convert.ToHexString(CryptographicOperations.HashData(Hash(algorithm), bytes)).ToLowerInvariant();
+}
+
+/// <summary>Hashes a file in one pass, a megabyte at a time, on the calling thread.</summary>
+internal static class FileHasher
+{
+    private const int Block = 1024 * 1024;
+
+    /// <summary>Tests: called before every attempt to open; may throw what a scanner holding the file would cause.</summary>
+    internal static Action<string>? OpenFault;
+
+    /// <summary>Tests: called after every block with the bytes read so far; may wait or throw.</summary>
+    internal static Action<string, long>? AfterBlock;
+
+    internal static int OpenTries = 8;
+    internal static TimeSpan OpenWait = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>The hashes of the file, by algorithm, in lower-case hex. <paramref name="progress"/> gets (bytes read, length).</summary>
+    public static Dictionary<string, string> Hash(string path, IReadOnlyCollection<string> algorithms, Action<long, long>? progress, CancellationToken ct)
+    {
+        using var file = Open(path, ct);
+        var length = RandomAccess.GetLength(file);
+        var hashers = algorithms.Distinct().ToDictionary(a => a, a => IncrementalHash.CreateHash(Checksums.Hash(a)));
+        var buffer = ArrayPool<byte>.Shared.Rent(Block);
+        try
+        {
+            long at = 0;
+            progress?.Invoke(0, length);
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var read = RandomAccess.Read(file, buffer.AsSpan(0, Block), at);
+                if (read == 0) break;
+                foreach (var hasher in hashers.Values) hasher.AppendData(buffer, 0, read);
+                at += read;
+                progress?.Invoke(at, length);
+                AfterBlock?.Invoke(path, at);
+            }
+            if (at != length || RandomAccess.GetLength(file) != length) throw new IOException("The file changed while it was being checked.");
+            return hashers.ToDictionary(h => h.Key, h => Convert.ToHexString(h.Value.GetHashAndReset()).ToLowerInvariant());
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            foreach (var hasher in hashers.Values) hasher.Dispose();
+        }
+    }
+
+    /// <summary>Open for reading while others may read, write, rename or delete. A file that is in use for a moment
+    /// (error 32 or 33: a scanner looking at what was just written) is tried again for about two seconds.</summary>
+    private static SafeFileHandle Open(string path, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                OpenFault?.Invoke(path);
+                return File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, FileOptions.SequentialScan);
+            }
+            catch (IOException ex) when (attempt < OpenTries && (ex.HResult & 0xFFFF) is 32 or 33)
+            {
+                if (ct.WaitHandle.WaitOne(OpenWait)) throw new OperationCanceledException(ct);
+            }
+        }
+    }
+
+    /// <summary>A file's size and time of last change: what tells whether it is still the file that was hashed.</summary>
+    public static (long Size, DateTime WriteUtc)? Stamp(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Exists ? (info.Length, info.LastWriteTimeUtc) : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
 }

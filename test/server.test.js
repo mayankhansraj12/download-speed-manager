@@ -301,3 +301,38 @@ test("API restarts a download from the beginning, and refuses to restart a compl
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("the schedule is set through the settings, and a bad one is refused whole", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsm-api-"));
+  const app = await startServer({ port: 0, dataDir: join(dir, "data"), downloadDir: join(dir, "downloads") });
+  try {
+    const before = (await call(app.port, "GET", "/api/settings")).json;
+    assert.deepEqual(before.schedule, { start: null, stop: null, limits: [], lateStartMinutes: 60 });
+
+    const set = await call(app.port, "PUT", "/api/settings", {
+      body: { schedule: { start: "1:00", stop: "07:00", limits: [{ from: "00:00", to: "00:00", bytesPerSecond: 500_000 }] } },
+    });
+    assert.equal(set.status, 200);
+    assert.deepEqual(
+      { ...set.json.schedule, lastStart: undefined, lastStop: undefined },
+      { start: "01:00", stop: "07:00", limits: [{ from: "00:00", to: "00:00", bytesPerSecond: 500_000 }], lateStartMinutes: 60, lastStart: undefined, lastStop: undefined },
+    );
+
+    for (const schedule of [{ start: "25:00" }, { start: "01:00", stop: "01:00" }, { limits: [{ from: "09:00" }] }, "01:00", []]) {
+      const reply = await call(app.port, "PUT", "/api/settings", { body: { maxConcurrent: 9, schedule } });
+      assert.equal(reply.status, 400, JSON.stringify(schedule));
+      assert.ok(reply.json?.error);
+    }
+    const after = (await call(app.port, "GET", "/api/settings")).json;
+    assert.equal(after.maxConcurrent, before.maxConcurrent, "a refused request changed another setting");
+    assert.equal(after.schedule.start, "01:00");
+
+    // The server's own timer carries the schedule out: the whole-day limit is in force within a moment.
+    for (let i = 0; i < 100 && app.manager.speedLimit !== 500_000; i++) await wait(25);
+    assert.equal(app.manager.speedLimit, 500_000);
+    assert.equal(app.manager.limitScheduled, true);
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

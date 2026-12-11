@@ -37,6 +37,9 @@ DiskSpace.FreeOverride = unknownSpace;
 KeepAwake.Apply = _ => true;
 // No test sleeps, hibernates or shuts down the PC. Tests that need to see the call put their own hook here and restore this one.
 PowerActions.Apply = _ => true;
+// No test arms a timer that wakes the PC, and none depends on this PC's battery.
+WakeTimer.Apply = _ => true;
+WakeTimer.OnBattery = () => false;
 // A test that breaks inside a window must fail, not open Windows Forms' "unhandled exception" dialog and wait for a click.
 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
 
@@ -151,6 +154,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a contrast switch builds the main window again", ContrastSwitchRebuilds),
     ("the queue reads the time from a clock tests can set", QueueClock),
     ("a test copy never sleeps, hibernates or shuts down the PC", TestCopyLeavesPowerAlone),
+    ("the wake timer: asked for only when it should be", WakeTimerRules),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -3986,6 +3990,50 @@ static Task TestCopyLeavesPowerAlone()
     finally
     {
         PowerActions.Apply = apply;
+    }
+    return Task.CompletedTask;
+}
+
+static Task WakeTimerRules()
+{
+    var (apply, battery) = (WakeTimer.Apply, WakeTimer.OnBattery);
+    var calls = new List<DateTime?>();
+    var (onBattery, works) = (false, true);
+    WakeTimer.Apply = at => { calls.Add(at); return works; };
+    WakeTimer.OnBattery = () => onBattery;
+    WakeTimer.Reset();
+    try
+    {
+        var now = new DateTime(2026, 12, 14, 22, 0, 0, DateTimeKind.Utc);
+        var at = now.AddHours(3);
+        Check(WakeTimer.Request(at, now) == at && calls.SequenceEqual([at]), "armed");
+        for (var i = 0; i < 100; i++) WakeTimer.Request(at, now);
+        Check(calls.Count == 1, "Windows is asked only when the wish changes");
+        Check(WakeTimer.Request(at.AddHours(1), now) == at.AddHours(1) && calls.Count == 2, "moved");
+        onBattery = true;
+        Check(WakeTimer.Request(at.AddHours(1), now) is null && calls.Count == 3 && calls[^1] is null, "on battery it is taken back");
+        onBattery = false;
+        Check(WakeTimer.Request(at.AddHours(1), now) == at.AddHours(1) && calls.Count == 4, "and armed again on mains power");
+        Check(WakeTimer.Request(at.AddHours(1), at.AddHours(2)) is null && calls.Count == 5, "a time that has passed");
+        Check(WakeTimer.Request(null, now) is null && calls.Count == 5, "already disarmed");
+        works = false;
+        Check(WakeTimer.Request(at, now) is null && calls.Count == 6, "refused");
+        for (var i = 0; i < 100; i++) WakeTimer.Request(at, now);
+        Check(calls.Count == 6, "a refusal is not asked again");
+        Check(WakeTimer.Request(at.AddMinutes(1), now) is null && calls.Count == 7, "until the wish changes");
+
+        // Without the hook a test copy arms nothing, whatever it is asked: it only notes the time. (No test arms a real timer.)
+        Check(!AppPaths.RealPower, "the tests must run as a test copy");
+        WakeTimer.Apply = null;
+        WakeTimer.Reset();
+        var real = DateTime.UtcNow;
+        Check(WakeTimer.Request(real.AddHours(1), real) == real.AddHours(1) && WakeTimer.Armed == real.AddHours(1), "a test copy notes the time");
+        Check(WakeTimer.Request(null, real) is null, "and forgets it");
+    }
+    finally
+    {
+        (WakeTimer.Apply, WakeTimer.OnBattery) = (apply, battery);
+        WakeTimer.Reset();
     }
     return Task.CompletedTask;
 }

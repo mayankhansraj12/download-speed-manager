@@ -114,6 +114,20 @@ internal static partial class Native
     internal static partial bool AdjustTokenPrivileges(SafeFileHandle token, [MarshalAs(UnmanagedType.Bool)] bool disableAll,
         in TOKEN_PRIVILEGES newState, uint bufferLength, nint previousState, nint returnLength);
 
+    // The timer that wakes the PC for a scheduled start (WakeTimer).
+    [LibraryImport("kernel32.dll", EntryPoint = "CreateWaitableTimerExW", SetLastError = true)]
+    internal static partial SafeWaitHandle CreateWaitableTimerEx(nint attributes, nint name, uint flags, uint access);
+
+    /// <summary>resume: wake the PC when the timer is due. When the PC can't be woken the call still succeeds, with ERROR_NOT_SUPPORTED as the last error.</summary>
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool SetWaitableTimer(SafeWaitHandle timer, in long dueTime, int period, nint routine, nint argument,
+        [MarshalAs(UnmanagedType.Bool)] bool resume);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool CancelWaitableTimer(SafeWaitHandle timer);
+
     // Free space and volumes (DiskSpace). GetVolumeInformation here returns the file system name; the declaration above answers stream support.
     [LibraryImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]

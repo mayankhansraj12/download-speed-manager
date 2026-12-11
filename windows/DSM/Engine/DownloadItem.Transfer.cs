@@ -185,8 +185,9 @@ public sealed partial class DownloadItem
             _lastProgressAt = Environment.TickCount64; // the quiet-limit clock starts with the transfer
         }
 
-        void Activate(Segment seg) // caller holds _sync
+        void Activate(Segment seg, Lane? lane) // caller holds _sync
         {
+            seg.Lane = lane;
             seg.Speed = null;
             seg.WindowBytes = 0;
             seg.LastDataAt = 0;
@@ -206,17 +207,17 @@ public sealed partial class DownloadItem
                 {
                     foreach (var seg in _segments)
                     {
-                        if (_active.Count >= _limit) break;
                         if (seg.IsDone || _active.Contains(seg)) continue;
-                        Activate(seg);
+                        if (!TryPlace(out var lane)) break;
+                        Activate(seg, lane);
                         launch.Add(seg);
                     }
-                    while (_active.Count < _limit)
+                    while (TryPlace(out var lane))
                     {
-                        var split = Segments.SplitForHelper(_active, HelperSpeed());
+                        var split = Segments.SplitForHelper(_active, HelperSpeed(lane));
                         if (split is null) break;
                         Segments.Insert(_segments, split.Piece);
-                        Activate(split.Piece);
+                        Activate(split.Piece, lane);
                         launch.Add(split.Piece);
                         if (split.Source.IsDone)
                         {
@@ -419,7 +420,7 @@ public sealed partial class DownloadItem
                     throw new DownloadError(FileChanged);
                 }
 
-                if (ex is HttpStatusError { Status: 429 or 503 } && ActiveConnections > 1)
+                if (ex is HttpStatusError { Status: 429 or 503 } && OwnConnections > 1)
                 {
                     HandBack(); // the server caps connections per client; not a failure of this range
                     return;

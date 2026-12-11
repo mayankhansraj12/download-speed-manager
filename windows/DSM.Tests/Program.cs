@@ -167,6 +167,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the action after the last download: when it is due and when not", WhenDoneRules),
     ("a run cut short by a restart of Windows continues; one ended by Exit does not", SchedulerRunSurvivesRestart),
     ("the scheduler asks to wake the PC for its next start, and only then", SchedulerWakes),
+    ("the countdown: Cancel by default, and never after a sleep", CountdownRules),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -3464,6 +3465,8 @@ static List<Form> AppWindows(Shell shell, DownloadQueue queue)
         new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon),
         new CompletedForm(shell, done), new CompletedForm(shell, queue.Find("a4")!),
         new PropertiesForm(shell, paused), new PropertiesForm(shell, done), new RefreshAddressForm(shell, paused),
+        new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.ExitApp, "All downloads have finished.", "A note.", 60),
+        new CountdownForm(shell, WhenDone.Sleep, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.Hibernate, "All downloads have finished.", null, 60),
     };
     windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
     return windows;
@@ -3641,6 +3644,7 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
     Expect(new ProgressForm(shell, queue.Find("a1")!),
         "Limit this download to", "Close this window when the download finishes", "Show connections", "Open folder", "Close");
     Expect(new CompletedForm(shell, queue.Find("a1")!), "Don't show this again", "Open", "Open folder", "Close");
+    Expect(new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), "Shut down now", "Cancel");
     Expect(new OptionsForm(shell, OptionsTab.Connection),
         "Connection", "Connections per download", "Downloads at the same time", "Overall speed limit (KB/s, 0 = no limit)",
         "Prefer IPv4 connections (falls back to IPv6 automatically)", "OK", "Cancel");
@@ -4900,6 +4904,75 @@ static async Task SchedulerWakes()
         WakeTimer.Reset();
     }
 }
+
+static Task CountdownRules() => OnUi((shell, _, _) =>
+{
+    var said = new List<string>();
+    var heard = Announcer.Heard;
+    Announcer.Heard = (text, _) => said.Add(text);
+    try
+    {
+        var clock = new ManualClock(At(14, 3));
+        CountdownForm New(WhenDone action = WhenDone.ShutDown, string? note = null)
+        {
+            var form = new CountdownForm(shell, action, "All downloads have finished.", note, 60, clock);
+            ShowOffScreen(form); // Shown isn't raised this way: no sound, and nothing comes to the front
+            return form;
+        }
+
+        var form = New();
+        Check(form.Text == "Shutting down in 60 seconds" && Only<Label>(form).Text == "All downloads have finished.", form.Text);
+        Check(AllControls(form).OfType<Label>().Any(l => l.Text == "This PC shuts down in 60 seconds."), "the line with the time");
+        Check(AllControls(form).OfType<Label>().Any(l => l.Text == "Programs with unsaved work will ask before Windows closes them."), "what happens to unsaved work");
+        var cancel = AllControls(form).OfType<Button>().Single(b => b.Text == "Cancel");
+        Check(form.AcceptButton == cancel && form.CancelButton == cancel && form.ActiveControl == cancel, "Enter, Esc and the first focus must all be Cancel");
+        clock.Advance(TimeSpan.FromSeconds(20.2));
+        form.Step();
+        Check(form.Text == "Shutting down in 40 seconds" && !form.IsDisposed && said.Count == 0, form.Text);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        form.Step();
+        form.Step();
+        Check(form.Text == "Shutting down in 10 seconds" && said.SequenceEqual(["10 seconds. Press Escape to cancel."]), $"{form.Text}: {string.Join(" / ", said)}");
+        clock.Advance(TimeSpan.FromSeconds(9));
+        form.Step();
+        Check(form.Text == "Shutting down in 1 second" && said.Count == 1, form.Text);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        form.Step();
+        Check(form.IsDisposed && form.Confirmed, "the time ran out");
+
+        form = New(WhenDone.Hibernate, "The battery is at 12%, so the PC hibernates instead of sleeping.");
+        Check(form.Text == "Hibernating in 60 seconds" && AllControls(form).OfType<Label>().Any(l => l.Text.StartsWith("The battery is at 12%", StringComparison.Ordinal)), form.Text);
+        var ended = new List<bool>();
+        form.Ended += ended.Add;
+        AllControls(form).OfType<Button>().Single(b => b.Text == "Cancel").PerformClick();
+        Check(form.IsDisposed && !form.Confirmed && ended.SequenceEqual([false]), "cancelled");
+
+        form = New(WhenDone.ExitApp);
+        Check(form.Text == "Exiting in 60 seconds", form.Text);
+        AllControls(form).OfType<Button>().Single(b => b.Text == "E&xit now").PerformClick();
+        Check(form.IsDisposed && form.Confirmed, "now");
+
+        form = New();
+        form.Close(); // the X in the corner
+        Check(!form.Confirmed, "closing the window must cancel");
+
+        // The PC fell asleep by itself during the minute and is woken hours later: it stays on.
+        form = New();
+        clock.Advance(TimeSpan.FromHours(6));
+        form.Step();
+        Check(form.IsDisposed && !form.Confirmed, "a countdown that was slept through shut the PC down");
+        // A tick that comes a little late still counts.
+        form = New(WhenDone.Sleep);
+        clock.Advance(TimeSpan.FromSeconds(63));
+        form.Step();
+        Check(form.IsDisposed && form.Confirmed, "three seconds late");
+    }
+    finally
+    {
+        Announcer.Heard = heard;
+    }
+    return Task.CompletedTask;
+}, SampleList());
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

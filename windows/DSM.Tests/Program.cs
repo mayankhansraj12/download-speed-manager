@@ -179,6 +179,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     ("checksums are read the way they are copied, from lists and from headers", ChecksumReading),
+    ("a file is hashed in one pass, stops when asked, and is tried again while in use", FileHashing),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5492,6 +5493,73 @@ static Task ChecksumReading()
     Check(Checksums.Of("sha256", "test"u8) == sha, "the value of some bytes");
     return Task.CompletedTask;
 }
+
+static Task FileHashing() => WithTemp(dir =>
+{
+    var body = RandomNumberGenerator.GetBytes(3 * MB + 123);
+    var path = Path.Combine(dir, "data.bin");
+    File.WriteAllBytes(path, body);
+    var steps = new List<(long At, long Length)>();
+    var hashes = FileHasher.Hash(path, ["sha256", "md5", "sha256"], (at, length) => steps.Add((at, length)), CancellationToken.None);
+    Check(hashes.Count == 2 && hashes["sha256"] == Sha(body) && hashes["md5"] == Convert.ToHexString(MD5.HashData(body)).ToLowerInvariant(), "two algorithms in one pass");
+    Check(steps.Count == 5 && steps[0] == (0, body.Length) && steps[^1] == (body.Length, body.Length), $"progress: {string.Join(", ", steps)}");
+    Check(FileHasher.Stamp(path)?.Size == body.Length && FileHasher.Stamp(Path.Combine(dir, "missing.bin")) is null, "a file's size and time");
+
+    var (tries, wait) = (FileHasher.OpenTries, FileHasher.OpenWait);
+    FileHasher.OpenWait = TimeSpan.FromMilliseconds(10);
+    try
+    {
+        using var stop = new CancellationTokenSource();
+        var blocks = 0;
+        FileHasher.AfterBlock = (_, _) => { if (++blocks == 2) stop.Cancel(); };
+        try
+        {
+            FileHasher.Hash(path, ["sha256"], null, stop.Token);
+            Check(false, "a stopped pass went on to the end");
+        }
+        catch (OperationCanceledException) { }
+        Check(blocks == 2, $"the pass stops between two blocks: {blocks} blocks");
+        FileHasher.AfterBlock = null;
+
+        var opens = 0;
+        FileHasher.OpenFault = _ => { if (++opens <= 3) throw new IOException("in use", unchecked((int)0x80070020)); };
+        Check(FileHasher.Hash(path, ["sha256"], null, CancellationToken.None)["sha256"] == Sha(body) && opens == 4, $"three refusals, then read: {opens} tries");
+        opens = 0;
+        FileHasher.OpenFault = _ =>
+        {
+            opens++;
+            throw new IOException("locked", unchecked((int)0x80070021));
+        };
+        try
+        {
+            FileHasher.Hash(path, ["sha256"], null, CancellationToken.None);
+            Check(false, "a file that is never free was read");
+        }
+        catch (IOException ex) when (ex.Message == "locked") { }
+        Check(opens == FileHasher.OpenTries, $"tried {opens} times");
+        FileHasher.OpenFault = null;
+
+        FileHasher.AfterBlock = (file, at) =>
+        {
+            if (at != MB) return;
+            using var more = new FileStream(file, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            more.Write(new byte[10]);
+        };
+        try
+        {
+            FileHasher.Hash(path, ["sha256"], null, CancellationToken.None);
+            Check(false, "a file that grew during the pass was hashed");
+        }
+        catch (IOException ex) when (ex.Message.Contains("changed")) { }
+    }
+    finally
+    {
+        FileHasher.AfterBlock = null;
+        FileHasher.OpenFault = null;
+        (FileHasher.OpenTries, FileHasher.OpenWait) = (tries, wait);
+    }
+    return Task.CompletedTask;
+});
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

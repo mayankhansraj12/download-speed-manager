@@ -3357,6 +3357,7 @@ static Task OnUi(Func<Shell, DownloadQueue, string, Task> run, params DownloadRe
     var thread = new Thread(() =>
     {
         var (data, headless) = (AppPaths.DataDir, Shell.Headless);
+        Exception? failure = null;
         try
         {
             AppPaths.DataDir = Path.Combine(dir, "data");
@@ -3380,16 +3381,18 @@ static Task OnUi(Func<Shell, DownloadQueue, string, Task> run, params DownloadRe
                 Thread.Sleep(2);
             }
             work.GetAwaiter().GetResult();
-            done.SetResult();
         }
         catch (Exception ex)
         {
-            done.SetException(ex);
+            failure = ex;
         }
         finally
         {
             (AppPaths.DataDir, Shell.Headless) = (data, headless);
         }
+        // Only now: the next test starts as soon as this is set, and must not find its data folder put back under it.
+        if (failure is null) done.SetResult();
+        else done.SetException(failure);
     });
     thread.SetApartmentState(ApartmentState.STA);
     thread.IsBackground = true;

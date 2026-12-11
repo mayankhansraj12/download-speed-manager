@@ -48,7 +48,9 @@ public static partial class Http
     /// <summary>Try IPv4 addresses first (as IDM does), falling back to IPv6.</summary>
     public static bool PreferIPv4 { get; set; } = true;
 
-    private static readonly HttpClient Client = new(new SocketsHttpHandler
+    private static readonly HttpClient Client = Create(ConnectAsync);
+
+    private static HttpClient Create(Func<SocketsHttpConnectionContext, CancellationToken, ValueTask<Stream>> connect) => new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false, // followed manually so credentials never leak across sites
         AutomaticDecompression = DecompressionMethods.None,
@@ -56,7 +58,7 @@ public static partial class Http
         MaxConnectionsPerServer = 256,
         PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60),
         MaxResponseDrainSize = 64 * 1024,
-        ConnectCallback = ConnectAsync,
+        ConnectCallback = connect,
     })
     {
         Timeout = Timeout.InfiniteTimeSpan,

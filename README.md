@@ -47,6 +47,7 @@
 
 ### Reliable
 - **Pause and resume**, even after a restart or a crash; files that changed on the server are detected
+- **Refresh an expired link.** Give a download a new address, pasted or from the browser, and it continues where it stopped. Only an address that gives the same file is accepted
 - **Waits for the network.** When the connection or the server goes away, a download waits and continues by itself, also after sleep or a change of network
 - **Keeps the PC awake** while downloads run (the screen can still turn off)
 - **Checks free disk space** before a download starts
@@ -190,7 +191,9 @@ flowchart LR
     APP -. "every 6 hours" .-> RELEASES[("GitHub Releases")]
 ```
 
-**Segmented downloads.** The engine asks the server for the file's size and checks that it supports byte ranges. It then splits the file across connections, and each one writes its part directly at the right offset. Progress is saved in a small `.part.dsm` file next to the download, so it can resume after a restart. If the file changed on the server in the meantime, `If-Range` validators detect it.
+**Segmented downloads.** The engine asks the server for the file's size and checks that it supports byte ranges. It then splits the file across connections, and each one writes its part directly at the right offset. Progress is saved in a small `.part.dsm` file next to the download, so it can resume after a restart. If the file changed on the server in the meantime, `If-Range` validators detect it, and Resume stops with an error instead of starting over: you choose between a new address and **Restart from the beginning**. When a download's address redirects to a signed link that expires, the download asks its own address for a fresh one by itself and carries on.
+
+**A new address for a download.** Links from many storage services stop working after minutes or hours. A download can be given a new address, and it continues from what is on disk only when the new address gives the same file: the same size, no version tag or date that differs, and the same bytes wherever the downloaded part is compared (8 to 24 samples of 16 KB). Otherwise nothing changes, and the reason is shown.
 
 **Waiting for the network.** When every connection fails because the network is gone, or the server can't be reached for about two minutes, the download closes its connections and waits instead of failing. It asks its own server again after 2, 4, 8 and 16 seconds, then every 30 seconds, and at once when Windows reports a change of network or the PC wakes from sleep. It continues only when the reply is the same file, so a Wi-Fi sign-in page never replaces what was downloaded. It gives up after 24 hours without a network (time asleep doesn't count) or 10 minutes without the server, and keeps the partial file for Resume.
 
@@ -241,8 +244,10 @@ The same download engine also runs on Windows, macOS and Linux with Node.js 20 o
 
 ```bash
 npm start                                                   # web UI at http://127.0.0.1:9614
-node src/cli.js <url> [-c 16] [-o ~/Downloads] [-n name.zip] [-l 2m]
+node src/cli.js <url> [-c 16] [-o ~/Downloads] [-n name.zip] [-l 2m] [--continue | --restart]
 ```
+
+`--continue` gives an unfinished download of the same name a new link, if it gives the same file; `--restart` downloads from the beginning, discarding what is on disk. The API takes a new address with `POST /api/downloads/<id>/address` (`{ "url": "…" }`) and restarts a download with `POST /api/downloads/<id>/restart`.
 
 | Environment variable | Default | Purpose |
 |---|---|---|

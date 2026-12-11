@@ -201,6 +201,13 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: progress; transition: opac
 }
 .row-error { font-size: 13px; }
 
+/* A new address for a download: under the row, with its own top rule so it reads as part of that row. */
+.address-form {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px;
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+}
+.address-form input { width: 100%; }
+
 @media (max-width: 640px) {
   :root { --gutter: 16px; }
   /* Wrap the heading rather than cut it short with an ellipsis. */
@@ -220,8 +227,9 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: progress; transition: opac
   .row-bottom { gap: 2px 12px; }
   .row-bottom > span:empty { display: none; }
   .sizes, .speed, .eta { min-width: 0; }
-  .actions { margin: 6px 0 0; width: 100%; }
+  .actions { flex-wrap: wrap; margin: 6px 0 0; width: 100%; }
   .actions button { flex: 1 1 0; height: 36px; }
+  .address-form button { flex: 1 1 auto; height: 36px; }
 }
 
 /* High-contrast themes drop the track background; outline the bar so its extent stays visible. */

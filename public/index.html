@@ -84,11 +84,20 @@
         <span class="actions">
           <button type="button" data-action="pause">Pause</button>
           <button type="button" data-action="resume">Resume</button>
+          <button type="button" data-action="address">New address…</button>
           <button type="button" data-action="restart">Restart</button>
           <button type="button" data-action="cancel">Cancel</button>
           <button type="button" data-action="remove">Remove</button>
         </span>
       </div>
+      <form class="address-form" autocomplete="off" novalidate hidden>
+        <label class="field grow">
+          <span class="address-label">New address</span>
+          <input type="url" required spellcheck="false" placeholder="Paste the new link (http or https)…">
+        </label>
+        <button type="submit" class="primary">Continue download</button>
+        <button type="button" data-action="address-cancel">Cancel</button>
+      </form>
       <p class="row-error error" hidden></p>
     </li>
   </template>

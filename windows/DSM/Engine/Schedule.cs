@@ -61,6 +61,91 @@ public sealed class ScheduleSettings
 /// </summary>
 public static class Schedule
 {
+    public static bool On(Days days, DayOfWeek day) => (days & (Days)(1 << (int)day)) != 0;
+
+    /// <summary>The most recent start at or before <paramref name="now"/>, or null (none in the last week, or no start).</summary>
+    public static DateTime? StartDue(ScheduleSettings s, DateTime now) => s.StartEnabled ? Recent(s, s.StartTime, now) : null;
+
+    /// <summary>The stop that belongs to a start: the first stop time after it.</summary>
+    public static DateTime? StopFor(ScheduleSettings s, DateTime start)
+    {
+        if (!s.StopEnabled) return null;
+        var sameDay = start.Date + s.StopTime.ToTimeSpan();
+        return sameDay > start ? sameDay : sameDay.AddDays(1);
+    }
+
+    /// <summary>The most recent stop at or before <paramref name="now"/>, or null.</summary>
+    public static DateTime? StopDue(ScheduleSettings s, DateTime now)
+    {
+        if (!s.StopEnabled) return null;
+        if (!s.StartEnabled) return Recent(s, s.StopTime, now);
+        // A stop follows its start by less than a day, so it is the stop of the latest start, or of the one before.
+        var at = now;
+        for (var i = 0; i < 2; i++)
+        {
+            if (Recent(s, s.StartTime, at) is not { } start) return null;
+            if (StopFor(s, start) is { } stop && stop <= now) return stop;
+            at = start.AddTicks(-1);
+        }
+        return null;
+    }
+
+    /// <summary>The next start after <paramref name="now"/>, or null.</summary>
+    public static DateTime? NextStart(ScheduleSettings s, DateTime now) => s.StartEnabled ? Next(s, s.StartTime, now) : null;
+
+    /// <summary>The next stop after <paramref name="now"/>, or null.</summary>
+    public static DateTime? NextStop(ScheduleSettings s, DateTime now)
+    {
+        if (!s.StopEnabled) return null;
+        if (!s.StartEnabled) return Next(s, s.StopTime, now);
+        // The stop of a start that already happened, or of the next one.
+        if (Recent(s, s.StartTime, now) is { } start && StopFor(s, start) is { } stop && stop > now) return stop;
+        return Next(s, s.StartTime, now) is { } next ? StopFor(s, next) : null;
+    }
+
+    private static DateTime? Recent(ScheduleSettings s, TimeOnly time, DateTime now)
+    {
+        if (s.OnceOn is { } day) return day.ToDateTime(time) is var once && once <= now ? once : null;
+        for (var back = 0; back <= 7; back++)
+        {
+            var date = now.Date.AddDays(-back);
+            if (On(s.Days, date.DayOfWeek) && date + time.ToTimeSpan() is var at && at <= now) return at;
+        }
+        return null;
+    }
+
+    private static DateTime? Next(ScheduleSettings s, TimeOnly time, DateTime now)
+    {
+        if (s.OnceOn is { } day) return day.ToDateTime(time) is var once && once > now ? once : null;
+        for (var ahead = 0; ahead <= 7; ahead++)
+        {
+            var date = now.Date.AddDays(ahead);
+            if (On(s.Days, date.DayOfWeek) && date + time.ToTimeSpan() is var at && at > now) return at;
+        }
+        return null;
+    }
+
+    /// <summary>The day a time-only choice means: today if that time is still ahead, otherwise tomorrow.</summary>
+    public static DateTime NextTime(TimeOnly time, DateTime now) =>
+        now.Date + time.ToTimeSpan() is var today && today > now ? today : today.AddDays(1);
+
+    /// <summary>"01:00", "tomorrow 01:00", "Sat 01:00", "Sat 19 Dec 01:00": a time, with as much of its day as is needed.</summary>
+    public static string Describe(DateTime at, DateTime now)
+    {
+        var days = (at.Date - now.Date).Days;
+        return days == 0 ? $"{at:t}" : days == 1 ? $"tomorrow {at:t}" : days is > 1 and < 7 ? $"{at:ddd} {at:t}" : $"{at:ddd} {at:d MMM} {at:t}";
+    }
+
+    /// <summary>"every day", "Monday to Friday", "Saturday and Sunday", "Mon, Wed, Fri".</summary>
+    public static string Describe(Days days, DayOfWeek first = DayOfWeek.Monday) => days switch
+    {
+        Days.All => "every day",
+        Days.Weekdays => "Monday to Friday",
+        Days.Weekend => "Saturday and Sunday",
+        Days.None => "no day",
+        _ => string.Join(", ", Enumerable.Range(0, 7).Select(i => (DayOfWeek)(((int)first + i) % 7)).Where(d => On(days, d)).Select(d => d.ToString()[..3])),
+    };
+
     /// <summary>A wall-clock time as UTC. A time the clock skips is the moment the clock jumps; a time it shows twice is the first.</summary>
     public static DateTime ToUtc(DateTime local, TimeZoneInfo zone)
     {

@@ -171,6 +171,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("after the downloads: asked, counted down, done or cancelled", WhenDoneFlow),
     ("a time is typed the way people type times", TimeBoxReads),
     ("days are chosen from the usual sets, or one by one in the order of the week", DaysPickerValues),
+    ("the Scheduler page saves what it shows and refuses what it can't read", SchedulerPage),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -3553,7 +3554,7 @@ static Task AccessibleValues() => OnUi(async (shell, queue, _) =>
     var options = new OptionsForm(shell, OptionsTab.Browser);
     ShowOffScreen(options);
     var sections = AllControls(options).OfType<RadioButton>().ToList();
-    Check(sections.Count == 5 && sections.All(s => s.AccessibleRole == AccessibleRole.PageTab), "the sections of Options aren't tabs");
+    Check(sections.Count == 6 && sections.All(s => s.AccessibleRole == AccessibleRole.PageTab), "the sections of Options aren't tabs");
     Check(sections.Single(s => s.Checked).Text == "Browser", "the wrong section is selected");
     options.Close();
 
@@ -3648,6 +3649,7 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
         "Limit this download to", "Close this window when the download finishes", "Show connections", "Open folder", "Close");
     Expect(new CompletedForm(shell, queue.Find("a1")!), "Don't show this again", "Open", "Open folder", "Close");
     Expect(new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), "Shut down now", "Cancel");
+    Expect(new OptionsForm(shell, OptionsTab.Scheduler), "Scheduler", "Start downloads at", "Pause all downloads at", "OK", "Cancel");
     Expect(new OptionsForm(shell, OptionsTab.Connection),
         "Connection", "Connections per download", "Downloads at the same time", "Overall speed limit (KB/s, 0 = no limit)",
         "Prefer IPv4 connections (falls back to IPv6 automatically)", "OK", "Cancel");
@@ -4048,6 +4050,15 @@ static Task WakeTimerRules()
         var real = DateTime.UtcNow;
         Check(WakeTimer.Request(real.AddHours(1), real) == real.AddHours(1) && WakeTimer.Armed == real.AddHours(1), "a test copy notes the time");
         Check(WakeTimer.Request(null, real) is null, "and forgets it");
+
+        // What Options says about the power plan, and the plan itself, which is only read.
+        Check(WakeTimer.Describe(WakePolicy.On, true).StartsWith("Windows allows this on mains power", StringComparison.Ordinal), "allowed");
+        Check(WakeTimer.Describe(WakePolicy.Off, true).StartsWith("Windows is set not to allow it", StringComparison.Ordinal), "not allowed");
+        Check(WakeTimer.Describe(WakePolicy.WindowsOnly, true).StartsWith("Windows is set to allow only its own", StringComparison.Ordinal), "Windows' own timers only");
+        Check(WakeTimer.Describe(WakePolicy.On, false) == "This PC has no sleep or hibernate to be woken from.", "nothing to wake from");
+        var (mains, dc) = WakeTimer.Policy();
+        Check(Enum.IsDefined(mains) && Enum.IsDefined(dc), "the power plan");
+        if (Environment.GetEnvironmentVariable("DSM_TEST_SHOW") == "1") Console.WriteLine($"      this PC: wake timers on mains {mains}, on battery {dc}");
     }
     finally
     {
@@ -5099,6 +5110,95 @@ static Task DaysPickerValues() => OnUi((_, _, _) =>
     }
     return Task.CompletedTask;
 });
+
+static Task SchedulerPage() => OnUi((shell, queue, _) =>
+{
+    var (can, said, heard) = (PowerActions.CanOverride, new List<string>(), Announcer.Heard);
+    PowerActions.CanOverride = () => (false, true); // a PC with Modern Standby: no sleep a program can start
+    Announcer.Heard = (text, _) => said.Add(text);
+    try
+    {
+        var settings = shell.Settings;
+        settings.Schedule.LastStart = At(13, 1);
+        var options = new OptionsForm(shell, OptionsTab.Scheduler);
+        ShowOffScreen(options);
+        var page = AllControls(options).Single(c => c.AccessibleRole == AccessibleRole.PropertyPage && c.Visible);
+        Check(page.AccessibleName == "Scheduler", page.AccessibleName);
+        CheckBox Box(string text) => AllControls(page).OfType<CheckBox>().Single(c => c.Text.Replace("&", "") == text);
+        var times = AllControls(page).OfType<TimeBox>().ToList();
+        var (start, stop) = (Box("Start downloads at"), Box("Pause all downloads at"));
+        var combos = AllControls(page).OfType<ComboBox>().ToList();
+        var (days, whenDone) = (combos.Single(c => c.AccessibleName == "Days"), combos.Single(c => c.AccessibleName != "Days"));
+        var note = AllControls(page).OfType<Label>().First(l => l.Text.StartsWith("Nothing is scheduled", StringComparison.Ordinal));
+        void Ok() => AllControls(options).OfType<Button>().Single(b => b.Text == "OK").PerformClick();
+
+        Check(!start.Checked && !stop.Checked && !times[0].Enabled && !times[1].Enabled && !days.Enabled && !whenDone.Enabled, "nothing scheduled: the fields are greyed");
+        Check(times[0].Text == TimeBox.Show(new(1, 0)) && times[1].Text == TimeBox.Show(new(7, 0)), "the times that are suggested");
+        var choices = whenDone.Items.Cast<string>().ToList();
+        Check(choices.SequenceEqual(["Do nothing", "Exit Download Speed Manager", "Hibernate the PC", "Shut down the PC"]), "what this PC can do: " + string.Join(", ", choices));
+
+        start.Checked = true;
+        Check(times[0].Enabled && days.Enabled && whenDone.Enabled && note.Text.StartsWith("Next start: ", StringComparison.Ordinal) && note.Text.Contains("isn't set to start with Windows", StringComparison.Ordinal), note.Text);
+        times[0].Text = "nonsense";
+        Check(note.Text == "Type the time to start at, for example 01:00." && note.ForeColor == Theme.DangerText, note.Text);
+        Ok();
+        Check(options.DialogResult != DialogResult.OK && !settings.Schedule.StartEnabled, "saved with a time that can't be read");
+        Check(said.SequenceEqual(["Type the time to start at, for example 01:00."]) && times[0].AccessibleDescription == said[0], string.Join(" / ", said));
+
+        times[0].Text = "2330";
+        stop.Checked = true;
+        times[1].Text = "6.15";
+        days.SelectedIndex = 1; // Monday to Friday
+        whenDone.SelectedIndex = 2;
+        Box("Wake the PC from sleep for a start").Checked = true;
+        Check(AllControls(page).OfType<Label>().Any(l => l.Text.EndsWith("it goes back to sleep after two minutes.", StringComparison.Ordinal)), "woken without keep-awake: no hint");
+        Check(note.Text.Contains($"Everything still running is paused at {TimeBox.Show(new(6, 15))}.", StringComparison.Ordinal), note.Text);
+        Ok();
+        var s = settings.Schedule;
+        Check(options.DialogResult == DialogResult.OK, "not saved");
+        Check(s is { StartEnabled: true, StopEnabled: true, Days: Days.Weekdays, OnceOn: null, WhenDone: WhenDone.Hibernate, Wake: true } && s.StartTime == new TimeOnly(23, 30) && s.StopTime == new TimeOnly(6, 15),
+            $"{s.StartEnabled} {s.StartTime} {s.StopEnabled} {s.StopTime} {s.Days} {s.WhenDone} {s.Wake}");
+        Check(s.LastStart == At(13, 1), "Options must leave what the scheduler keeps alone");
+
+        // Opened again it shows what was saved. "Only once" becomes the next day that time comes.
+        options = new OptionsForm(shell, OptionsTab.Scheduler);
+        ShowOffScreen(options);
+        page = AllControls(options).Single(c => c.AccessibleRole == AccessibleRole.PropertyPage && c.Visible);
+        times = AllControls(page).OfType<TimeBox>().ToList();
+        days = AllControls(page).OfType<ComboBox>().Single(c => c.AccessibleName == "Days");
+        Check(times[0].Text == TimeBox.Show(new(23, 30)) && times[1].Text == TimeBox.Show(new(6, 15)) && days.SelectedIndex == 1, "read back into the page");
+        days.SelectedIndex = days.Items.Count - 1;
+        Check((string)days.SelectedItem! == "Only once (the next time)", (string)days.SelectedItem!);
+        Ok();
+        var expected = DateOnly.FromDateTime(Schedule.NextTime(new(23, 30), queue.Now));
+        Check(settings.Schedule.OnceOn == expected && settings.Schedule.Days == Days.Weekdays, $"once on {settings.Schedule.OnceOn}, expected {expected}; days {settings.Schedule.Days}");
+
+        // Chosen days: the seven boxes appear, and none ticked is refused.
+        options = new OptionsForm(shell, OptionsTab.Scheduler);
+        ShowOffScreen(options);
+        page = AllControls(options).Single(c => c.AccessibleRole == AccessibleRole.PropertyPage && c.Visible);
+        days = AllControls(page).OfType<ComboBox>().Single(c => c.AccessibleName == "Days");
+        var seven = AllControls(page).OfType<CheckedListBox>().Single();
+        Check(!seven.Visible, "the seven boxes show without being asked for");
+        days.SelectedIndex = 3;
+        Check(seven.Visible && seven.Items.Count == 7 && seven.AccessibilityObject.Name == "Chosen days", $"'{seven.AccessibilityObject.Name}'");
+        for (var i = 0; i < 7; i++) seven.SetItemChecked(i, false);
+        said.Clear();
+        Ok();
+        Check(options.DialogResult != DialogResult.OK && said.SequenceEqual(["Choose at least one day."]), string.Join(" / ", said));
+        seven.SetItemChecked(0, true);
+        seven.SetItemChecked(2, true);
+        Ok();
+        var first = CultureInfo.CurrentCulture.DateTimeFormat.FirstDayOfWeek;
+        var two = (Days)(1 << (int)first) | (Days)(1 << (((int)first + 2) % 7));
+        Check(options.DialogResult == DialogResult.OK && settings.Schedule.Days == two && settings.Schedule.OnceOn is null, $"{settings.Schedule.Days}");
+    }
+    finally
+    {
+        (PowerActions.CanOverride, Announcer.Heard) = (can, heard);
+    }
+    return Task.CompletedTask;
+}, SampleList());
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

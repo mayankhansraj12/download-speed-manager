@@ -110,6 +110,9 @@ input:focus-visible, select:focus-visible { outline-offset: 1px; }
 .field input, .field select { font-size: 14px; }
 .field.grow { flex: 1 1 260px; }
 #set-limit, #set-concurrent { width: 150px; }
+.schedule { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; flex: 1 1 100%; min-width: 0; margin: 0; padding: 0; border: 0; }
+.schedule legend { padding: 0; margin-bottom: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+#set-rate { width: 150px; }
 
 button {
   display: inline-flex; align-items: center; justify-content: center;

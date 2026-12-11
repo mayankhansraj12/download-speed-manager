@@ -105,6 +105,26 @@ Checksum… → Check now** does it later.
 Select it, **Downloads → Checksum…**, press Enter, then **Copy**. Properties shows it too once it is
 known.
 
+**I turned on "Use other networks" and downloads are no faster.**
+Open the progress window: the row **Networks** says what each network is doing. Two connections to the
+same router share one line, and the page in Options says so. A server may limit the speed per account,
+or refuse a second address: the row then reads "not used" with the reason. Downloads under 16 MB and
+downloads that can't be resumed use one network.
+
+**A network is listed as "metered".**
+Phones, mobile modems and networks Windows calls metered cost money per megabyte for many people. They
+are used only when **Use metered networks too** is ticked, and never while a speed limit is set. If a
+network is not metered for you, say so in Windows: **Settings → Network & internet**, the network,
+**Metered connection**. A phone is always treated as metered.
+
+**It says a VPN is on and no other network is used.**
+A connection sent over another network would not go through the VPN. The app never does that. Turn the
+VPN off for the download, or leave it at one network.
+
+**A site logged me out, or complains about my address.**
+Some sites tie a sign-in to one address. Select the download, **Downloads → Use one network only**, or
+turn the feature off in **Options → Networks**.
+
 **"Not enough free space".**
 The file doesn't fit on the drive of the download folder. Free up space and press **Resume**, or remove
 the download and add it again with a folder on another drive. The app keeps 200 MB free on the drive

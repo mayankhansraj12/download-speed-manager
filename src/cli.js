@@ -4,6 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Download, parseLink } from "./engine/download.js";
+import { parseChecksum } from "./engine/checksum.js";
 import { probe, sanitizeFileName } from "./engine/http-client.js";
 import { isMain } from "./is-main.js";
 import { formatBytes } from "../public/format.js";
@@ -17,6 +18,8 @@ Options:
   -l, --limit <rate>     speed limit per second, e.g. 500k, 2m (default: unlimited)
       --continue         continue the unfinished download of this name with this (new) link, if it gives the same file
       --restart          download from the beginning, discarding what is on disk
+      --checksum <value> what the file should hash to (SHA-256, SHA-512, SHA-384, SHA-1 or MD5);
+                         exit code 3 when the finished file doesn't match
   -h, --help             show this help`;
 
 export function parseSize(text) {
@@ -76,6 +79,7 @@ async function main() {
       limit: { type: "string", short: "l", default: "0" },
       continue: { type: "boolean", default: false },
       restart: { type: "boolean", default: false },
+      checksum: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -88,6 +92,9 @@ async function main() {
     console.error("Use --continue or --restart, not both.");
     process.exit(1);
   }
+
+  const expected = parseChecksum(values.checksum);
+  if (expected.problem) throw new Error(expected.problem);
 
   const url = positionals[0];
   parseLink(url); // an http or https link, or a message that says what is wrong with it
@@ -116,6 +123,8 @@ async function main() {
     suggestedName: name,
     connections: Number(values.connections),
     speedLimit: parseSize(values.limit),
+    checksum: expected.checksum,
+    checksumFrom: "you",
   });
   if (values.restart && resumeName) download.startOver();
   if (newLink) {
@@ -148,6 +157,10 @@ async function main() {
     process.stdout.write(`\r${pct}%  ${formatBytes(d.received)} / ${formatBytes(d.size)}  ${rate}   `);
   });
 
+  download.on("details", () => {
+    if (download.verifying) process.stdout.write("\nVerifying… ");
+  });
+
   let interrupted = false;
   process.on("SIGINT", () => {
     if (interrupted) process.exit(130);
@@ -161,6 +174,13 @@ async function main() {
   if (download.status === "completed") {
     const seconds = (Date.now() - started) / 1000;
     console.log(`Saved ${download.targetPath} in ${seconds.toFixed(1)}s (${formatBytes(download.received / Math.max(seconds, 0.001))}/s average)`);
+    if (download.hashes.sha256) console.log(`SHA-256  ${download.hashes.sha256}`);
+    if (download.verify === "verified") console.log("The checksum matches.");
+    if (download.verify === "unknown") console.error(`Not checked: ${printable(download.verifyNote)}`);
+    if (download.verify === "mismatch") {
+      console.error(`The file does not match its checksum (${printable(download.expected)}). It was kept.`);
+      process.exit(3); // 1 is a failed download, 130 a paused one
+    }
   } else if (download.status === "paused") {
     console.log("progress saved. Run the same command again to resume.");
     process.exit(130);

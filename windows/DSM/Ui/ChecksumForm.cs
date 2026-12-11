@@ -13,8 +13,11 @@ internal sealed class ChecksumForm : Form
     private readonly Label _result = UiKit.Caption("", data: true);              // what the check found
     private readonly Button _check;
     private readonly Button _copy;
+    private readonly Button _again;
+    private readonly Button _delete;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 300 };
     private Task<VerifyState>? _asked; // the check this window started, until its end has been said
+    private bool? _offered; // kept here: Visible reads false for every control until the window is shown
     private string _saved = "";
 
     public ChecksumForm(Shell shell, DownloadItem item)
@@ -46,9 +49,11 @@ internal sealed class ChecksumForm : Form
 
         _check = UiKit.Button("Check &now", (_, _) => CheckOrStop());
         Theme.Tint(_check, ButtonRole.Go);
+        _again = UiKit.Button("Download &again…", (_, _) => _shell.DownloadAgain(_item, this));
+        _delete = UiKit.Button("&Delete file…", (_, _) => _shell.DeleteFile(_item, this));
         var close = UiKit.Button("Close", (_, _) => Close());
         Controls.Add(grid);
-        Controls.Add(UiKit.ButtonRow(close, _check));
+        Controls.Add(UiKit.ButtonRow(close, _delete, _again, _check));
         AcceptButton = _check;
         CancelButton = close;
 
@@ -105,6 +110,8 @@ internal sealed class ChecksumForm : Form
         };
         var text = done && d.Verifying ? "&Stop" : done ? "Check &now" : "&Save";
         if (_check.Text != text) _check.Text = text;
+        var mismatch = done && d.Verify == VerifyState.Mismatch && !d.Verifying;
+        if (_offered != mismatch) _again.Visible = _delete.Visible = (_offered = mismatch).Value;
         // The result appears without the focus moving: say it once, when the check this window asked for ends.
         if (_asked is not { IsCompleted: true }) return;
         _asked = null;

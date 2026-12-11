@@ -3,7 +3,8 @@ using Dsm.Platform;
 namespace Dsm.Engine;
 
 /// <summary>
-/// Carries out the schedule: starts and pauses the queue at its times, and starts single downloads at theirs.
+/// Carries out the schedule: starts and pauses the queue at its times, starts single downloads at theirs, and applies the
+/// speed limit of the hour.
 /// It has no timer of its own. Call <see cref="Tick"/> about once a second, always from the same thread (the app: the UI
 /// thread, which also owns the settings). Each call reads the clock and compares it with what was already dealt with, so
 /// a PC that slept, a clock that was changed and a tick that came late are all the same case: "what is due now?".
@@ -19,6 +20,7 @@ public sealed class Scheduler
     private string? _shape;      // the schedule's times and days at the last tick; null: take them as they are
     private bool _ticked;        // false until the first tick
     private Run? _run;           // set while downloads the schedule started are under way
+    private long? _limitTold;    // the scheduled limit that was last announced (-1: none)
 
     private sealed record Run(DateTime? Until);
 
@@ -102,6 +104,14 @@ public sealed class Scheduler
             }
             if (!moot) _run = null;
         }
+
+        // The speed limit of the hour. Every tick, so nothing depends on catching the moment a rule begins or ends.
+        var rule = Schedule.LimitAt(s.Limits, now);
+        _queue.SetScheduledLimit(rule?.BytesPerSecond);
+        var told = rule?.BytesPerSecond ?? -1;
+        if (_limitTold is { } before && before != told)
+            Say(rule is null ? "The scheduled speed limit has ended." : rule.BytesPerSecond == 0 ? "Scheduled: no speed limit now." : $"Scheduled speed limit: {Dsm.Ui.Format.Limit(rule.BytesPerSecond)}.", false);
+        _limitTold = told;
 
         // A one-time schedule that is over unchecks itself.
         if (s.OnceOn is { } day)

@@ -20,12 +20,16 @@ public sealed class DownloadQueue
     private bool _pumping;
     private bool _pumpAgain;
     private bool _closing; // guarded by _gate: set by ShutdownAsync, after which nothing new starts
+    private long? _scheduledLimit;  // guarded by _gate: the limit the schedule asks for now; null outside its hours
+    private bool _limitChosen;      // guarded by _gate: a limit was chosen by hand during those hours, and holds until the schedule changes
+    private long _manualLimit;      // guarded by _gate: Settings.GlobalSpeedLimit as it was last applied
 
     /// <param name="clock">Tests: the time. The app uses the system's.</param>
     public DownloadQueue(AppSettings settings, TimeProvider? clock = null)
     {
         Settings = settings;
         Clock = clock ?? TimeProvider.System;
+        _manualLimit = settings.GlobalSpeedLimit;
         _saveTimer = new System.Threading.Timer(_ => Flush(), null, Timeout.Infinite, Timeout.Infinite);
         ApplySettings();
     }
@@ -173,9 +177,59 @@ public sealed class DownloadQueue
         ItemChanged?.Invoke(item);
     }
 
+    /// <summary>The overall limit in force: the schedule's during its hours, unless one was chosen by hand since they began.</summary>
+    public long SpeedLimit
+    {
+        get { lock (_gate) return _scheduledLimit is long scheduled && !_limitChosen ? scheduled : Settings.GlobalSpeedLimit; }
+    }
+
+    /// <summary>True while the limit in force is the schedule's.</summary>
+    public bool LimitIsScheduled
+    {
+        get { lock (_gate) return _scheduledLimit is not null && !_limitChosen; }
+    }
+
+    /// <summary>Called by the scheduler on every tick: the limit of the hour, or null when no rule covers it.</summary>
+    public void SetScheduledLimit(long? bytesPerSecond)
+    {
+        lock (_gate)
+        {
+            if (_scheduledLimit == bytesPerSecond) return;
+            _scheduledLimit = bytesPerSecond;
+            _limitChosen = false; // a new hour of the schedule: its limit applies again
+        }
+        ApplyLimit();
+    }
+
+    /// <summary>A limit chosen by hand (menu, tray): it applies at once, also during the schedule's hours, until the schedule changes.</summary>
+    public void ChooseSpeedLimit(long bytesPerSecond)
+    {
+        lock (_gate)
+        {
+            Settings.GlobalSpeedLimit = _manualLimit = Math.Max(0, bytesPerSecond);
+            _limitChosen = _scheduledLimit is not null;
+        }
+        ApplyLimit();
+    }
+
+    private void ApplyLimit()
+    {
+        var rate = SpeedLimit;
+        if ((long)_global.Rate != rate) _global.Rate = rate; // setting it empties the bucket: only when it really changes
+    }
+
     public void ApplySettings()
     {
-        _global.Rate = Settings.GlobalSpeedLimit;
+        lock (_gate)
+        {
+            // The limit was edited in Options: that is a choice by hand too.
+            if (Settings.GlobalSpeedLimit != _manualLimit)
+            {
+                _manualLimit = Settings.GlobalSpeedLimit;
+                _limitChosen = _scheduledLimit is not null;
+            }
+        }
+        ApplyLimit();
         Http.PreferIPv4 = Settings.PreferIPv4;
         MarkOfTheWeb.Enabled = Settings.MarkDownloads && !MarkOfTheWeb.HeldOff;
         Pump();

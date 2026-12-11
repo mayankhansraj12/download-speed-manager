@@ -1,5 +1,7 @@
 // Toolbar popup: connection status, switches, media found on the page, and the link picker.
 const $ = (id) => document.getElementById(id);
+/** Say the outcome of an action through the page's polite status region (present from load). */
+const announce = (text) => { $("announce").textContent = text; };
 
 (async () => {
   const pinned = Number(new URLSearchParams(location.search).get("tab")); // set when opened as a page (tests)
@@ -59,14 +61,16 @@ const $ = (id) => document.getElementById(id);
     send.textContent = "Download";
     send.setAttribute("aria-describedby", name.id);
     send.addEventListener("click", async () => {
-      send.disabled = true;
+      if (send.getAttribute("aria-disabled") === "true") return;
+      send.setAttribute("aria-disabled", "true"); // not `disabled`: that drops keyboard focus to <body>
       send.textContent = "Sending…";
       const reply = await chrome.runtime.sendMessage({ type: "download", url: media.url, referrer: tab?.url });
       // Sent: done. Failed: say why and let the user try again (for example after starting the app).
       send.textContent = reply.ok ? "Sent" : "Try again";
-      send.disabled = reply.ok;
+      if (!reply.ok) send.removeAttribute("aria-disabled");
       meta.textContent = reply.ok ? "Sent to Download Speed Manager" : reply.error;
       meta.className = `meta ${reply.ok ? "ok" : "error"}`;
+      announce(reply.ok ? `${name.textContent} sent to Download Speed Manager.` : `${name.textContent}: ${reply.error}`);
     });
     item.append(info, send);
     list.append(item);
@@ -111,14 +115,16 @@ const $ = (id) => document.getElementById(id);
       return;
     }
     const button = $("update-install");
-    button.disabled = true;
+    if (button.getAttribute("aria-disabled") === "true") return;
+    button.setAttribute("aria-disabled", "true");
     button.textContent = "Updating…";
     const reply = await chrome.runtime.sendMessage({ type: "install-update" });
     $("update-detail").textContent = reply?.ok
       ? "Download Speed Manager is installing the update and will restart."
       : reply?.error ?? "The update couldn't be started.";
+    announce($("update-detail").textContent);
     if (!reply?.ok) {
-      button.disabled = false;
+      button.removeAttribute("aria-disabled");
       button.textContent = "Try again";
     }
   });
@@ -137,5 +143,6 @@ const $ = (id) => document.getElementById(id);
       : found?.state === "uptodate" ? "Up to date"
       : found?.state === "notconfigured" ? "No update source"
       : "Couldn't check";
+    announce(checkLink.textContent);
   });
 })();

@@ -40,18 +40,22 @@ function renderFilters() {
       : links.filter((l) => l.category === name).length;
     if (count === 0 && !["Files", "Everything"].includes(name)) continue;
     const chip = document.createElement("button");
+    chip.dataset.filter = name;
     chip.setAttribute("aria-pressed", String(name === filter));
-    chip.append(name === "Files" ? "All files" : name);
     const n = document.createElement("span");
     n.className = "n";
     n.textContent = count;
-    chip.append(n);
-    chip.addEventListener("click", () => {
-      filter = name;
-      renderFilters();
-      renderRows();
-    });
+    chip.append(name === "Files" ? "All files" : name, " ", n); // the space: "Video 1", not "Video1"
+    chip.addEventListener("click", () => setFilter(name));
     box.append(chip);
+  }
+}
+
+function hostOf(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
   }
 }
 
@@ -75,6 +79,11 @@ function renderRows() {
     const name = document.createElement("td");
     name.textContent = link.name;
     name.title = link.name;
+    // The site under the name: shown only in a window too narrow for the Address column.
+    const host = document.createElement("span");
+    host.className = "host";
+    host.textContent = hostOf(link.url);
+    name.append(host);
     const type = document.createElement("td");
     const tag = document.createElement("span");
     tag.className = "tag";
@@ -108,11 +117,15 @@ function showEmpty(shown) {
   $("show-all").textContent = links.length === 1 ? "Show the link" : `Show all ${links.length} links`;
 }
 
-$("show-all").addEventListener("click", () => {
-  filter = "Everything";
+/** Switch the filter. The chips are rebuilt, so put keyboard focus back on the chip that is now pressed. */
+function setFilter(name) {
+  filter = name;
   renderFilters();
   renderRows();
-});
+  $("filters").querySelector(`[data-filter="${name}"]`)?.focus();
+}
+
+$("show-all").addEventListener("click", () => setFilter("Everything")); // the button hides itself: focus the chip
 
 function selectedVisible() {
   return visible().filter((link) => checked.has(link.url));
@@ -138,14 +151,16 @@ $("all").addEventListener("change", () => {
 $("search").addEventListener("input", renderRows);
 
 $("download").addEventListener("click", async () => {
+  if ($("download").getAttribute("aria-disabled") === "true") return;
   const items = selectedVisible().map((link) => ({ url: link.url, fileName: DSM.extensionOf(link.name) ? link.name : undefined }));
-  $("download").disabled = true;
+  $("download").setAttribute("aria-disabled", "true"); // not `disabled`: that drops keyboard focus to <body>
   const result = $("result");
   result.className = "muted";
   result.textContent = "Sending…";
   const reply = await chrome.runtime.sendMessage({ type: "batch", items, referrer: source.url, later: $("later").checked });
   result.className = reply.ok ? "ok" : "error";
   result.textContent = reply.ok ? `Sent ${reply.sent} to Download Speed Manager.` : reply.error;
+  $("download").removeAttribute("aria-disabled");
   updateFooter();
 });
 

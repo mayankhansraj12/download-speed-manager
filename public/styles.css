@@ -161,9 +161,9 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: progress; transition: opac
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px;
   transition: opacity 0.2s ease;
 }
-/* While the app is unreachable the numbers are stale; say so visually. */
-[data-connection="offline"] .downloads,
-[data-connection="offline"] .totals { opacity: 0.6; }
+/* While the app is unreachable the numbers are stale; say so visually, without dropping text below 4.5:1. */
+[data-connection="offline"] .map { opacity: 0.45; }
+[data-connection="offline"] :is(.totals, #total-speed, .sizes) { color: var(--muted); }
 .download { min-width: 0; padding: 12px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); }
 
 .row-top, .row-bottom { display: flex; align-items: center; gap: 12px; }
@@ -203,13 +203,16 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: progress; transition: opac
 
 @media (max-width: 640px) {
   :root { --gutter: 16px; }
-  .brand h1 { font-size: 15px; }
+  /* Wrap the heading rather than cut it short with an ellipsis. */
+  .brand h1 { font-size: 15px; white-space: normal; }
   #total-active { display: none; }
   .add-form, .settings { padding: 12px; }
   #set-limit, #set-concurrent { width: 100%; }
   .field { flex: 1 1 140px; }
   /* Phones can't hover for the full name, so let it use two lines. */
-  .row-top { align-items: flex-start; }
+  .row-top { align-items: flex-start; flex-wrap: wrap; }
+  /* The risk note gets a line of its own, so it can't squeeze the name to nothing or push the status off screen. */
+  .risk { order: 3; flex: 1 1 100%; margin: 0; }
   .name {
     white-space: normal; overflow-wrap: anywhere;
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2;

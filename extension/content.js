@@ -34,8 +34,11 @@
         box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35); transition: background-color 120ms ease, border-color 120ms ease;
         animation: dsm-in 140ms ease-out;
       }
-      button:hover { background: #15803d; border-color: #15803d; }
-      button:focus-visible { outline: 2px solid #4c91ff; outline-offset: 2px; }
+      button:hover { background: #15803d; border-color: #15803d; color: #fff; }
+      button[data-tone]:not([data-tone="busy"]) { color: #fff; } /* #f0f0f0 on #15803d is 4.40:1; #fff is 5.02:1 */
+      /* Two tones, a dark band inside the blue ring, so the focus shows on any picture behind it. */
+      button:focus-visible { outline: 2px solid #4c91ff; outline-offset: 2px; box-shadow: 0 0 0 2px #111, 0 4px 16px rgba(0, 0, 0, 0.35); }
+      .sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
       svg { display: none; flex: none; width: 16px; height: 16px; fill: none; stroke: #4ade80; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
       button:not([data-tone]) .download, [data-tone="busy"] .busy, [data-tone="ok"] .done,
       [data-tone="warn"] .alert, [data-tone="error"] .alert { display: block; }
@@ -48,6 +51,7 @@
       @keyframes dsm-in { from { opacity: 0; transform: translateY(-3px); } }
       @keyframes dsm-spin { to { transform: rotate(360deg); } }
       @media (prefers-reduced-motion: reduce) { button, .busy { animation: none; } }
+      @media (forced-colors: active) { svg, button:hover svg, button[data-tone] svg { stroke: currentColor; } }
     </style>
     <button type="button" title="Download with Download Speed Manager">
       <svg class="download" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
@@ -55,9 +59,11 @@
       <svg class="done" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
       <svg class="alert" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5M12 16.5h.01"/></svg>
       <span>Download video</span>
-    </button>`;
+    </button>
+    <span class="sr" role="status"></span>`;
   const button = shadow.querySelector("button");
-  const label = shadow.querySelector("span");
+  const label = button.querySelector("span");
+  const status = shadow.querySelector("[role=status]"); // says the result; the button's new name is not announced
   let current = null; // the video the button belongs to
   let currentUrl = null;
   let hideTimer = 0;
@@ -75,11 +81,13 @@
 
   // Top right of the video, 12px in. The right edge stays put, so a longer label grows to the left,
   // and the whole button stays on screen.
-  function place() {
+  function place(anchor) {
     if (!current?.isConnected) return hide();
     const r = current.getBoundingClientRect();
     host.style.cssText = `all: initial; position: fixed; z-index: 2147483647; top: ${Math.max(6, r.top + 12)}px; left: 0;`;
-    if (!host.isConnected) document.documentElement.appendChild(host);
+    // Keyboard: right after the video in the DOM, so Tab from the video reaches the button next.
+    if (anchor && host.previousElementSibling !== anchor && !host.matches(":focus-within")) anchor.after(host);
+    else if (!host.isConnected) document.documentElement.appendChild(host);
     const width = button.offsetWidth;
     const viewport = Math.min(window.innerWidth, document.documentElement.clientWidth || window.innerWidth);
     host.style.left = `${Math.max(6, Math.min(viewport - width - 6, r.right - width - 12))}px`;
@@ -91,16 +99,30 @@
     currentUrl = null;
   }
 
-  async function show(video) {
-    if (video === current) return place();
+  async function show(video, anchor) {
+    if (video === current) return place(anchor);
     const url = await downloadableUrl(video);
     if (!url) return; // streamed in pieces or protected: nothing to save as one file
     current = video;
     currentUrl = url;
     label.textContent = "Download video";
     button.removeAttribute("data-tone");
-    place();
+    place(anchor);
   }
+
+  const bigEnough = (v) => { const r = v.getBoundingClientRect(); return r.width >= 240 && r.height >= 135; };
+  // Keyboard users: focusing a video shows the button as hovering does.
+  document.addEventListener("focusin", (event) => {
+    if (!enabled || !(event.target instanceof HTMLVideoElement) || !bigEnough(event.target)) return;
+    clearTimeout(hideTimer);
+    show(event.target, event.target);
+  });
+  document.addEventListener("focusout", (event) => {
+    if (!current || event.relatedTarget === host || event.relatedTarget === current) return;
+    if (event.target !== host && event.target !== current) return;
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(() => !host.matches(":hover, :focus-within") && hide(), 1500);
+  });
 
   let lastMove = 0;
   document.addEventListener(
@@ -115,9 +137,9 @@
       if (video) {
         clearTimeout(hideTimer);
         show(video);
-      } else if (current && !host.matches(":hover")) {
+      } else if (current && !host.matches(":hover, :focus-within")) {
         clearTimeout(hideTimer);
-        hideTimer = setTimeout(hide, 1500);
+        hideTimer = setTimeout(() => !host.matches(":hover, :focus-within") && hide(), 1500); // never pull focus away
       }
     },
     { passive: true },
@@ -137,9 +159,11 @@
     label.textContent = text;
     button.dataset.tone = tone;
     clearTimeout(resetTimer);
+    status.textContent = tone === "busy" ? "" : text;
     if (tone !== "busy") {
       resetTimer = setTimeout(() => {
         label.textContent = "Download video";
+        status.textContent = ""; // so the same result is said again next time
         button.removeAttribute("data-tone");
         if (current) place();
       }, 2500);

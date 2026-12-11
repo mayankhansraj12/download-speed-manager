@@ -1,0 +1,9 @@
+{
+  "name": "dsm-a11y-check",
+  "private": true,
+  "description": "Only what test/accessibility.test.js needs. Install with: npm ci --prefix test/a11y",
+  "devDependencies": {
+    "axe-core": "4.14.1",
+    "playwright-core": "1.64.1"
+  }
+}

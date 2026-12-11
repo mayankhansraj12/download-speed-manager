@@ -12,9 +12,13 @@ function fill(settings) {
 function say(text, tone, field) {
   $("saved").textContent = text;
   $("saved").className = tone;
-  for (const id of FIELDS) $(id).removeAttribute("aria-invalid");
+  for (const id of FIELDS) {
+    $(id).removeAttribute("aria-invalid");
+    $(id).setAttribute("aria-describedby", `${id}-help`);
+  }
   if (field) {
     $(field).setAttribute("aria-invalid", "true");
+    $(field).setAttribute("aria-describedby", `saved ${field}-help`); // the error is read with the field
     $(field).focus();
   }
 }

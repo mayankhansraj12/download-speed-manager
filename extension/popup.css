@@ -1,5 +1,6 @@
 body { width: 350px; padding: 14px 16px; }
 header { display: flex; align-items: center; gap: 10px; font-size: 15px; margin-bottom: 12px; }
+header h1 { font-size: inherit; font-weight: 700; }
 .hint { margin: 8px 0 0; font-size: 12px; text-wrap: pretty; }
 section { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--border); }
 /* minmax(0, 1fr): a long file name is cut short instead of pushing the Download buttons out of view. */

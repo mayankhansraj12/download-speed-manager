@@ -96,8 +96,9 @@ public sealed partial class DownloadItem
     private bool TryPlace(out Lane? lane)
     {
         lane = null;
-        // The own route keeps at least one connection, as always.
-        if (ActiveOn(null) < Math.Max(_limit, 1)) return true;
+        // The own route keeps at least one connection, as always, unless an extra network is at work: then it may rest
+        // altogether after trouble (HandBack), and is tried again with one connection every RecoverMs (Tick).
+        if (ActiveOn(null) < Math.Max(_limit, AnyLaneActive() ? 0 : 1)) return true;
         var most = 0;
         foreach (var candidate in _lanes)
         {
@@ -110,6 +111,13 @@ public sealed partial class DownloadItem
             }
         }
         return lane is not null;
+    }
+
+    /// <summary>An extra network is checked and in use. Caller holds _sync.</summary>
+    private bool AnyLaneActive()
+    {
+        foreach (var lane in _lanes) if (lane.State == LaneState.Active) return true;
+        return false;
     }
 
     /// <summary>The network may be back: the lanes that rest are checked again now. Caller holds _sync.</summary>

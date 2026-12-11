@@ -949,7 +949,8 @@ public sealed partial class DownloadItem
     {
         lock (_sync)
         {
-            _limit = Math.Max(1, ActiveOn(null) - 1); // the own route's connections: an extra network has its own limit
+            // The own route's connections: an extra network has its own limit. While one is at work the own route may rest.
+            _limit = Math.Max(AnyLaneActive() ? 0 : 1, ActiveOn(null) - 1);
             _lastCappedAt = Environment.TickCount64;
         }
     }

@@ -148,6 +148,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("an extra network that gives other bytes never writes one", ExtraNetworkOtherBytes),
     ("the server's connection cap is kept per network", CapPerNetwork),
     ("an extra network sends the validator its own route gave it", LaneKeepsItsOwnValidator),
+    ("the own route can die while an extra network finishes the file", OwnRouteDies),
     ("a download that waits for the network stops its extra networks too", WaitingStopsExtraNetworks),
     ("which networks may be used: the rules", NetworkRules),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
@@ -3660,6 +3661,29 @@ static async Task LaneKeepsItsOwnValidator()
         Check(extra.All(r => r.IfRange == "\"v1\""), "the extra network sent " + string.Join(", ", extra.Select(r => r.IfRange ?? "nothing").Distinct()));
         // No strong tag in common: the tags' text agrees, which is no proof, so eight samples were compared first.
         Check(server.Log.Count(r => r.Remote == NetA && !r.Probe && r.End - r.Start + 1 == 16 * KB) == 8, "expected eight samples");
+    }));
+}
+
+static async Task OwnRouteDies()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 30 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = Record(d);
+        var waited = false;
+        d.Progress += item => waited |= item.Waiting != WaitReason.None;
+        var run = d.StartAsync();
+        await WaitUntil(() => server.BytesFrom(NetA) >= 1 * MB && d.Received >= 3 * MB, "both networks at work");
+        var ownBefore = server.BytesFrom(Own);
+        server.Drop(Own); // the route Windows chose stops carrying anything; Windows itself notices nothing
+        await run.WaitAsync(TimeSpan.FromSeconds(40));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.BytesFrom(Own) - ownBefore < 256 * KB, "the dropped route still carried data");
+        Check(!waited, "the download parked although a network was delivering");
+        NeverFailed(statuses, "the own route died");
     }));
 }
 

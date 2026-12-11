@@ -149,6 +149,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the server's connection cap is kept per network", CapPerNetwork),
     ("an extra network sends the validator its own route gave it", LaneKeepsItsOwnValidator),
     ("the own route can die while an extra network finishes the file", OwnRouteDies),
+    ("an address no adapter has is given up at once", NetworkWithoutAdapter),
+    ("networks that come and go are followed", NetworksComeAndGo),
     ("a download that waits for the network stops its extra networks too", WaitingStopsExtraNetworks),
     ("which networks may be used: the rules", NetworkRules),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
@@ -3684,6 +3686,61 @@ static async Task OwnRouteDies()
         Check(server.BytesFrom(Own) - ownBefore < 256 * KB, "the dropped route still carried data");
         Check(!waited, "the download parked although a network was delivering");
         NeverFailed(statuses, "the own route died");
+    }));
+}
+
+static async Task NetworkWithoutAdapter()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 20 };
+    await WithNetworks(() => [Fake("Gone", "192.0.2.1")], () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.SnapshotLanes().Any(l => l.Name == "Gone" && l.State == LaneState.Resting), "the network to be given up", seconds: 2);
+        Check(LaneOf(d, "Gone").Reason!.StartsWith("Gone can't be used", StringComparison.Ordinal), LaneOf(d, "Gone").Reason);
+        await run;
+        Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), d.Error ?? "content differs");
+        Check(server.BytesFrom(Own) == server.BytesServed, "bytes came from somewhere else");
+        NeverFailed(statuses, "a network without an adapter");
+    }));
+}
+
+static async Task NetworksComeAndGo()
+{
+    var body = RandomNumberGenerator.GetBytes(24 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 40 };
+    IReadOnlyList<NetLink> now = [Fake("A", NetA)];
+    await WithNetworks(() => now, () => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => server.BytesFrom(NetA) >= 1 * MB, "network A at work");
+        Check(LaneOf(d, "A").State == LaneState.Active && Http.HasClient(Fake("A", NetA)), "A should be in use");
+        // With less left than a new network is worth, one that is in use stays in use when Windows reports a change.
+        DownloadItem.LaneMinBytes = 64 * MB;
+        NetworkWatch.RaiseChanged();
+        await Task.Delay(300);
+        Check(LaneOf(d, "A").State == LaneState.Active, $"A is {LaneOf(d, "A").State}: {LaneOf(d, "A").Reason}");
+        DownloadItem.LaneMinBytes = 0;
+        now = [Fake("B", NetB)]; // A is unplugged, B is plugged in
+        server.Drop(NetA);
+        NetworkWatch.RaiseChanged();
+        await WaitUntil(() => LaneOf(d, "A").State == LaneState.Gone && LaneOf(d, "A").Connections == 0, "A to be closed", seconds: 3);
+        Check(LaneOf(d, "A").Reason == "it is no longer available", LaneOf(d, "A").Reason);
+        await WaitUntil(() => server.BytesFrom(NetB) >= 1 * MB, "network B at work", seconds: 5);
+        var a = server.BytesFrom(NetA);
+        now = []; // and B goes too
+        NetworkWatch.RaiseChanged();
+        await WaitUntil(() => LaneOf(d, "B").State == LaneState.Gone, "B to be closed", seconds: 3);
+        await run.WaitAsync(TimeSpan.FromSeconds(40));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.BytesFrom(NetA) == a, "A carried data after it was gone");
+        Check(!Http.HasClient(Fake("A", NetA)) && !Http.HasClient(Fake("B", NetB)), "a client was kept for a network that is gone");
+        NeverFailed(statuses, "networks came and went");
     }));
 }
 

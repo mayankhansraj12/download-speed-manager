@@ -76,6 +76,10 @@ Guidelines:
   `Request.Remote`. Count connections on the download (`SnapshotLanes`), not on the server: the server still counts
   a transfer the client has left.
 - A new value in the saved list is saved as text and read leniently, never as an enum (see `LoadCheck`).
+- Join paths with `Path.Join`, never `Path.Combine`. A file name from outside (a server, a browser, a manifest)
+  goes through `Http.Sanitize` first.
+- An empty `catch` says why in a comment inside it.
+- What the command line prints from servers, files or arguments goes through `printable`.
 
 ## Accessibility
 

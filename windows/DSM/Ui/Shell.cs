@@ -360,7 +360,7 @@ internal sealed class Shell : ApplicationContext
 
     public void ShowAddDialog(AddRequest prefill)
     {
-        var form = new AddDownloadForm(Settings, prefill, AppIcon);
+        var form = new AddDownloadForm(Settings, prefill, AppIcon, this);
         form.FormClosed += (_, _) =>
         {
             if (form.DialogResult == DialogResult.OK && form.Result is { } request) Add(request, quiet: false);

@@ -95,6 +95,7 @@ internal sealed partial class MainForm : Form
         queue.ItemAdded += OnQueueChanged;
         queue.ItemRemoved += OnQueueChanged;
         queue.ItemChanged += OnQueueChanged;
+        queue.ItemDetailsChanged += OnQueueChanged;
         _refresh.Tick += (_, _) => RefreshView();
         _refresh.Start();
     }
@@ -124,6 +125,7 @@ internal sealed partial class MainForm : Form
             _shell.Queue.ItemAdded -= OnQueueChanged;
             _shell.Queue.ItemRemoved -= OnQueueChanged;
             _shell.Queue.ItemChanged -= OnQueueChanged;
+            _shell.Queue.ItemDetailsChanged -= OnQueueChanged;
             _refresh.Dispose();
             _searchSettled.Dispose();
         }

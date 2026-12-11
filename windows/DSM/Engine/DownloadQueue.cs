@@ -3,7 +3,8 @@ using Dsm.Platform;
 namespace Dsm.Engine;
 
 public sealed record AddRequest(string Url, string? FileName = null, string? Folder = null, int? Connections = null,
-    IReadOnlyDictionary<string, string>? Headers = null, bool StartNow = true, long? Size = null, DateTime? StartAt = null);
+    IReadOnlyDictionary<string, string>? Headers = null, bool StartNow = true, long? Size = null, DateTime? StartAt = null,
+    string? Checksum = null);
 
 /// <summary>All downloads: concurrency limit, global speed limit and persistence across restarts.</summary>
 public sealed class DownloadQueue
@@ -45,6 +46,9 @@ public sealed class DownloadQueue
     public event Action<DownloadItem>? ItemAdded;
     public event Action<DownloadItem>? ItemRemoved;
     public event Action<DownloadItem>? ItemChanged;
+    /// <summary>What a download expects or found about its checksum changed, or a check began or ended. Not a status change:
+    /// the scheduler must not take a finished file being checked again for a download that just ended.</summary>
+    public event Action<DownloadItem>? ItemDetailsChanged;
     public event Action<DownloadItem>? ItemProgress;
     public event Action<DownloadItem>? ItemCompleted;
 
@@ -79,6 +83,8 @@ public sealed class DownloadQueue
         var uri = new Uri(request.Url);
         if (uri.Scheme is not ("http" or "https")) throw new ArgumentException("Only http and https links are supported.");
         var headers = Pick(request.Headers);
+        var checksum = Checksums.Parse(request.Checksum, out var problem);
+        if (problem is not null) throw new ArgumentException(problem);
         var record = new DownloadRecord
         {
             Url = uri.AbsoluteUri,
@@ -89,6 +95,8 @@ public sealed class DownloadQueue
             Headers = headers,
             Status = request.StartNow && request.StartAt is null ? DownloadStatus.Queued : DownloadStatus.Paused,
             StartAt = request.StartAt,
+            Checksum = checksum?.ToString(),
+            ChecksumFrom = checksum is null ? null : nameof(ChecksumFrom.You),
             CreatedAt = DateTime.Now,
         };
         var item = new DownloadItem(record, _global, Settings.FolderFor);
@@ -253,6 +261,7 @@ public sealed class DownloadQueue
     /// <summary>Pause what is running, start nothing new, and save the list. Queued downloads stay queued.</summary>
     public async Task ShutdownAsync()
     {
+        foreach (var item in Items) item.StopChecking(); // a check asked for by hand ends with the app
         lock (_gate) _closing = true;                                  // Pump() starts nothing from here on
         SpinWait.SpinUntil(() => { lock (_gate) return !_pumping; }); // a Pump already running finishes its starts first
         await Task.WhenAll(Items.Where(i => i.IsRunning).Select(i => i.PauseAsync()));
@@ -279,6 +288,12 @@ public sealed class DownloadQueue
     {
         lock (_gate) _items.Add(item);
         item.StatusChanged += OnStatusChanged;
+        item.DetailsChanged += i =>
+        {
+            ScheduleSave();
+            Pump(); // a download that is only being checked no longer takes a place
+            ItemDetailsChanged?.Invoke(i);
+        };
         item.Progress += i =>
         {
             ItemProgress?.Invoke(i);
@@ -313,7 +328,7 @@ public sealed class DownloadQueue
         {
             var items = Items;
             // Count transferring downloads plus ones just started but not yet connecting.
-            var running = items.Count(i => i.IsActive || (i.Status == DownloadStatus.Queued && i.IsRunning));
+            var running = items.Count(i => (i.IsActive && !i.Verifying) || (i.Status == DownloadStatus.Queued && i.IsRunning));
             foreach (var item in items)
             {
                 if (running >= Settings.MaxConcurrent) break;

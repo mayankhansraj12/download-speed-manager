@@ -664,8 +664,27 @@ internal sealed class Shell : ApplicationContext
         ApplySettings();
     }
 
+    /// <summary>Tests: what the clipboard holds, without touching the real one.</summary>
+    internal static Func<string?>? ClipboardOverride;
+
+    /// <summary>The clipboard's text, or null when it holds none or another program has it.</summary>
+    internal static string? ClipboardText()
+    {
+        if (ClipboardOverride is { } fake) return fake();
+        try { return Clipboard.ContainsText() ? Clipboard.GetText() : null; }
+        catch (System.Runtime.InteropServices.ExternalException) { return null; }
+    }
+
+    /// <summary>Tests: receives what would be copied, so the real clipboard is left alone.</summary>
+    internal static Action<string>? CopyOverride;
+
     public void CopyToClipboard(string text)
     {
+        if (CopyOverride is { } capture)
+        {
+            capture(text);
+            return;
+        }
         _clipboard?.Ignore(text);
         Clipboard.SetText(text);
     }

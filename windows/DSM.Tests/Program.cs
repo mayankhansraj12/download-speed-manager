@@ -185,6 +185,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a file that doesn't match is kept, finished, and marked", VerifyMismatch),
     ("a check that is stopped leaves a finished download, not checked", VerifyStopped),
     ("a file in use is tried again; one that can't be read is not checked", VerifyUnreadable),
+    ("MD5, SHA-1 and SHA-512 are checked, and the SHA-256 comes with them", VerifyOtherKinds),
+    ("the checksum is compared before Windows checks the file", VerifyThenMark),
+    ("a download made in two runs is checked as it is on disk", VerifyResumed),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5740,6 +5743,93 @@ static async Task VerifyUnreadable()
         FileHasher.OpenFault = null;
         (FileHasher.OpenTries, FileHasher.OpenWait) = (tries, wait);
     }
+}
+
+static async Task VerifyOtherKinds()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    using var server = new RangeServer(body);
+    await WithTemp(async dir =>
+    {
+        var md5 = Expecting(server.BaseUrl + "/file", dir, 4, Convert.ToHexString(MD5.HashData(body)));
+        await md5.StartAsync();
+        Check(md5.Verify == VerifyState.Verified && md5.Expected is { Legacy: true } && md5.Sha256 == Sha(body), $"MD5: {md5.Verify}; the SHA-256 is worked out in the same pass");
+        var sha512 = Expecting(server.BaseUrl + "/file", dir, 4, "sha512:" + Convert.ToHexString(SHA512.HashData(body)));
+        await sha512.StartAsync();
+        Check(sha512.Verify == VerifyState.Verified && sha512.Hashes.Count == 2, $"SHA-512: {sha512.Verify}");
+        var sha1 = Expecting(server.BaseUrl + "/file", dir, 4, new string('0', 40));
+        await sha1.StartAsync();
+        Check(sha1.Verify == VerifyState.Mismatch, $"SHA-1: {sha1.Verify}");
+    });
+}
+
+static async Task VerifyThenMark()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    DownloadItem? item = null;
+    (string Path, VerifyState Verify, bool Part)? asked = null;
+    await WithMark(() => WithTemp(async dir =>
+    {
+        var d = item = Expecting(server.BaseUrl + "/file", dir, 4, Sha(body));
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && d.Verify == VerifyState.Verified, $"{d.Status}, {d.Verify}");
+        Check(asked is { Verify: VerifyState.Verified, Part: false } && asked.Value.Path == Path.GetFullPath(d.TargetPath!),
+            "the checksum is compared first, then Windows looks at the file under its real name");
+        Check(d.HashIsCurrent(), "writing the mark changes the file's time: the stamp is taken after it");
+    }), services: (path, _, _) =>
+    {
+        asked = (path, item!.Verify, path.EndsWith(".part", StringComparison.Ordinal));
+        return 0;
+    });
+
+    // Security software removes the file after a good check: the download failed, as before.
+    await WithMark(() => WithTemp(async dir =>
+    {
+        var d = Expecting(server.BaseUrl + "/file", dir, 4, Sha(body));
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Mark == MarkResult.Blocked, $"{d.Status}, {d.Mark}");
+        Check(!d.HashIsCurrent(), "no hash is claimed for a file that is gone");
+    }), services: (path, _, _) =>
+    {
+        File.Delete(path);
+        return unchecked((int)0x80004005);
+    });
+}
+
+static async Task VerifyResumed()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 15 };
+    async Task<DownloadItem> Run(string dir, bool damage)
+    {
+        var d = Expecting(server.BaseUrl + "/file", dir, 4, Sha(body));
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received > 2 * MB, "some progress");
+        await d.PauseAsync();
+        await run;
+        Check(d.Status == DownloadStatus.Paused, $"{d.Status}");
+        if (damage)
+        {
+            // One byte of what the first run wrote goes wrong on the disk. No reply of the second run can show it.
+            var written = d.SnapshotSegments().First(s => s.Received > 0);
+            using var part = new FileStream(d.TargetPath + ".part", FileMode.Open, FileAccess.ReadWrite);
+            part.Position = written.Start;
+            var value = part.ReadByte();
+            part.Position = written.Start;
+            part.WriteByte((byte)(value ^ 0xFF));
+        }
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        return d;
+    }
+    await WithTemp(async dir =>
+    {
+        var whole = await Run(dir, damage: false);
+        Check(whole.Verify == VerifyState.Verified, $"a download made in two runs: {whole.Verify}");
+        var damaged = await Run(dir, damage: true);
+        Check(damaged.Verify == VerifyState.Mismatch, $"the check reads the disk, not the network: {damaged.Verify}");
+    });
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

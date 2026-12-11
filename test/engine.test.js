@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { ADDRESS_CHANGED, Download, FILE_CHANGED, NO_RESUME, WEB_PAGE_INSTEAD, samplePlan } from "../src/engine/download.js";
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
+import { isLegacy, parseChecksum } from "../src/engine/checksum.js";
 import {
   DECOYS, HttpError, PROGRAMS, RangeReplyError, USER_AGENT, checkRange, compareValidators, fileNameFrom, fitName, isNoRoute, isTransport,
   nameRisk, sameValidators, sanitizeFileName,
@@ -1638,4 +1639,30 @@ test("the queue starts and pauses at the schedule's times", async () => {
   } finally {
     await srv.close();
   }
+});
+
+// ---- Checksums (1.8.0) ---------------------------------------------------------------------------
+
+test("checksums are read the way they are copied, and from headers", () => {
+  const value = sha(Buffer.from("test"));
+  const want = `sha256:${value}`;
+  const base64 = "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=";
+  const pairs = value.match(/../g);
+  for (const text of [
+    value, value.toUpperCase(), `  ${value}\r\n`, `sha256:${value}`, `SHA-256=${value}`, `SHA256: ${value}`, `sha2-256:${value}`, `\`${value}\``,
+    `${value}  tool.zip`, `${value} *tool.zip`, `SHA256 (tool.zip) = ${value}`, pairs.join(" "), pairs.join(":").toUpperCase(),
+    `sha256-${base64}`, `sha-256=:${base64}:`, `SHA-256=${base64}`,
+    `SHA256 hash of tool.zip:\r\n${value}\r\nCertUtil: -hashfile command completed successfully.`,
+  ]) assert.equal(parseChecksum(text).checksum, want, text);
+  assert.equal(parseChecksum("a".repeat(32)).checksum, `md5:${"a".repeat(32)}`);
+  assert.equal(parseChecksum("a".repeat(40)).checksum, `sha1:${"a".repeat(40)}`);
+  assert.equal(parseChecksum("c".repeat(128)).checksum, `sha512:${"c".repeat(128)}`);
+  assert.deepEqual(parseChecksum(""), { checksum: null, problem: null });
+  assert.match(parseChecksum("hello").problem, /isn't a checksum/);
+  assert.match(parseChecksum(value.slice(0, 63)).problem, /this has 63/);
+  assert.match(parseChecksum(`md5:${value}`).problem, /MD5 checksums have 32/);
+  assert.match(parseChecksum(`sha3-256:${value}`).problem, /can't check sha3-256/);
+  assert.match(parseChecksum("https://example.com/files/tool.zip").problem, /isn't a checksum/);
+  assert.match(parseChecksum(`${value}\n${sha(Buffer.from("other"))}`).problem, /more than one/);
+  assert.ok(isLegacy("md5") && isLegacy("sha1") && !isLegacy("sha256"));
 });

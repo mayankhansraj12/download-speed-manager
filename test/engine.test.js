@@ -1426,3 +1426,46 @@ test("samples lie in what was downloaded, and validators are compared", () => {
   }
 });
 
+test("a new address works after a restart, through the manager", async () => {
+  const body = randomBytes(8 * MB);
+  let expired = false;
+  const a = await serve(body, { delayFor: () => 25, accepts: () => !expired });
+  const b = await serve(body);
+  try {
+    await withTemp(async (dir) => {
+      const options = { dataDir: join(dir, "data"), downloadDir: dir, settings: { connections: 4 } };
+      const first = new DownloadManager(options);
+      const d = first.add({ url: `${a.base}/file?sig=old` });
+      await waitFor(() => d.received >= 2 * MB, "about 2 MiB");
+      await first.shutdown();
+      expired = true;
+      const askedA = a.stats.requests;
+
+      const second = new DownloadManager(options);
+      await second.load();
+      const restored = second.get(d.id);
+      assert.equal(restored.status, "paused");
+      assert.deepEqual(restored.toJSON().segments, [], "the progress is only in the sidecar");
+      const { download, check } = await second.rebind(d.id, { url: `${b.base}/file`, headers: { "x-other": "dropped" } });
+      assert.deepEqual([check.progress, check.validators], [true, "same"]);
+      const saved = JSON.parse(await readFile(second.file, "utf8")).downloads.find((r) => r.id === d.id);
+      assert.deepEqual(
+        [saved.url, saved.firstAddress, typeof saved.refreshedAt, saved.linkExpired],
+        [`${b.base}/file`, `${a.base}/file`, "number", false],
+        "the list on disk has the new address at once",
+      );
+      assert.deepEqual(download.headers, {}, "only the headers add() would keep");
+
+      await waitFor(() => ["completed", "error"].includes(download.status), "the end");
+      assert.equal(download.status, "completed", download.error);
+      assert.equal(sha(await readFile(download.targetPath)), sha(body));
+      assert.ok(b.stats.bytes < body.length - MB, `B served ${b.stats.bytes} bytes`);
+      assert.equal(a.stats.requests, askedA, "the expired address was not needed");
+      await second.shutdown();
+    });
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
+

@@ -88,19 +88,22 @@ function staticServer() {
 
 /** Stands in for chrome.* in the extension pages (runs before their scripts). */
 function chromeStub(state) {
+  const SELF_CURRENT = { state: "current", target: null, running: "1.3.0" };
   const tab = { id: 7, url: "https://example.test/page" };
   const stub = {
     runtime: {
       id: "test",
       getManifest: () => ({ version: "1.3.0" }),
       openOptionsPage() {},
+      reload() {},
       async sendMessage(message) {
         await new Promise((r) => setTimeout(r, 50)); // a request in flight, as with the real worker
         switch (message.type) {
           case "status":
-            return { ok: true, app: "native", settings: { enabled: true, videoButton: false, fileTypes: "zip", minSizeKb: 0, localPort: 9614 }, media: state.media ?? [] };
+            // `code` says this is a worker that checks its own version (without it the popup reloads the extension).
+            return { ok: true, app: "native", settings: { enabled: true, videoButton: false, fileTypes: "zip", minSizeKb: 0, localPort: 9614 }, media: state.media ?? [], code: "1.3.0", self: state.self ?? SELF_CURRENT };
           case "update-status":
-            return { ok: true, status: state.update ?? null };
+            return { ok: true, status: state.update ?? null, self: state.self ?? SELF_CURRENT };
           case "batch":
             return { ok: true, sent: message.items.length };
           case "media":
@@ -111,6 +114,7 @@ function chromeStub(state) {
       },
     },
     tabs: { query: async () => [tab], get: async () => tab, create() {} },
+    management: { getSelf: async () => ({ installType: "development" }) },
     storage: { local: { get: async (keys) => (keys && typeof keys === "object" && !Array.isArray(keys) ? { ...keys } : {}), set: async () => {}, remove: async () => {} }, onChanged: { addListener() {} } },
     scripting: { executeScript: async () => [{ frameId: 0, result: { title: "Fixture", url: tab.url, links: state.links ?? [] } }] },
   };
@@ -137,6 +141,8 @@ async function mode(page, colorScheme, forcedColors = "none") {
 const MEDIA = [{ url: "https://example.test/clip.mp4", type: "video/mp4", size: 1048576 }];
 const UPDATE = { state: "available", current: "1.3.0", latest: "1.5.0", installable: true, notesUrl: "https://example.test/notes" };
 const FILE_LINKS = ["a.zip", "b.mp4", "c.mp3", "d.pdf", "e.exe"].map((n) => ({ url: `https://example.test/${n}`, text: n }));
+// The extension was added from a folder the app doesn't update: the notice with text, a path and two buttons.
+const ELSEWHERE = { state: "elsewhere", target: "1.5.0", running: "1.3.0", folder: "C:\\Users\\someone\\AppData\\Local\\Programs\\Download Speed Manager\\extension" };
 const PAGE_LINKS = [{ url: "https://example.test/about", text: "About" }, { url: "https://example.test/help", text: "Help" }];
 
 // ---- Extension pages ---------------------------------------------------------------------------
@@ -234,6 +240,41 @@ test("extension keeps keyboard focus when a button sends something or a list is 
     await settle(pages);
     assert.notEqual(await focused(pages), "<body>", "link picker: Show all links");
     await pages.close();
+  } finally {
+    files.closeAllConnections();
+    files.close();
+  }
+});
+
+test("the extension's notice about its own version is accessible and reachable from the keyboard", { skip: env.skip }, async () => {
+  const files = await staticServer();
+  const base = `http://127.0.0.1:${files.address().port}/extension/`;
+  try {
+    for (const [scheme, forced] of [["light", "none"], ["dark", "none"], ["light", "active"], ["dark", "active"]]) {
+      const popup = await newPage({ media: MEDIA, self: ELSEWHERE });
+      await popup.goto(base + "popup.html");
+      await mode(popup, scheme, forced);
+      await popup.waitForSelector("#self:not([hidden]) #self-copy:not([hidden])");
+      const what = `${scheme}, forced colours ${forced}`;
+      assert.deepEqual(await violations(popup), [], `popup with the notice (${what})`);
+      assert.match(await popup.textContent("#self-text"), /folder the app doesn't update/, what);
+      assert.match(await popup.textContent("#self-folder"), /Download Speed Manager\\extension$/, what);
+      assert.match(await popup.textContent("#announce"), /version 1\.3\.0 and the app has version 1\.5\.0/, `the notice is announced (${what})`);
+      // Its border stays visible: the box is told apart from the page also when colours are forced.
+      const border = await popup.$eval("#self", (el) => getComputedStyle(el).borderTopStyle !== "none" && getComputedStyle(el).borderTopWidth !== "0px");
+      assert.ok(border, `the notice has a border (${what})`);
+      // Tab reaches both buttons, in order.
+      const reached = [];
+      await popup.focus("#status").catch(() => {});
+      await popup.evaluate(() => document.activeElement?.blur());
+      for (let i = 0; i < 12 && reached.length < 2; i++) {
+        await popup.keyboard.press("Tab");
+        const id = await popup.evaluate(() => document.activeElement?.id);
+        if (id === "self-copy" || id === "self-open") reached.push(id);
+      }
+      assert.deepEqual(reached, ["self-copy", "self-open"], `Tab reaches the notice's buttons (${what})`);
+      await popup.close();
+    }
   } finally {
     files.closeAllConnections();
     files.close();

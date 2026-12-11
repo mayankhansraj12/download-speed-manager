@@ -26,3 +26,11 @@ footer { margin-top: 12px; font-size: 12px; text-wrap: pretty; }
 .update-text a { justify-self: start; }
 .update button { flex: none; padding: 5px 12px; }
 .footer-links { margin-top: 4px; }
+/* What the extension says about its own version: updating, added from another folder, or stuck. */
+.self { margin-top: 10px; padding: 9px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); font-size: 12px; }
+.self[hidden] { display: none; }
+.self p { margin: 0; text-wrap: pretty; }
+.self code { display: block; margin-top: 6px; padding: 5px 7px; border-radius: 6px; background: var(--raised); font: 12px Consolas, monospace; overflow-wrap: anywhere; user-select: all; }
+.self-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.self-actions:not(:has(button:not([hidden]))) { display: none; }
+.self-actions button { padding: 4px 10px; font-size: 12px; }

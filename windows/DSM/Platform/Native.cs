@@ -114,6 +114,48 @@ internal static partial class Native
     internal static partial bool AdjustTokenPrivileges(SafeFileHandle token, [MarshalAs(UnmanagedType.Bool)] bool disableAll,
         in TOKEN_PRIVILEGES newState, uint bufferLength, nint previousState, nint returnLength);
 
+    // What this PC can do (PowerActions): S1 to S3 is a sleep a program can start, S4 is hibernate.
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct SYSTEM_POWER_CAPABILITIES
+    {
+        public byte PowerButtonPresent, SleepButtonPresent, LidPresent, SystemS1, SystemS2, SystemS3, SystemS4, SystemS5,
+            HiberFilePresent, FullWake, VideoDimPresent, ApmPresent, UpsPresent, ThermalControl, ProcessorThrottle,
+            ProcessorMinThrottle, ProcessorMaxThrottle, FastSystemS4, Hiberboot, WakeAlarmPresent, AoAc, DiskSpinDown,
+            HiberFileType, AoAcConnectivitySupported;
+        public unsafe fixed byte Spare3[6];
+        public byte SystemBatteriesPresent, BatteriesAreShortTerm;
+        public unsafe fixed uint BatteryScale[6]; // three BATTERY_REPORTING_SCALE: granularity and capacity
+        public int AcOnLineWake, SoftLidWake, RtcWake, MinDeviceWakeState, DefaultLowLatencyWake;
+    }
+
+    [LibraryImport("powrprof.dll")]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool GetPwrCapabilities(out SYSTEM_POWER_CAPABILITIES capabilities);
+
+    // Who else is signed in (PowerActions).
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct WTS_SESSION_INFO
+    {
+        public uint SessionId;
+        public nint WinStationName;
+        public int State; // 0 active, 4 disconnected: a signed-in user either way
+    }
+
+    [LibraryImport("wtsapi32.dll", EntryPoint = "WTSEnumerateSessionsW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool WTSEnumerateSessions(nint server, uint reserved, uint version, out nint sessions, out int count);
+
+    [LibraryImport("wtsapi32.dll", EntryPoint = "WTSQuerySessionInformationW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool WTSQuerySessionInformation(nint server, uint sessionId, int infoClass, out nint buffer, out uint bytes);
+
+    [LibraryImport("wtsapi32.dll")]
+    internal static partial void WTSFreeMemory(nint memory);
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool ProcessIdToSessionId(uint processId, out uint sessionId);
+
     // The timer that wakes the PC for a scheduled start (WakeTimer).
     [LibraryImport("kernel32.dll", EntryPoint = "CreateWaitableTimerExW", SetLastError = true)]
     internal static partial SafeWaitHandle CreateWaitableTimerEx(nint attributes, nint name, uint flags, uint access);

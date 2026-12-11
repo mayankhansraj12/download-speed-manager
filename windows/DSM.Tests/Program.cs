@@ -154,6 +154,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a contrast switch builds the main window again", ContrastSwitchRebuilds),
     ("the queue reads the time from a clock tests can set", QueueClock),
     ("a test copy never sleeps, hibernates or shuts down the PC", TestCopyLeavesPowerAlone),
+    ("sleep, hibernate and shut down: the questions asked first", PowerActionRules),
     ("the wake timer: asked for only when it should be", WakeTimerRules),
     ("the schedule is saved with the settings, and old settings still load", ScheduleSettingsFile),
     ("schedule arithmetic: starts, stops, days and limits", ScheduleMath),
@@ -4814,6 +4815,45 @@ static async Task SchedulerRunSurvivesRestart()
         Check(saves == 2, "nothing to save twice");
         return Task.CompletedTask;
     });
+}
+
+static Task PowerActionRules()
+{
+    Check(PowerActions.Decide(WhenDone.ShutDown, true, true, 0, false, 100) is { Action: WhenDone.ShutDown, Refused: null, Note: null }, "alone, on mains power");
+    foreach (var action in new[] { WhenDone.Sleep, WhenDone.Hibernate, WhenDone.ShutDown })
+        Check(PowerActions.Decide(action, true, true, 1, false, 100) is { Action: WhenDone.Nothing, Refused: { } why } && why.StartsWith("Someone else is signed in to this PC", StringComparison.Ordinal), $"{action} with someone else signed in");
+    Check(PowerActions.Decide(WhenDone.ExitApp, false, false, 3, true, 1) is { Action: WhenDone.ExitApp, Refused: null }, "exiting the app concerns nobody else");
+    Check(PowerActions.Decide(WhenDone.Sleep, false, true, 0, false, 100) is { Action: WhenDone.Nothing, Refused: { } noSleep } && noSleep.StartsWith("This PC has no sleep that a program can start", StringComparison.Ordinal), "a PC with Modern Standby");
+    Check(PowerActions.Decide(WhenDone.Hibernate, true, false, 0, false, 100) is { Action: WhenDone.Nothing, Refused: "Hibernate is turned off on this PC." }, "no hibernate");
+    Check(PowerActions.Decide(WhenDone.Sleep, true, true, 0, true, 19) is { Action: WhenDone.Hibernate, Refused: null, Note: "The battery is at 19%, so the PC hibernates instead of sleeping." }, "sleep on a low battery");
+    Check(PowerActions.Decide(WhenDone.Sleep, true, true, 0, true, PowerActions.LowBattery).Action == WhenDone.Sleep, "at the threshold");
+    Check(PowerActions.Decide(WhenDone.Sleep, true, true, 0, false, 5).Action == WhenDone.Sleep, "low, but charging");
+    Check(PowerActions.Decide(WhenDone.Sleep, true, false, 0, true, 5) is { Action: WhenDone.Sleep, Note: null }, "no hibernate to fall back on");
+    Check(PowerActions.Decide(WhenDone.ShutDown, true, true, 0, true, 3) is { Action: WhenDone.ShutDown, Note: null }, "shutting down on battery");
+    Check(PowerActions.Decide(WhenDone.Hibernate, false, true, 0, true, 3).Action == WhenDone.Hibernate, "hibernating on battery");
+
+    // The real questions only ask, and answer on any PC.
+    var (sleep, hibernate) = PowerActions.Can();
+    var others = PowerActions.OtherUsers();
+    var (onBattery, percent) = PowerActions.Battery();
+    Check(others >= 0 && percent is >= 0 and <= 100, $"sleep {sleep}, hibernate {hibernate}, others {others}, battery {onBattery} {percent}%");
+    if (Environment.GetEnvironmentVariable("DSM_TEST_SHOW") == "1") Console.WriteLine($"      this PC: sleep {sleep}, hibernate {hibernate}, others signed in {others}, on battery {onBattery}, {percent}%");
+
+    var (can, users, battery) = (PowerActions.CanOverride, PowerActions.OtherUsersOverride, PowerActions.BatteryOverride);
+    try
+    {
+        PowerActions.CanOverride = () => (true, true);
+        PowerActions.OtherUsersOverride = () => 0;
+        PowerActions.BatteryOverride = () => (true, 10);
+        Check(PowerActions.Check(WhenDone.Sleep).Action == WhenDone.Hibernate, "Check asks all three");
+        PowerActions.OtherUsersOverride = () => 2;
+        Check(PowerActions.Check(WhenDone.ShutDown).Refused is not null && PowerActions.Check(WhenDone.ExitApp).Refused is null, "Check with others signed in");
+    }
+    finally
+    {
+        (PowerActions.CanOverride, PowerActions.OtherUsersOverride, PowerActions.BatteryOverride) = (can, users, battery);
+    }
+    return Task.CompletedTask;
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

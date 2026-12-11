@@ -156,7 +156,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a test copy never sleeps, hibernates or shuts down the PC", TestCopyLeavesPowerAlone),
     ("the wake timer: asked for only when it should be", WakeTimerRules),
     ("the schedule is saved with the settings, and old settings still load", ScheduleSettingsFile),
-    ("schedule arithmetic: starts, stops and days", ScheduleMath),
+    ("schedule arithmetic: starts, stops, days and limits", ScheduleMath),
     ("the queue starts and pauses at its times", SchedulerStartsAndStops),
     ("a start that was missed runs late only while it still makes sense", SchedulerMissedStarts),
     ("an edited schedule and a changed clock run nothing twice", SchedulerEditsAndClockChanges),
@@ -4111,6 +4111,24 @@ static Task ScheduleMath()
 
     Check(Schedule.StartDue(new ScheduleSettings { StartEnabled = true, Days = Days.None }, At(14, 12)) is null, "no day chosen");
     Check(Schedule.StartDue(new ScheduleSettings(), At(14, 12)) is null && Schedule.StopDue(new ScheduleSettings(), At(14, 12)) is null, "nothing ticked");
+
+    var work = new LimitRule { Days = Days.Weekdays, From = new(9, 0), To = new(18, 0), BytesPerSecond = MB };
+    var nightly = new LimitRule { Days = Days.Friday, From = new(22, 0), To = new(2, 0), BytesPerSecond = 0 };
+    var sunday = new LimitRule { Days = Days.Sunday, From = new(0, 0), To = new(0, 0), BytesPerSecond = 2 * MB };
+    List<LimitRule> rules = [work, nightly, sunday];
+    Check(Schedule.LimitAt(rules, At(14, 8, 59)) is null && Schedule.LimitAt(rules, At(14, 9)) == work
+        && Schedule.LimitAt(rules, At(14, 17, 59)) == work && Schedule.LimitAt(rules, At(14, 18)) is null, "work hours: from 09:00, not at 18:00");
+    Check(Schedule.LimitAt(rules, At(19, 10)) is null, "not on Saturday");
+    Check(Schedule.LimitAt(rules, At(18, 22)) == nightly && Schedule.LimitAt(rules, At(19, 1, 59)) == nightly && Schedule.LimitAt(rules, At(19, 2)) is null,
+        "the hours after midnight belong to the day the rule began on");
+    Check(Schedule.LimitAt(rules, At(18, 1)) is null, "Friday 01:00 would be Thursday's night, and Thursday has none");
+    Check(Schedule.LimitAt(rules, At(20, 0)) == sunday && Schedule.LimitAt(rules, At(20, 23, 59)) == sunday && Schedule.LimitAt(rules, At(21, 0)) is null, "the whole day");
+    Check(Schedule.LimitAt([sunday, work], At(14, 10)) == work && Schedule.LimitAt([work, new LimitRule { From = new(8, 0), To = new(20, 0) }], At(14, 10)) == work, "the first rule that covers the time");
+    Check(Schedule.LimitChange(rules, At(14, 10)) == At(14, 18) && Schedule.LimitChange(rules, At(14, 19)) == At(15, 9), "when the limit changes next");
+    Check(Schedule.LimitChange(rules, At(20, 10)) == At(21, 0), "a whole day ends at midnight");
+    Check(Schedule.LimitChange([], At(14, 10)) is null, "no rules, no change");
+    List<LimitRule> joined = [new() { From = new(9, 0), To = new(12, 0), BytesPerSecond = MB }, new() { From = new(12, 0), To = new(15, 0), BytesPerSecond = MB }];
+    Check(Schedule.LimitChange(joined, At(14, 10)) == At(14, 15), "the same limit in the rule that follows is no change");
 
     Check(Schedule.Describe(At(14, 1), At(14, 0)) == $"{At(14, 1):t}" && Schedule.Describe(At(15, 1), At(14, 2)) == $"tomorrow {At(15, 1):t}", "today and tomorrow");
     Check(Schedule.Describe(At(18, 1), At(14, 2)) == $"{At(18, 1):ddd} {At(18, 1):t}" && Schedule.Describe(At(28, 1), At(14, 2)).Contains("28", StringComparison.Ordinal), "later days");

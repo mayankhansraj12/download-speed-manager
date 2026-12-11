@@ -129,6 +129,37 @@ public static class Schedule
     public static DateTime NextTime(TimeOnly time, DateTime now) =>
         now.Date + time.ToTimeSpan() is var today && today > now ? today : today.AddDays(1);
 
+    /// <summary>The limit rule in force at <paramref name="now"/>: the first in the list that covers it, or null.</summary>
+    public static LimitRule? LimitAt(IEnumerable<LimitRule> rules, DateTime now) => rules.FirstOrDefault(r => Covers(r, now));
+
+    private static bool Covers(LimitRule rule, DateTime now)
+    {
+        var time = TimeOnly.FromDateTime(now);
+        if (rule.From == rule.To) return On(rule.Days, now.DayOfWeek);
+        if (rule.From < rule.To) return time >= rule.From && time < rule.To && On(rule.Days, now.DayOfWeek);
+        // Past midnight: the hours before midnight belong to today, the hours after it to the day it began on.
+        return (time >= rule.From && On(rule.Days, now.DayOfWeek)) || (time < rule.To && On(rule.Days, now.AddDays(-1).DayOfWeek));
+    }
+
+    /// <summary>When the limit in force at <paramref name="now"/> changes next, or null when it doesn't within a week.</summary>
+    public static DateTime? LimitChange(IReadOnlyList<LimitRule> rules, DateTime now)
+    {
+        var current = LimitAt(rules, now)?.BytesPerSecond;
+        DateTime? first = null;
+        foreach (var rule in rules)
+        {
+            for (var day = 0; day <= 8; day++)
+            {
+                foreach (var edge in new[] { rule.From, rule.To, TimeOnly.MinValue }) // midnight: the day itself can end a rule
+                {
+                    var at = now.Date.AddDays(day) + edge.ToTimeSpan();
+                    if (at > now && (first is null || at < first) && LimitAt(rules, at)?.BytesPerSecond != current) first = at;
+                }
+            }
+        }
+        return first;
+    }
+
     /// <summary>"01:00", "tomorrow 01:00", "Sat 01:00", "Sat 19 Dec 01:00": a time, with as much of its day as is needed.</summary>
     public static string Describe(DateTime at, DateTime now)
     {

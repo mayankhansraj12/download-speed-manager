@@ -17,6 +17,7 @@ internal sealed class RangeServer : IDisposable
     public sealed record Request(int Number, string Path, long Start, long? End, bool Probe, string? IfRange)
     {
         public string Head { get; init; } = ""; // the whole request head, so a test can read the headers it was sent
+        public string Remote { get; init; } = ""; // the address the request came from: which network of the client it used
     }
 
     public enum Fault { None, WrongTotal, WrongStart, NoContentRange, IgnoreRange, Forbidden, ServerError, HeadersOnly, Unavailable, Cut }
@@ -35,6 +36,9 @@ internal sealed class RangeServer : IDisposable
     private int _accepted;
     private int _strand;
     private volatile bool _down, _frozen, _portal;
+    private readonly ConcurrentDictionary<string, long> _bytesFrom = new();
+    private readonly ConcurrentDictionary<string, int> _servingFrom = new();
+    private readonly ConcurrentDictionary<string, int> _maxServingFrom = new();
 
     public RangeServer(byte[] body)
     {
@@ -55,6 +59,18 @@ internal sealed class RangeServer : IDisposable
     public Func<Request, Task>? HoldFor { get; init; }  // awaited before a reply's headers, so a test can act in the middle of a check
     public Func<Request, string>? Extra { get; init; }  // header lines ("Name: value\r\n") added to file replies and to /redirect's reply
     public Func<string, (int Status, string Type, byte[] Body)?>? Pages { get; init; } // other small files by path; null: the path is the file
+
+    /// <summary>Bytes of file replies sent to the client address <paramref name="remote"/>.</summary>
+    public long BytesFrom(string remote) => _bytesFrom.GetValueOrDefault(remote);
+
+    /// <summary>The most transfers that ran at once for the client address <paramref name="remote"/>.</summary>
+    public int MaxServingFrom(string remote) => _maxServingFrom.GetValueOrDefault(remote);
+
+    private static string RemoteOf(TcpClient client)
+    {
+        try { return (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? ""; }
+        catch { return ""; } // already closed
+    }
 
     public string BaseUrl => $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
     public int MaxServing => _maxServing;
@@ -113,11 +129,12 @@ internal sealed class RangeServer : IDisposable
         using (client)
         {
             var stream = client.GetStream();
+            var remote = RemoteOf(client);
             try
             {
                 while (await ReadHeadAsync(stream) is { } head)
                 {
-                    if (!await RespondAsync(stream, head)) return;
+                    if (!await RespondAsync(stream, head, remote)) return;
                 }
             }
             catch
@@ -172,7 +189,7 @@ internal sealed class RangeServer : IDisposable
         catch { /* gone */ }
     }
 
-    private async Task<bool> RespondAsync(NetworkStream stream, string head)
+    private async Task<bool> RespondAsync(NetworkStream stream, string head, string remote)
     {
         var lines = head.Split("\r\n");
         var path = lines[0].Split(' ')[1];
@@ -187,7 +204,7 @@ internal sealed class RangeServer : IDisposable
             if (spec[1].Length > 0) askedEnd = long.Parse(spec[1]);
         }
         var number = Interlocked.Increment(ref _requests);
-        var request = new Request(number, path, askedStart ?? 0, askedEnd, askedStart == 0 && askedEnd == 0, ifRange) { Head = head };
+        var request = new Request(number, path, askedStart ?? 0, askedEnd, askedStart == 0 && askedEnd == 0, ifRange) { Head = head, Remote = remote };
         _log.Enqueue(request);
 
         if (_down) return false;
@@ -228,6 +245,7 @@ internal sealed class RangeServer : IDisposable
         if (HoldFor is { } hold) await hold(request);
 
         var serving = Interlocked.Increment(ref _serving);
+        var servingHere = _servingFrom.AddOrUpdate(remote, 1, (_, n) => n + 1);
         try
         {
             if (serving > MaxConnections)
@@ -236,6 +254,7 @@ internal sealed class RangeServer : IDisposable
                 return true;
             }
             InterlockedMax(ref _maxServing, serving);
+            _maxServingFrom.AddOrUpdate(remote, servingHere, (_, n) => Math.Max(n, servingHere));
 
             var fault = FaultFor(request);
             if (fault != Fault.None) Interlocked.Increment(ref _faults);
@@ -298,6 +317,7 @@ internal sealed class RangeServer : IDisposable
                 var count = (int)Math.Min(64 * 1024, end - i + 1);
                 await stream.WriteAsync(body.AsMemory((int)i, count), _cts.Token);
                 Interlocked.Add(ref _bytesServed, count);
+                _bytesFrom.AddOrUpdate(remote, count, (_, n) => n + count);
                 if (delay > 0) await Task.Delay(delay, _cts.Token);
             }
             if (noLength)
@@ -311,6 +331,7 @@ internal sealed class RangeServer : IDisposable
         finally
         {
             Interlocked.Decrement(ref _serving);
+            _servingFrom.AddOrUpdate(remote, 0, (_, n) => n - 1);
         }
     }
 

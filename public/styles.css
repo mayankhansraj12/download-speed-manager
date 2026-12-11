@@ -175,6 +175,10 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: progress; transition: opac
 /* "program" next to the name, pushed against it so the status stays on the right. */
 .risk { flex: none; margin-right: auto; margin-left: -4px; font-size: 12px; font-weight: 600; color: var(--warn-text); }
 .risk[data-risk="disguised"] { color: var(--danger-text); }
+/* What the checksum found, beside the status: green, red, or yellow for "not verified" and a running check. */
+.verify { flex: none; font-size: 12px; font-weight: 600; color: var(--warn-text); }
+.verify[data-verify="verified"] { color: var(--ok-text); }
+.verify[data-verify="mismatch"] { color: var(--danger-text); }
 .status {
   flex: none; padding: 1px 8px; border: 1px solid transparent; border-radius: 999px;
   font-size: 12px; font-weight: 600; text-transform: capitalize;

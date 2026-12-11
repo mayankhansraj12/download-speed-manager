@@ -35,6 +35,10 @@
           <option>1</option><option>2</option><option>4</option><option selected>8</option><option>16</option><option>32</option>
         </select>
       </label>
+      <label class="field grow">
+        <span>Checksum (optional)</span>
+        <input id="add-checksum" type="text" spellcheck="false" autocomplete="off" placeholder="The SHA-256 the website shows">
+      </label>
       <button type="submit" class="primary">Download</button>
     </form>
     <p id="form-error" class="error" role="alert" hidden></p>
@@ -83,6 +87,7 @@
         <span class="name"></span>
         <span class="risk" hidden></span>
         <span class="status"></span>
+        <span class="verify" hidden></span>
       </div>
       <canvas class="map" height="12" role="progressbar" aria-valuemin="0" aria-valuemax="100"></canvas>
       <div class="row-bottom">
@@ -95,6 +100,8 @@
           <button type="button" data-action="resume">Resume</button>
           <button type="button" data-action="address">New address…</button>
           <button type="button" data-action="restart">Restart</button>
+          <button type="button" data-action="verify">Verify</button>
+          <button type="button" data-action="copy-hash">Copy SHA-256</button>
           <button type="button" data-action="cancel">Cancel</button>
           <button type="button" data-action="remove">Remove</button>
         </span>

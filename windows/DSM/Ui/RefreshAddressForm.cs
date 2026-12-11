@@ -74,6 +74,9 @@ internal sealed class RefreshAddressForm : Form
 
     public DownloadItem Item { get; }
 
+    /// <summary>A new address is being checked: a download from the browser must not replace it now.</summary>
+    public bool Checking => _check is not null;
+
     /// <summary>A download that fits arrived from the browser: show it with the site it comes from. The user decides.</summary>
     public void Offer(AddRequest found)
     {
@@ -133,15 +136,14 @@ internal sealed class RefreshAddressForm : Form
 
     private async Task ContinueAsync()
     {
-        if (Shell.AsHttpUrl(_url.Text) is not { } url) return;
-        _check?.Cancel();
+        if (Shell.AsHttpUrl(_url.Text) is not { } url || _check is not null) return;
         var check = _check = new CancellationTokenSource();
         _continue.Enabled = _url.Enabled = false;
         Info("Checking that it is the same file…", Theme.Muted);
         try
         {
             var result = await _shell.RefreshAsync(Item, new NewAddress(url, _found?.Headers), check.Token);
-            if (IsDisposed || check != _check) return;
+            if (IsDisposed) return;
             if (result.Ok)
             {
                 Close(); // the shell has said what was found
@@ -158,6 +160,8 @@ internal sealed class RefreshAddressForm : Form
         }
         finally
         {
+            _check = null;
+            check.Dispose();
             if (!IsDisposed) _continue.Enabled = _url.Enabled = true;
         }
     }

@@ -125,6 +125,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
+    ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
@@ -2650,6 +2651,29 @@ static Task HostPassesSize()
     return Task.CompletedTask;
 }
 
+static Task RefreshWindowOffer() => OnUi((shell, queue, _) =>
+{
+    var paused = queue.Find("a2")!;
+    var window = shell.RefreshWindow(paused);
+    ShowOffScreen(window);
+    Console.WriteLine("      Refresh address, Tab: " + string.Join(" > ", TabStops(window)));
+    var url = Only<TextBox>(window);
+    var same = new AddRequest("http://example.com/files/holiday.mp4?sig=2", "holiday.mp4", Headers: new Dictionary<string, string> { ["cookie"] = "session=SECRET" }, Size: 1000L * MB);
+    Check(shell.OfferToRefresh(same) && url.Text == same.Url, "a download that fits goes to the window");
+    Check(url.AccessibleDescription == "From the browser: example.com.", url.AccessibleDescription);
+    Check(window.ActiveControl is Button { Text: "&Continue download" }, $"the focus after an offer from the same site: {window.ActiveControl?.Text}");
+    Check(!AllControls(window).Any(c => c.Text.Contains("SECRET", StringComparison.Ordinal)), "the window shows a cookie");
+    var other = new AddRequest("http://mirror.example.net/x/holiday.mp4", "holiday.mp4");
+    Check(shell.OfferToRefresh(other) && url.AccessibleDescription!.Contains("This is another site than example.com", StringComparison.Ordinal), url.AccessibleDescription);
+    Check(window.ActiveControl is Button { Text: "Cancel" }, $"the focus after an offer from another site: {window.ActiveControl?.Text}");
+    Check(!shell.OfferToRefresh(new AddRequest("http://example.com/files/else.zip", "else.zip", Size: 5)), "a download that doesn't fit is left alone");
+    Check(shell.FindRefreshTarget("http://unrelated.example.net/a", "x.bin", 1000L * MB) == paused, "while the window waits, the size is enough for New download");
+    window.Close();
+    Check(shell.FindRefreshTarget("http://example.com/files/holiday.mp4", "holiday.mp4", 1000L * MB) is null, "a paused download whose link works is never offered");
+    Check(!shell.OfferToRefresh(same), "no window, no offer");
+    return Task.CompletedTask;
+}, SampleList());
+
 // ---- 1.6.0: a new address for a download ------------------------------------------------------------
 
 /// <summary>8 MiB at 4 connections, paused with at least 2 MiB on disk.</summary>
@@ -3204,6 +3228,7 @@ static List<Form> AppWindows(Shell shell, DownloadQueue queue)
         shell.MainWindow, new ProgressForm(shell, paused), new ProgressForm(shell, queue.Find("a3")!), new ProgressForm(shell, done),
         new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon),
         new CompletedForm(shell, done), new CompletedForm(shell, queue.Find("a4")!),
+        new RefreshAddressForm(shell, paused),
     };
     windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
     return windows;

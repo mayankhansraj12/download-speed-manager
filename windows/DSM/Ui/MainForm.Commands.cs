@@ -297,7 +297,7 @@ internal sealed partial class MainForm
         var at = _list.FocusedItem?.Index ?? 0;
         foreach (var d in items)
         {
-            _shell.CloseProgress(d);
+            _shell.CloseWindows(d);
             await _shell.Queue.RemoveAsync(d, alsoFiles.Checked);
         }
         KeepFocusAt(at);

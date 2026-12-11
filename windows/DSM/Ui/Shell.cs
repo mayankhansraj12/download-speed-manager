@@ -347,8 +347,8 @@ internal sealed class Shell : ApplicationContext
         if (command.Url is { Length: > 0 } url)
         {
             var request = new AddRequest(url, command.FileName, command.Folder, null, command.Headers(), command.StartNow, command.Size);
-            if (command.Silent) Add(request, quiet: true);
-            else ShowAddDialog(request);
+            if (command.Silent) Add(request, quiet: true);             // added without asking: never matched
+            else if (!OfferToRefresh(request)) ShowAddDialog(request);
         }
         else if (!command.Tray && !command.StartQueue)
         {
@@ -400,9 +400,72 @@ internal sealed class Shell : ApplicationContext
         return form;
     }
 
+    private readonly Dictionary<string, RefreshAddressForm> _refresh = [];   // the downloads that wait for a new address right now
+
+    /// <summary>A download's Refresh address window, made when there is none. From here on the download waits for a new address.
+    /// Not shown: <see cref="ShowRefresh"/> does that, and tests show it off screen.</summary>
+    internal RefreshAddressForm RefreshWindow(DownloadItem item)
+    {
+        if (!_refresh.TryGetValue(item.Id, out var form) || form.IsDisposed)
+        {
+            var created = new RefreshAddressForm(this, item);
+            created.FormClosed += (_, _) =>
+            {
+                if (_refresh.TryGetValue(item.Id, out var current) && current == created) _refresh.Remove(item.Id);
+            };
+            _refresh[item.Id] = form = created;
+        }
+        return form;
+    }
+
+    /// <summary>Open, or bring forward, a download's Refresh address window.</summary>
+    public RefreshAddressForm? ShowRefresh(DownloadItem item)
+    {
+        if (item.Status == DownloadStatus.Completed) return null;
+        var form = RefreshWindow(item);
+        form.Show();
+        if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal;
+        form.Activate();
+        return form;
+    }
+
+    /// <summary>Every way to a new address ends here: check, replace, continue, and say what was found.</summary>
+    public async Task<RebindResult> RefreshAsync(DownloadItem item, NewAddress address, CancellationToken ct = default)
+    {
+        var result = await Queue.RebindAsync(item, address, resume: true, ct);
+        if (result.Ok) Announcer.Say($"Continuing {item.DisplayName} with the new address. {result.Message}", important: true);
+        return result;
+    }
+
+    /// <summary>A download handed over while a Refresh address window waits: when it fits that download it goes to the
+    /// window instead of becoming a new download. The window's user still has to press Continue.</summary>
+    internal bool OfferToRefresh(AddRequest request)
+    {
+        if (_refresh.Count == 0 || !Uri.TryCreate(request.Url, UriKind.Absolute, out var found)) return false;
+        var best = _refresh.Values.Where(form => !form.IsDisposed)
+            .Select(form => (Form: form, Score: RefreshMatch.Score(form.Item, found, request.FileName, request.Size, windowOpen: true)))
+            .Where(m => m.Score > 0).OrderByDescending(m => m.Score).FirstOrDefault();
+        if (best.Form is null) return false;
+        best.Form.Offer(request);
+        return true;
+    }
+
+    /// <summary>For New download: the download this address can hardly be anything but the rest of, or null.</summary>
+    internal DownloadItem? FindRefreshTarget(string url, string? name, long? size) =>
+        !Uri.TryCreate(url, UriKind.Absolute, out var found) ? null
+        : Queue.Items.Select(d => (Item: d, Score: RefreshMatch.Score(d, found, name, size, windowOpen: _refresh.ContainsKey(d.Id))))
+            .Where(m => m.Score > 0).OrderByDescending(m => m.Score).Select(m => m.Item).FirstOrDefault();
+
     public void CloseProgress(DownloadItem item)
     {
         if (_progress.Remove(item.Id, out var form)) form.Close();
+    }
+
+    /// <summary>Close every window of a download that is being deleted: its progress and Refresh address.</summary>
+    public void CloseWindows(DownloadItem item)
+    {
+        CloseProgress(item);
+        if (_refresh.Remove(item.Id, out var refresh)) refresh.Close();
     }
 
     public void ShowOptions(OptionsTab tab = OptionsTab.General)
@@ -459,6 +522,7 @@ internal sealed class Shell : ApplicationContext
         _trayTimer.Stop();
         _updateTimer.Stop();
         foreach (var form in _progress.Values.ToList()) form.Close();
+        foreach (var form in _refresh.Values.ToList()) form.Close();
         _main.Hide();
         try
         {
@@ -527,6 +591,7 @@ internal sealed class Shell : ApplicationContext
     private void OnItemCompleted(DownloadItem item)
     {
         if (_progress.TryGetValue(item.Id, out var form) && form.CloseWhenDone) CloseProgress(item);
+        if (_refresh.Remove(item.Id, out var refresh)) refresh.Close(); // a complete download needs no new address
         if (_quiet.Remove(item.Id)) return;
         if (Settings.ShowCompletionDialog) new CompletedForm(this, item).Show(); // the dialog says it
         else _finished.Add(item.DisplayName);

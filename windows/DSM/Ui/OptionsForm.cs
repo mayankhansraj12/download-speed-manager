@@ -11,24 +11,24 @@ internal sealed class OptionsForm : Form
 {
     private static readonly string[] Themes = ["Dark", "Light", "System"];
     private readonly AppSettings _settings;
-    private readonly CheckBox _startup = Check("Start Download Speed Manager when Windows starts");
-    private readonly CheckBox _clipboard = Check("Offer to download links copied to the clipboard");
-    private readonly CheckBox _progress = Check("Show a progress window for each download");
-    private readonly CheckBox _completed = Check("Show a dialog when a download finishes");
-    private readonly CheckBox _tray = Check("Keep running in the notification area when the window is closed");
-    private readonly CheckBox _keepAwake = Check("Keep the PC awake while downloads are running");
+    private readonly CheckBox _startup = Check("&Start Download Speed Manager when Windows starts");
+    private readonly CheckBox _clipboard = Check("Offer to download links copied to the &clipboard");
+    private readonly CheckBox _progress = Check("Show a &progress window for each download");
+    private readonly CheckBox _completed = Check("Show a &dialog when a download finishes");
+    private readonly CheckBox _tray = Check("Keep &running in the notification area when the window is closed");
+    private readonly CheckBox _keepAwake = Check("Keep the PC &awake while downloads are running");
     private readonly ComboBox _theme = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
     private readonly NumericUpDown _connections = Number(1, 32);
     private readonly NumericUpDown _concurrent = Number(1, 16);
     private readonly NumericUpDown _limit = Number(0, 1_000_000);
-    private readonly CheckBox _ipv4 = Check("Prefer IPv4 connections (falls back to IPv6 automatically)");
+    private readonly CheckBox _ipv4 = Check("Prefer &IPv4 connections (falls back to IPv6 automatically)");
     private readonly TextBox _folder = new();
-    private readonly CheckBox _byCategory = Check("Save files into category folders (Video, Audio, Documents, …)");
-    private readonly CheckBox _mark = Check("Mark downloaded files as coming from the internet (recommended)");
+    private readonly CheckBox _byCategory = Check("Save files into &category folders (Video, Audio, Documents, …)");
+    private readonly CheckBox _mark = Check("&Mark downloaded files as coming from the internet (recommended)");
     private readonly Label _markDrive = Note("");
-    private readonly CheckBox _browser = Check("Catch downloads from Chrome, Edge, Brave and Firefox");
-    private readonly CheckBox _checkUpdates = Check("Check for updates automatically");
-    private readonly CheckBox _autoInstall = Check("Install updates without asking when no downloads are running");
+    private readonly CheckBox _browser = Check("&Catch downloads from Chrome, Edge, Brave and Firefox");
+    private readonly CheckBox _checkUpdates = Check("Check for &updates automatically");
+    private readonly CheckBox _autoInstall = Check("&Install updates without asking when no downloads are running");
     private static readonly (string Text, int Hours)[] Intervals = [("Every hour", 1), ("Every 6 hours", 6), ("Every day", 24)];
     private readonly ComboBox _interval = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
     private readonly Label _updateStatus = Note("");
@@ -65,19 +65,19 @@ internal sealed class OptionsForm : Form
         var folderRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 4), AccessibleName = "" };
         _folder.AccessibleName = "Download folder";
         _browserStatus.AccessibleName = "Browsers";
-        folderRow.Controls.AddRange([_folder, UiKit.Button("Browse…", (_, _) => Browse())]);
+        folderRow.Controls.AddRange([_folder, UiKit.Button("&Browse…", (_, _) => Browse())]);
 
         AddSection(nav, "General", Glyphs.Settings, Page([_startup, _clipboard, _progress, _completed, _tray, _keepAwake,
             Note("The screen can still turn off. Closing the lid or pressing the power button still puts the PC to sleep, " +
                  "and a laptop on battery may sleep after a few minutes anyway. Downloads continue when the PC wakes up."),
-            Row("Theme", _theme), Note("A new theme is used the next time the app starts."), .. IsolatedNote()]));
+            Row("&Theme", _theme), Note("A new theme is used the next time the app starts."), .. IsolatedNote()]));
         AddSection(nav, "Connection", Glyphs.Speed, Page(
-            Row("Connections per download", _connections),
-            Row("Downloads at the same time", _concurrent),
-            Row("Overall speed limit (KB/s, 0 = no limit)", _limit),
+            Row("&Connections per download", _connections),
+            Row("&Downloads at the same time", _concurrent),
+            Row("Overall speed &limit (KB/s, 0 = no limit)", _limit),
             _ipv4,
             Note("More connections help on slow or distant servers. Some servers refuse extra connections; the app then uses fewer automatically.")));
-        AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download folder"), folderRow, _byCategory, _mark,
+        AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download &folder"), folderRow, _byCategory, _mark,
             Note("Windows then checks downloaded programs with SmartScreen and opens downloaded Office documents in Protected View, " +
                  "as it does for files saved by a browser. Drives formatted as FAT32 or exFAT can't keep this mark."),
             _markDrive));
@@ -85,14 +85,14 @@ internal sealed class OptionsForm : Form
             Note("1. Open chrome://extensions (or edge://extensions) and turn on Developer mode.\n" +
                  "2. Choose \"Load unpacked\" and select the extension folder.\n" +
                  "3. Downloads you start in the browser now open here."),
-            UiKit.Button("Open extension folder", (_, _) => OpenExtensionFolder())]));
+            UiKit.Button("Open &extension folder", (_, _) => OpenExtensionFolder())]));
         _interval.Items.AddRange([.. Intervals.Select(i => i.Text)]);
-        var checkNow = UiKit.Button("Check now", async (_, _) =>
+        var checkNow = UiKit.Button("Check &now", async (_, _) =>
         {
             await shell.CheckForUpdatesNowAsync();
             _updateStatus.Text = UpdateStatus(shell);
         });
-        var intervalRow = Row("How often to check", _interval);
+        var intervalRow = Row("&How often to check", _interval);
         AddSection(nav, "Updates", Glyphs.Download, Page(_checkUpdates, intervalRow, _autoInstall,
             _updateStatus, checkNow, Note(UpdateSource())));
         void UpdateEnabled()
@@ -202,7 +202,7 @@ internal sealed class OptionsForm : Form
 
     private void AddSection(FlowLayoutPanel nav, string title, char glyph, Control page)
     {
-        var button = new RadioButton
+        var button = new NavButton
         {
             Text = title,
             Appearance = Appearance.Button,
@@ -227,11 +227,21 @@ internal sealed class OptionsForm : Form
         // The selected section looks like the main window's sidebar: accent marker and accent icon.
         button.Paint += (_, e) =>
         {
-            if (!button.Checked) return;
-            using var marker = new SolidBrush(Theme.Accent);
-            var height = button.Height / 2;
-            e.Graphics.FillRectangle(marker, 0, (button.Height - height) / 2, LogicalToDeviceUnits(3), height);
+            if (button.Checked)
+            {
+                using var marker = new SolidBrush(Theme.Accent);
+                var height = button.Height / 2;
+                e.Graphics.FillRectangle(marker, 0, (button.Height - height) / 2, LogicalToDeviceUnits(3), height);
+            }
+            // Keyboard focus: an accent frame, as on the main window's sidebar (the flat button's own dotted one is faint there).
+            if (button.Focused && button.FocusCuesVisible)
+            {
+                using var outline = new Pen(Theme.Accent);
+                e.Graphics.DrawRectangle(outline, 0, 0, button.Width - 1, button.Height - 1);
+            }
         };
+        button.GotFocus += (_, _) => button.Invalidate();
+        button.LostFocus += (_, _) => button.Invalidate();
         var index = _sections.Count;
         button.CheckedChanged += (_, _) =>
         {
@@ -317,6 +327,27 @@ internal sealed class OptionsForm : Form
             ? " This copy isn't installed, so updates are offered as a download instead of installed."
             : "";
         return $"{version} Updates come from the GitHub releases of {repository} and are installed only if they carry the project's signature.{portable}";
+    }
+
+    /// <summary>Ctrl+Tab and Ctrl+Page Down go to the next section, with Shift or Page Up to the one before, as in a tabbed dialog.</summary>
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        var step = keyData is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.PageDown) ? 1
+            : keyData is (Keys.Control | Keys.Shift | Keys.Tab) or (Keys.Control | Keys.PageUp) ? -1 : 0;
+        if (step == 0 || _sections.Count == 0) return base.ProcessCmdKey(ref msg, keyData);
+        var current = Math.Max(0, _sections.FindIndex(s => s.Nav.Checked));
+        var next = (current + step + _sections.Count) % _sections.Count;
+        var inNav = _sections[current].Nav.ContainsFocus;
+        _sections[next].Nav.Checked = true;
+        if (inNav) _sections[next].Nav.Focus();
+        else _sections[next].Page.SelectNextControl(null, forward: true, tabStopOnly: true, nested: true, wrap: false);
+        return true;
+    }
+
+    /// <summary>A section of the navigation pane, which tells its Paint handler when to draw keyboard focus.</summary>
+    private sealed class NavButton : RadioButton
+    {
+        public bool FocusCuesVisible => ShowFocusCues;
     }
 
     private void Browse()

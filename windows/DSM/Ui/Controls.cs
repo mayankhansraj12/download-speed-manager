@@ -154,6 +154,7 @@ internal sealed class NavTree : TreeView
 internal sealed partial class SmoothListView : ListView
 {
     private const int WmPaint = 0x000F;
+    private const int WmContextMenu = 0x007B;
     private const int LvmGetHeader = 0x101F;
     private (char Glyph, string Title, string Hint)? _empty;
     private Font? _titleFont;
@@ -173,6 +174,19 @@ internal sealed partial class SmoothListView : ListView
 
     protected override void WndProc(ref Message m)
     {
+        // Shift+F10 or the Menu key (no mouse position): open the menu at the current row, not in the middle of the list,
+        // and select that row first if it isn't, so the menu acts on what has the focus.
+        if (m.Msg == WmContextMenu && m.LParam == -1 && ContextMenuStrip is { } menu && FocusedItem is { } row)
+        {
+            if (!row.Selected)
+            {
+                SelectedItems.Clear();
+                row.Selected = true;
+            }
+            row.EnsureVisible();
+            menu.Show(this, new Point(row.Bounds.Left + LogicalToDeviceUnits(24), row.Bounds.Bottom));
+            return;
+        }
         base.WndProc(ref m);
         if (m.Msg == WmPaint && View == View.Details) PaintBelowRows();
     }

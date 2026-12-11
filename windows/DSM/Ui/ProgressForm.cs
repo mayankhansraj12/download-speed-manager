@@ -18,9 +18,9 @@ internal sealed class ProgressForm : Form
     private readonly SegmentBar _map = new() { Dock = DockStyle.Fill };
     private readonly SmoothListView _connections = new();
     private readonly Panel _connectionsFrame = new() { Dock = DockStyle.Fill, Visible = false, Padding = new Padding(1) };
-    private readonly CheckBox _limitOn = new() { Text = "Limit this download to", AutoSize = true, Margin = new Padding(0, 3, 3, 3) };
+    private readonly CheckBox _limitOn = new() { Text = "&Limit this download to", AutoSize = true, Margin = new Padding(0, 3, 3, 3) };
     private readonly NumericUpDown _limit = new() { Minimum = 16, Maximum = 1_000_000, Increment = 64, Width = 90 };
-    private readonly CheckBox _closeWhenDone = new() { Text = "Close this window when the download finishes", AutoSize = true, Checked = true, Margin = new Padding(0, 3, 3, 3) };
+    private readonly CheckBox _closeWhenDone = new() { Text = "Close this &window when the download finishes", AutoSize = true, Checked = true, Margin = new Padding(0, 3, 3, 3) };
     private readonly Button _pause;
     private readonly Button _stop;
     private readonly Button _openFolder;
@@ -113,16 +113,16 @@ internal sealed class ProgressForm : Form
         _limitOn.CheckedChanged += (_, _) => ApplyLimit();
         _limit.ValueChanged += (_, _) => ApplyLimit();
 
-        _pause = UiKit.Button("Pause", (_, _) => TogglePause());
-        _details = UiKit.Button("Show connections", (_, _) => ToggleConnections());
-        _stop = UiKit.Button("Stop", async (_, _) =>
+        _pause = UiKit.Button("&Pause", (_, _) => TogglePause());
+        _details = UiKit.Button("Show &connections", (_, _) => ToggleConnections());
+        _stop = UiKit.Button("&Stop", async (_, _) =>
         {
             await _item.PauseAsync();
             Close();
         });
         Theme.Tint(_stop, ButtonRole.Stop);
         // Shown instead of Pause and Stop once the download has finished.
-        _openFolder = UiKit.Button("Open folder", (_, _) => Shell.Reveal(_item));
+        _openFolder = UiKit.Button("Open &folder", (_, _) => Shell.Reveal(_item));
         _close = UiKit.Button("Close", (_, _) => Close());
         Theme.Tint(_close, ButtonRole.Primary);
         Controls.Add(grid);
@@ -180,7 +180,8 @@ internal sealed class ProgressForm : Form
         _bar.SetValue(d.Fraction ?? 0, Theme.ForStatus(d), pct);
         _map.Show(d);
         var canPause = running || d.Status == DownloadStatus.Queued;
-        _pause.Text = canPause ? "Pause" : "Resume";
+        var pauseText = canPause ? "&Pause" : "&Resume";
+        if (_pause.Text != pauseText) _pause.Text = pauseText;
         _pause.ForeColor = canPause ? Theme.WarningText : Theme.SuccessText; // yellow pauses, green resumes
         var done = d.Status == DownloadStatus.Completed;
         _pause.Visible = _stop.Visible = !done;
@@ -229,7 +230,7 @@ internal sealed class ProgressForm : Form
     public void ToggleConnections()
     {
         _connectionsFrame.Visible = !_connectionsFrame.Visible;
-        _details.Text = _connectionsFrame.Visible ? "Hide connections" : "Show connections";
+        _details.Text = _connectionsFrame.Visible ? "Hide &connections" : "Show &connections";
         ShowState(_item);
     }
 

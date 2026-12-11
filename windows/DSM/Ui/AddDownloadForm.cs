@@ -59,26 +59,26 @@ internal sealed class AddDownloadForm : Form
         details.Controls.AddRange([_info, _space]);
         grid.Controls.Add(details, 1, 1);
         grid.SetColumnSpan(details, 2);
-        grid.Controls.Add(UiKit.Caption("File name"), 0, 2);
+        grid.Controls.Add(UiKit.Caption("File &name"), 0, 2);
         grid.Controls.Add(_name, 1, 2);
         grid.SetColumnSpan(_name, 2);
         grid.Controls.Add(_nameNote, 1, 3);
         grid.SetColumnSpan(_nameNote, 2);
-        grid.Controls.Add(UiKit.Caption("Save to"), 0, 4);
+        grid.Controls.Add(UiKit.Caption("Sa&ve to"), 0, 4);
         grid.Controls.Add(_folder, 1, 4);
-        grid.Controls.Add(UiKit.Button("Browse…", (_, _) => BrowseFolder()), 2, 4);
-        grid.Controls.Add(UiKit.Caption("Category"), 0, 5);
+        grid.Controls.Add(UiKit.Button("&Browse…", (_, _) => BrowseFolder()), 2, 4);
+        grid.Controls.Add(UiKit.Caption("Ca&tegory"), 0, 5);
         var options = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, WrapContents = false, AccessibleName = "" };
-        var connectionsCaption = UiKit.Caption("Connections");
+        var connectionsCaption = UiKit.Caption("C&onnections");
         connectionsCaption.Margin = new Padding(16, 7, 12, 7); // the gap that three spaces in the text used to make
         _category.AccessibleName = "Category"; // its caption is in the grid, outside this row, so Windows Forms doesn't find it
         options.Controls.AddRange([_category, connectionsCaption, _connections]);
         grid.Controls.Add(options, 1, 5);
         grid.SetColumnSpan(options, 2);
 
-        var start = UiKit.Button("Start download", (_, _) => Finish(startNow: true));
+        var start = UiKit.Button("&Start download", (_, _) => Finish(startNow: true));
         Theme.Tint(start, ButtonRole.Go);
-        var later = UiKit.Button("Download later", (_, _) => Finish(startNow: false));
+        var later = UiKit.Button("Download &later", (_, _) => Finish(startNow: false));
         var cancel = UiKit.Button("Cancel", (_, _) => Close());
         Controls.Add(grid);
         Controls.Add(UiKit.ButtonRow(cancel, start, later));

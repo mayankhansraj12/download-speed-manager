@@ -27,8 +27,10 @@ internal sealed partial class MainForm
         var downloads = new ToolStripMenuItem("&Downloads");
         downloads.DropDownItems.AddRange(
         [
-            NeedsSelection(Item("&Resume", Glyphs.Play, (_, _) => ResumeSelected(), tint: Theme.Success)),
-            NeedsSelection(Item("&Pause", Glyphs.Pause, (_, _) => PauseSelected(), tint: Theme.Warning)),
+            // The keys of the list are shown here, which is how they are found. They stay display strings, handled in the
+            // list's KeyDown: a real shortcut for Space or Ctrl+C would also fire while typing in the search box.
+            NeedsSelection(Item("&Resume", Glyphs.Play, (_, _) => ResumeSelected(), keyText: "Space", tint: Theme.Success)),
+            NeedsSelection(Item("&Pause", Glyphs.Pause, (_, _) => PauseSelected(), keyText: "Space", tint: Theme.Warning)),
             Item("Resume a&ll", Glyphs.Play, (_, _) => _shell.Queue.ResumeAll(), tint: Theme.Success),
             Item("Pause al&l", Glyphs.Stop, async (_, _) => await _shell.Queue.PauseAllAsync(), tint: Theme.Warning),
             new ToolStripSeparator(),
@@ -37,8 +39,8 @@ internal sealed partial class MainForm
             new ToolStripSeparator(),
             NeedsSelection(Item("&Open", Glyphs.OpenFile, (_, _) => OpenSelected(), keyText: "Enter")),
             NeedsSelection(Item("Open f&older", Glyphs.Folder, (_, _) => OpenFolder())),
-            NeedsSelection(Item("&Copy link", Glyphs.Copy, (_, _) => CopyLink())),
-            NeedsSelection(Item("Proper&ties", Glyphs.Info, (_, _) => ShowSelectedProgress())),
+            NeedsSelection(Item("&Copy link", Glyphs.Copy, (_, _) => CopyLink(), keyText: "Ctrl+C")),
+            NeedsSelection(Item("Proper&ties", Glyphs.Info, (_, _) => ShowSelectedProgress(), keyText: "Alt+Enter")),
         ]);
 
         var speed = new ToolStripMenuItem("&Speed limit", Glyphs.Render(Glyphs.Speed, 16));
@@ -130,7 +132,33 @@ internal sealed partial class MainForm
             _search.FocusText();
             return true;
         }
+        if (keyData is Keys.F6 or (Keys.F6 | Keys.Shift))
+        {
+            NextPane(forward: keyData == Keys.F6);
+            return true;
+        }
+        if (keyData == (Keys.Alt | Keys.Enter) && _list.Focused)
+        {
+            ShowSelectedProgress(); // Properties, as in Explorer
+            return true;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    /// <summary>F6 and Shift+F6 move between the parts of the window: search, update bar (when shown), categories, downloads.</summary>
+    internal void NextPane(bool forward)
+    {
+        var panes = new List<(Func<bool> Has, Action Go)>
+        {
+            (() => _search.ContainsFocus, _search.FocusText),
+            (() => _updateBar.ContainsFocus, _updateBar.FocusFirst),
+            (() => _tree.Focused, () => _tree.Focus()),
+            (() => _list.Focused, () => _list.Focus()),
+        };
+        if (!_updateBar.Visible) panes.RemoveAt(1);
+        var at = panes.FindIndex(p => p.Has());
+        var next = at < 0 ? (forward ? 0 : panes.Count - 1) : (at + (forward ? 1 : panes.Count - 1)) % panes.Count;
+        panes[next].Go();
     }
 
     private void BuildRowMenu()
@@ -153,11 +181,18 @@ internal sealed partial class MainForm
         _list.KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Delete) DeleteSelected();
+            else if (e.KeyCode == Keys.Enter && e.Alt) ShowSelectedProgress();
             else if (e.KeyCode == Keys.Enter) OpenSelected();
+            // Space on a selected row pauses or resumes. Windows keeps its own meaning elsewhere: Ctrl+Space toggles the
+            // selection, and Space on a row that isn't selected selects it.
+            else if (e.KeyCode == Keys.Space && e.Modifiers == Keys.None && _list.FocusedItem is { Selected: true }) ToggleSelected();
+            else if (e.Control && e.KeyCode == Keys.C) CopyLink();
             else if (e.Control && e.KeyCode == Keys.A)
             {
                 foreach (ListViewItem row in _list.Items) row.Selected = true;
             }
+            else return;
+            e.Handled = e.SuppressKeyPress = true; // no beep, and no type-ahead search for the space
         };
         _list.AllowDrop = true;
         _list.DragEnter += (_, e) => OnDragEnter(e);
@@ -209,7 +244,19 @@ internal sealed partial class MainForm
         foreach (var d in Selected().Where(d => d.Status != DownloadStatus.Completed && !d.IsRunning)) _shell.Queue.Resume(d);
     }
 
-    private async void PauseSelected() => await Task.WhenAll(Selected().Select(d => d.PauseAsync()));
+    private async void PauseSelected()
+    {
+        // Pausing a download that isn't running does nothing, so only the running ones are asked.
+        var items = Selected().Where(d => d.IsRunning || d.Status == DownloadStatus.Queued).ToList();
+        await Task.WhenAll(items.Select(d => d.PauseAsync()));
+    }
+
+    /// <summary>Space: pause what is running in the selection; if nothing is, resume what can be resumed.</summary>
+    private void ToggleSelected()
+    {
+        if (Selected().Any(d => d.IsRunning || d.Status == DownloadStatus.Queued)) PauseSelected();
+        else ResumeSelected();
+    }
 
     private async void DeleteSelected()
     {
@@ -227,11 +274,24 @@ internal sealed partial class MainForm
             Verification = alsoFiles,
         };
         if (TaskDialog.ShowDialog(this, page) != delete) return;
+        var at = _list.FocusedItem?.Index ?? 0;
         foreach (var d in items)
         {
             _shell.CloseProgress(d);
             await _shell.Queue.RemoveAsync(d, alsoFiles.Checked);
         }
+        KeepFocusAt(at);
+    }
+
+    /// <summary>After rows went away: the row that took the place of the focused one gets the focus, so the list doesn't lose it.</summary>
+    private void KeepFocusAt(int index)
+    {
+        _listDirty = true;
+        RefreshView();
+        if (_list.Items.Count == 0) return;
+        var row = _list.Items[Math.Min(index, _list.Items.Count - 1)];
+        row.Focused = row.Selected = true;
+        row.EnsureVisible();
     }
 
     private void RemoveCompleted()

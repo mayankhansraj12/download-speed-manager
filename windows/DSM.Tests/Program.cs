@@ -116,6 +116,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
     ("a waiting download says so in its window's title", WaitingTitle),
+    ("Tab goes through every window in the order it is read", TabOrders),
+    ("the update bar is in the Tab order, left to right", UpdateBarTabOrder),
+    ("every letter is used once per window", AltLetters),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -2785,3 +2788,99 @@ static async Task WaitingTitle()
         await run;
     }));
 }
+
+/// <summary>Press Tab, as the form itself would handle it, until it comes round; the names of the stops.</summary>
+static List<string> TabStops(Form form)
+{
+    var stops = new List<string>();
+    var seen = new HashSet<Control>();
+    Control? current = null;
+    for (var i = 0; i < 60; i++)
+    {
+        if (!form.SelectNextControl(current, forward: true, tabStopOnly: true, nested: true, wrap: false)) break;
+        Control? active = form;
+        while (active is ContainerControl { ActiveControl: { } inner }) active = inner;
+        if (active is null || active == form || !seen.Add(active)) break;
+        current = active;
+        stops.Add(active.AccessibilityObject.Name ?? "");
+    }
+    return stops;
+}
+
+static Task TabOrders() => OnUi((shell, queue, _) =>
+{
+    void Expect(Form form, params string[] names)
+    {
+        ShowOffScreen(form);
+        var stops = TabStops(form);
+        Check(stops.SequenceEqual(names), $"{form.GetType().Name}: {string.Join(" > ", stops)}");
+        if (form != shell.MainWindow) form.Close(); // Close, not Dispose: the windows stop their timers when they close
+    }
+    Expect(shell.MainWindow, "Categories", "Downloads");
+    Expect(new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon),
+        "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Download later", "Start download", "Cancel");
+    Expect(new ProgressForm(shell, queue.Find("a2")!),
+        "Limit this download to", "Close this window when the download finishes", "Show connections", "Resume", "Stop");
+    Expect(new ProgressForm(shell, queue.Find("a1")!),
+        "Limit this download to", "Close this window when the download finishes", "Show connections", "Open folder", "Close");
+    Expect(new CompletedForm(shell, queue.Find("a1")!), "Don't show this again", "Open", "Open folder", "Close");
+    Expect(new OptionsForm(shell, OptionsTab.Connection),
+        "Connection", "Connections per download", "Downloads at the same time", "Overall speed limit (KB/s, 0 = no limit)",
+        "Prefer IPv4 connections (falls back to IPv6 automatically)", "OK", "Cancel");
+    return Task.CompletedTask;
+}, SampleList());
+
+static Task UpdateBarTabOrder() => OnUi((shell, _, _) =>
+{
+    var main = shell.MainWindow;
+    main.ShowUpdate(new UpdateCheck(UpdateState.Available, new UpdateManifest { Version = "1.6.0" }), portable: false);
+    ShowOffScreen(main);
+    var stops = TabStops(main);
+    Check(stops.SequenceEqual(["Install update", "What's new", "Later", "Categories", "Downloads"]), string.Join(" > ", stops));
+    return Task.CompletedTask;
+}, SampleList());
+
+/// <summary>
+/// Alt+letter: no letter twice among what a window shows (a page of Options that isn't shown doesn't answer to its letters),
+/// and every button, check box and field caption has one, except OK, Cancel and Close, whose keys are Enter and Esc.
+/// </summary>
+static Task AltLetters() => OnUi((shell, queue, _) =>
+{
+    static char? Letter(Control control)
+    {
+        if (control is Label { UseMnemonic: false } || control is not (Label or ButtonBase)) return null;
+        var at = control.Text.IndexOf('&');
+        return at >= 0 && at + 1 < control.Text.Length ? char.ToLowerInvariant(control.Text[at + 1]) : null;
+    }
+    static Control? NextStop(Form form, Control label)
+    {
+        for (var c = form.GetNextControl(label, true); c is not null; c = form.GetNextControl(c, true))
+            if (c.CanSelect && c.TabStop) return c;
+        return null;
+    }
+    var windows = AppWindows(shell, queue);
+    var main = shell.MainWindow;
+    main.ShowUpdate(new UpdateCheck(UpdateState.Available, new UpdateManifest { Version = "1.6.0" }), portable: false);
+    foreach (var form in windows)
+    {
+        ShowOffScreen(form);
+        var shown = AllControls(form).Where(c => c.Visible).ToList();
+        var where = form is OptionsForm ? $"Options, {shown.OfType<RadioButton>().Single(r => r.Checked).Text}" : form.GetType().Name;
+        var letters = shown.Select(c => (Control: c, Letter: Letter(c))).Where(x => x.Letter is not null).ToList();
+        foreach (var clash in letters.GroupBy(x => x.Letter).Where(g => g.Count() > 1))
+            Check(false, $"{where}: Alt+{clash.Key} is used by {string.Join(" and ", clash.Select(x => $"\"{x.Control.Text}\""))}");
+        foreach (var control in shown)
+        {
+            var needs = control switch
+            {
+                RadioButton => false, // the sections of Options: arrows and Ctrl+Tab
+                ButtonBase b => b.Text is not ("OK" or "Cancel" or "Close"),
+                Label { UseMnemonic: true } label => NextStop(form, label) is TextBoxBase or ComboBox or NumericUpDown,
+                _ => false,
+            };
+            Check(!needs || Letter(control) is not null, $"{where}: \"{control.Text}\" has no letter");
+        }
+        if (form != main) form.Close();
+    }
+    return Task.CompletedTask;
+}, SampleList());

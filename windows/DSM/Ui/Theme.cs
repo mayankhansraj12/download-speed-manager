@@ -297,9 +297,15 @@ internal sealed class ThemedRenderer : ToolStripProfessionalRenderer
         var mode = g.SmoothingMode;
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         using (var path = Glyphs.RoundedRect(area, radius))
-        using (var fill = new SolidBrush(pressed && !menu ? Theme.Pressed : Theme.Hover))
         {
-            g.FillPath(fill, path);
+            using (var fill = new SolidBrush(pressed && !menu ? Theme.Pressed : Theme.Hover)) g.FillPath(fill, path);
+            // Reached by the keyboard (the mouse isn't over it): an edge, because the tint alone is too faint to follow.
+            var byKeyboard = item.Owner is { } strip && !item.Bounds.Contains(strip.PointToClient(Cursor.Position));
+            if (byKeyboard)
+            {
+                using var edge = new Pen(Theme.Accent);
+                g.DrawPath(edge, path);
+            }
         }
         g.SmoothingMode = mode;
     }

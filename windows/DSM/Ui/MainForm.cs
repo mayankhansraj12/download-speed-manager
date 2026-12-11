@@ -353,9 +353,10 @@ internal sealed partial class MainForm : Form
         switch (e.ColumnIndex)
         {
             case 0:
-                if (row.Selected && focused)
+                if (row.Selected)
                 {
-                    using var marker = new SolidBrush(Theme.Accent);
+                    // The marker stays while the list doesn't have the keyboard: the grey tint alone is too faint to see.
+                    using var marker = new SolidBrush(focused ? Theme.Accent : Theme.Muted);
                     g.FillRectangle(marker, cell.X, cell.Y + cell.Height / 4, LogicalToDeviceUnits(3), cell.Height / 2);
                 }
                 var icon = Glyphs.Render(Glyphs.ForCategory(d.Category), LogicalToDeviceUnits(16), Glyphs.Accent);

@@ -19,10 +19,10 @@ internal sealed class UpdateBar : Panel
         Height = LogicalToDeviceUnits(46);
         _icon.Size = new Size(LogicalToDeviceUnits(22), LogicalToDeviceUnits(22));
 
-        _install = UiKit.Button("Install update", (_, _) => InstallClicked?.Invoke(this, EventArgs.Empty));
+        _install = UiKit.Button("&Install update", (_, _) => InstallClicked?.Invoke(this, EventArgs.Empty));
         Theme.Tint(_install, ButtonRole.Go);
-        _notes = UiKit.Button("What's new", (_, _) => NotesClicked?.Invoke(this, EventArgs.Empty));
-        _later = UiKit.Button("Later", (_, _) => Visible = false);
+        _notes = UiKit.Button("What's &new", (_, _) => NotesClicked?.Invoke(this, EventArgs.Empty));
+        _later = UiKit.Button("&Later", (_, _) => Visible = false);
         var buttons = new FlowLayoutPanel
         {
             Dock = DockStyle.Right,
@@ -65,7 +65,7 @@ internal sealed class UpdateBar : Panel
         _text.Text = required
             ? $"Important update: version {version} fixes problems in version {current}."
             : $"Version {version} is available. You have {current}.";
-        _install.Text = portable ? "Download" : "Install update";
+        _install.Text = portable ? "Do&wnload" : "&Install update";
         _install.Enabled = _notes.Enabled = _later.Enabled = true;
         _later.Visible = true;
         Visible = true;
@@ -89,7 +89,7 @@ internal sealed class UpdateBar : Panel
         _icon.Image = Glyphs.Render(Glyphs.Info, LogicalToDeviceUnits(20), Theme.Danger);
         _text.ForeColor = Theme.DangerText;
         _text.Text = text;
-        _install.Text = "Try again";
+        _install.Text = "Try &again";
         _install.Enabled = _later.Enabled = true;
         Visible = true;
         _icon.AccessibleName = "Update failed";

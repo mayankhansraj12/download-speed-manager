@@ -28,7 +28,7 @@ internal sealed class CompletedForm : Form
         };
         var details = UiKit.Caption($"{Format.Bytes(item.Size ?? item.Received)} saved to {item.Folder}", muted: true, data: true);
         details.MaximumSize = new Size(LogicalToDeviceUnits(420), 0);
-        var dontShow = new CheckBox { Text = "Don't show this again", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
+        var dontShow = new CheckBox { Text = "&Don't show this again", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
         var risk = Http.RiskOf(item.DisplayName);
         grid.Controls.Add(icon, 0, 0);
         grid.SetRowSpan(icon, 4);
@@ -44,12 +44,12 @@ internal sealed class CompletedForm : Form
         }
         grid.Controls.Add(dontShow, 1, 3);
 
-        var open = UiKit.Button("Open", (_, _) =>
+        var open = UiKit.Button("&Open", (_, _) =>
         {
             if (item.TargetPath is { } path) Shell.Open(path);
             Close();
         });
-        var folder = UiKit.Button("Open folder", (_, _) =>
+        var folder = UiKit.Button("Open &folder", (_, _) =>
         {
             Shell.Reveal(item);
             Close();

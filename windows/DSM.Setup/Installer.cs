@@ -115,8 +115,9 @@ internal static class Installer
         {
             // Older copies may not understand --exit; they are closed below.
         }
-        foreach (var process in running)
+        foreach (var found in running)
         {
+            using var process = found;
             try
             {
                 if (!process.WaitForExit(10_000))
@@ -128,10 +129,6 @@ internal static class Installer
             catch
             {
                 // Already gone.
-            }
-            finally
-            {
-                process.Dispose();
             }
         }
     }

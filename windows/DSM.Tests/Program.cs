@@ -158,6 +158,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("small downloads and downloads told to use one network stay on one", OneNetworkOnly),
     ("which networks may be used: the rules", NetworkRules),
     ("the Networks page lists what can be used, says why not, and saves what is ticked", NetworksPage),
+    ("the list says how many networks a download uses, and which", NetworkTexts),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
@@ -4009,6 +4010,43 @@ static Task NetworksPage() => OnUi(async (shell, queue, _) =>
         NetLinks.UseMetered = false;
     }
 }, SampleList());
+
+static async Task NetworkTexts()
+{
+    var culture = CultureInfo.CurrentCulture;
+    CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+    try
+    {
+        static LaneInfo L(string name, LaneState state, double speed, bool own = false, bool metered = false, long bytes = 0) =>
+            new(name, own, metered, state, null, 1, speed, bytes);
+        Check(Dsm.Ui.Format.Networks([L("Wi-Fi", LaneState.Active, 3 * MB, own: true), L("Ethernet 2", LaneState.Resting, 0)]) == "",
+            "one network in use says nothing");
+        var two = Dsm.Ui.Format.Networks([L("Wi-Fi", LaneState.Active, 3 * MB, own: true), L("Ethernet 2", LaneState.Active, 1.5 * MB),
+            L("Ethernet 3", LaneState.Active, 0, metered: true, bytes: 180 * MB), L("Ethernet 4", LaneState.Refused, 0)]);
+        Check(two == "Wi-Fi 3.00 MB/s, Ethernet 2 1.50 MB/s, Ethernet 3 0 B/s (metered, 180 MB)", two);
+        Check(Dsm.Ui.Format.Sentence("it stopped delivering") == "It stopped delivering.", Dsm.Ui.Format.Sentence("it stopped delivering"));
+        Check(Dsm.Ui.Format.Sentence("Gone can't be used.") == "Gone can't be used." && Dsm.Ui.Format.Sentence(null) == "", "a sentence twice");
+    }
+    finally
+    {
+        CultureInfo.CurrentCulture = culture;
+    }
+
+    // A real download over two networks says so in the list.
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 40 };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        Check(Dsm.Ui.Format.Status(d) == "Queued", Dsm.Ui.Format.Status(d));
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Networks == 2, "the extra network in use");
+        var status = Dsm.Ui.Format.Status(d);
+        Check(status == "Downloading, 2 networks", status);
+        await run;
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+    }));
+}
 
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>
 static async Task WithNetwork(Func<Action<NetState>, Task> run)

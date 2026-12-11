@@ -66,7 +66,8 @@ internal static class Format
         {
             DownloadStatus.Queued => "Queued",
             DownloadStatus.Connecting => "Connecting…",
-            DownloadStatus.Downloading => d.Verifying ? Verifying(d) : d.Checking ? "Checking the file…" : "Downloading",
+            DownloadStatus.Downloading => d.Verifying ? Verifying(d) : d.Checking ? "Checking the file…"
+                : d.Networks is var networks and > 1 ? $"Downloading, {networks} networks" : "Downloading",
             DownloadStatus.Paused => d.StartAt is { } at ? $"Starts {Schedule.Describe(at, DateTime.Now)}" : "Paused", // only shown: no decision is made here
             DownloadStatus.Completed => d.Verifying ? Verifying(d) : d.Verify switch
             {
@@ -79,6 +80,23 @@ internal static class Format
             _ => d.Status.ToString(),
         },
     };
+
+    /// <summary>"Wi-Fi 3.10 MB/s, Ethernet 3 1.20 MB/s (metered, 180 MB)": the networks a download uses. Empty with one.</summary>
+    public static string Networks(IEnumerable<LaneInfo> lanes)
+    {
+        var used = lanes.Where(l => l.Own || l.State == LaneState.Active).ToList();
+        return used.Count < 2 ? "" : string.Join(", ", used.Select(l =>
+            $"{l.Name} {Speed(l.Speed, "0 B/s")}{(l.Metered ? $" (metered, {Bytes(l.Bytes)})" : "")}"));
+    }
+
+    /// <summary>A reason as a sentence of its own: a capital, a full stop. "" for none.</summary>
+    public static string Sentence(string? text)
+    {
+        var trimmed = text?.Trim() ?? "";
+        if (trimmed.Length == 0) return "";
+        trimmed = char.ToUpperInvariant(trimmed[0]) + trimmed[1..];
+        return trimmed.EndsWith('.') || trimmed.EndsWith('?') || trimmed.EndsWith('!') ? trimmed : trimmed + ".";
+    }
 
     /// <summary>"Waiting for the network", "Waiting for the server", or both, for running downloads that all wait.</summary>
     public static string Waiting(IEnumerable<DownloadItem> waiting)

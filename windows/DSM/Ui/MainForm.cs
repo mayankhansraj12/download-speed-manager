@@ -534,6 +534,7 @@ internal sealed partial class MainForm : Form
             : d.Waiting != WaitReason.None && d.WaitingSince is { } since ? $"{Format.Status(d)} Since {since:t}. The download continues by itself.\n{d.Url}"
             : d.Url;
         if (d.Status == DownloadStatus.Completed && Format.Checksum(d) is { Length: > 0 } checksum) tip = $"{checksum}\n{tip}";
+        if (downloading && Format.Networks(d.SnapshotLanes()) is { Length: > 0 } networks) tip = $"{networks}\n{tip}";
         if (Http.DescribeRisk(d.DisplayName) is { } warning) tip = $"{warning}\n{tip}";
         if (row.ToolTipText != tip) row.ToolTipText = tip;
     }

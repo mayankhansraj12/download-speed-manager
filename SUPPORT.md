@@ -83,6 +83,28 @@ The choice in **Tools → When downloads finish** is for one time.
 Your PC uses Modern Standby, which a program can't start. Choose **Hibernate**, or let the PC go to
 standby by itself: nothing keeps it awake once the downloads have ended.
 
+**A download says "Checksum doesn't match".**
+The file was kept; nothing was deleted. The row's tooltip and **Downloads → Checksum…** say whose
+checksum it was compared with. If you typed or pasted it, check that it is the one for this exact file
+and version, then correct it in the Checksum window: the file isn't read again. If it came from the
+server or from a file such as SHA256SUMS, the list on the server may be out of date. If the checksum is
+right, the file is damaged or is not the file you wanted: use **Download again…**.
+
+**What is the difference between "verified" and "intact"?**
+"Verified" is said when the file matches a SHA-256, SHA-384 or SHA-512 that you gave, or that the
+download's own site named when it sent the download on to another server. "Intact" is said when it
+matches what the server that sent the file says about it, or an MD5 or SHA-1: the file arrived
+undamaged, which is worth knowing, but the same server could have changed both.
+
+**Verifying takes a long time.**
+The whole file is read once. On a hard disk or a network drive a large file takes minutes. **Pause** (in
+the progress window: **Skip check**) ends the check and keeps the finished file; **Downloads →
+Checksum… → Check now** does it later.
+
+**How do I get the SHA-256 of a file I downloaded?**
+Select it, **Downloads → Checksum…**, press Enter, then **Copy**. Properties shows it too once it is
+known.
+
 **"Not enough free space".**
 The file doesn't fit on the drive of the download folder. Free up space and press **Resume**, or remove
 the download and add it again with a folder on another drive. The app keeps 200 MB free on the drive

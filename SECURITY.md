@@ -25,6 +25,8 @@ reproduce it.
 - File handling: a server that can make the app write outside the download folder (for example through
   a crafted file name or redirect), a name that hides a file's real type, a finished file left without
   the internet mark while the option is on, and cookies that can be read from the saved download list.
+- Checksums: a file shown as verified or intact that does not match the checksum it was compared with;
+  a search for checksum files that sends a sign-in.
 
 ## How releases are protected
 

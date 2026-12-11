@@ -159,6 +159,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("schedule arithmetic: starts, stops and days", ScheduleMath),
     ("the queue starts and pauses at its times", SchedulerStartsAndStops),
     ("a start that was missed runs late only while it still makes sense", SchedulerMissedStarts),
+    ("an edited schedule and a changed clock run nothing twice", SchedulerEditsAndClockChanges),
+    ("a time the clock skips runs once, and a time it shows twice runs once", ScheduleDaylightSaving),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4315,6 +4317,120 @@ static async Task SchedulerMissedStarts()
         Check(!scheduler.Running && said.SequenceEqual(["Scheduled start: there was nothing to download."]), string.Join(" / ", said));
         return Task.CompletedTask;
     });
+}
+
+static async Task SchedulerEditsAndClockChanges()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 60 };
+    var n = 0;
+    DownloadItem Add(DownloadQueue queue, bool start = false) => queue.Add(new AddRequest(server.BaseUrl + $"/file?e={++n}", FileName: $"e{n}.bin", StartNow: start));
+
+    // Ticking "Start at 01:00" at 01:30 starts nothing tonight.
+    await WithScheduler(new ScheduleSettings(), At(14, 1, 30), (queue, _, clock, _, _) =>
+    {
+        var saves = 0;
+        var scheduler = new Scheduler(queue, () => saves++); // one of its own, to count what it saves
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(saves == 0, "nothing to save when nothing happened");
+        var s = queue.Settings.Schedule;
+        (s.StartEnabled, s.StartTime) = (true, new(1, 0)); // what Options does on OK
+        scheduler.Tick();
+        Check(item.Status == DownloadStatus.Paused && s.LastStart == At(14, 1, 30) && saves == 1, "an edit counts from now");
+        clock.Set(At(15, 1));
+        scheduler.Tick();
+        Check(item.Status != DownloadStatus.Paused && saves == 2, "and runs at its next time");
+        Check(scheduler.Running, "running");
+        s.StartTime = new(2, 0); // edited while its downloads run: they are no longer "the schedule's"
+        scheduler.Tick();
+        Check(!scheduler.Running, "an edit ends the run's claim");
+        return Task.CompletedTask;
+    });
+    // The clock is corrected by ten minutes just after a start: no second start.
+    await WithScheduler(new ScheduleSettings { StartEnabled = true, StartTime = new(1, 0), LastStart = At(13, 1) }, At(14, 1), (queue, scheduler, clock, said, _) =>
+    {
+        scheduler.Tick();
+        Check(said.Count == 1, "the start");
+        clock.Set(At(14, 0, 50));
+        scheduler.Tick();
+        clock.Set(At(14, 1));
+        scheduler.Tick();
+        Check(said.Count == 1 && queue.Settings.Schedule.LastStart == At(14, 1), "the same 01:00 again: " + string.Join(" / ", said));
+        return Task.CompletedTask;
+    });
+    // The clock was days ahead and is put right: the schedule doesn't wait for the wrong date to come round.
+    await WithScheduler(new ScheduleSettings { StartEnabled = true, StartTime = new(1, 0), LastStart = At(13, 1) }, At(19, 1), (queue, scheduler, clock, said, _) =>
+    {
+        scheduler.Tick();
+        Check(said.Count == 1 && queue.Settings.Schedule.LastStart == At(19, 1), "a start on the wrong date");
+        clock.Set(At(14, 12));
+        scheduler.Tick();
+        Check(queue.Settings.Schedule.LastStart == At(14, 12), "what was dealt with 'in the future' is forgotten");
+        clock.Set(At(15, 1));
+        scheduler.Tick();
+        Check(said.Count == 2, "the next real 01:00 runs");
+        return Task.CompletedTask;
+    });
+}
+
+static async Task ScheduleDaylightSaving()
+{
+    // Central European Time: on 28 March 2027 the clock goes from 02:00 to 03:00, on 31 October 2027 from 03:00 back to 02:00.
+    var zone = TimeZoneInfo.FindSystemTimeZoneById("Central European Standard Time");
+
+    // Spring: 02:30 doesn't exist. A window the clock skips whole is missed, and that is said once.
+    var spring = new ScheduleSettings { StartEnabled = true, StartTime = new(2, 30), StopEnabled = true, StopTime = new(2, 45), LastStart = new DateTime(2027, 3, 27, 2, 30, 0), LastStop = new DateTime(2027, 3, 27, 2, 45, 0) };
+    await WithScheduler(spring, new DateTime(2027, 3, 28, 1, 59, 59), (_, scheduler, clock, said, _) =>
+    {
+        scheduler.Tick();
+        Check(said.Count == 0, "before the jump: " + string.Join(" / ", said));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Check(clock.Local == new DateTime(2027, 3, 28, 3, 0, 0), $"the clock shows {clock.Local}");
+        scheduler.Tick();
+        Check(said.Count == 1 && said[0].Contains("was missed", StringComparison.Ordinal), "a window the clock skipped: " + string.Join(" / ", said));
+        return Task.CompletedTask;
+    }, zone);
+    // A start alone runs as soon as the clock is past it, once.
+    var springStart = new ScheduleSettings { StartEnabled = true, StartTime = new(2, 30), LastStart = new DateTime(2027, 3, 27, 2, 30, 0) };
+    await WithScheduler(springStart, new DateTime(2027, 3, 28, 1, 59, 59), (_, scheduler, clock, said, _) =>
+    {
+        scheduler.Tick();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        scheduler.Tick();
+        Check(said.Count == 1 && said[0].StartsWith("Scheduled start", StringComparison.Ordinal), "right after the jump: " + string.Join(" / ", said));
+        clock.Advance(TimeSpan.FromHours(1));
+        scheduler.Tick();
+        Check(said.Count == 1, "once");
+        clock.Advance(TimeSpan.FromHours(22.5));
+        scheduler.Tick();
+        Check(said.Count == 2 && clock.Local == new DateTime(2027, 3, 29, 2, 30, 0), $"and again the next night, at its own time: {clock.Local}");
+        return Task.CompletedTask;
+    }, zone);
+
+    // Autumn: 02:30 comes twice. The start runs the first time only.
+    var autumn = new ScheduleSettings { StartEnabled = true, StartTime = new(2, 30), LastStart = new DateTime(2027, 10, 30, 2, 30, 0) };
+    await WithScheduler(autumn, new DateTime(2027, 10, 31, 2, 29, 59), (_, scheduler, clock, said, _) =>
+    {
+        scheduler.Tick();
+        Check(said.Count == 0, "before 02:30");
+        clock.Advance(TimeSpan.FromSeconds(1));
+        scheduler.Tick();
+        Check(said.Count == 1, "the first 02:30");
+        clock.Advance(TimeSpan.FromMinutes(29) + TimeSpan.FromSeconds(59));
+        Check(clock.Local == new DateTime(2027, 10, 31, 2, 59, 59), $"before the clock goes back: {clock.Local}");
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Check(clock.Local == new DateTime(2027, 10, 31, 2, 0, 0), $"the clock went back: {clock.Local}");
+        scheduler.Tick();
+        clock.Advance(TimeSpan.FromMinutes(30));
+        Check(clock.Local == new DateTime(2027, 10, 31, 2, 30, 0), $"the second 02:30: {clock.Local}");
+        scheduler.Tick();
+        Check(said.Count == 1, "the second 02:30 starts nothing: " + string.Join(" / ", said));
+        clock.Advance(TimeSpan.FromHours(24));
+        scheduler.Tick();
+        Check(said.Count == 2, "the next night it runs again");
+        return Task.CompletedTask;
+    }, zone);
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

@@ -4,6 +4,7 @@ import http from "node:http";
 import https from "node:https";
 import { posix, resolve } from "node:path";
 import { VERSION } from "../version.js";
+import { fromHeaders } from "./checksum.js";
 
 // Try IPv4 addresses first; it is often the faster, more reliable route. IPv6 stays
 // available as a fallback through Node's happy-eyeballs connect. DSM_IP_FAMILY=auto keeps OS order.
@@ -152,7 +153,7 @@ const lowerKeys = (headers) =>
  * the origin of `url`; a download that asks a redirect target directly passes the origin of its own address,
  * so the sign-in never goes to the target. Once a hop leaves that origin they are dropped for good.
  */
-export function request(url, { method = "GET", headers = {}, maxRedirects = 10, timeoutMs = 30_000, signal, credentialOrigin } = {}) {
+export function request(url, { method = "GET", headers = {}, maxRedirects = 10, timeoutMs = 30_000, signal, credentialOrigin, onRedirect } = {}) {
   return new Promise((resolve, reject) => {
     const home = credentialOrigin ?? new URL(url).origin;
     const forSite = (target, hdrs) => {
@@ -183,6 +184,7 @@ export function request(url, { method = "GET", headers = {}, maxRedirects = 10, 
         const status = res.statusCode ?? 0;
         const location = res.headers.location;
         if ([301, 302, 303, 307, 308].includes(status) && location) {
+          onRedirect?.(target, res.headers); // a redirector may say what the file should hash to (Metalink/HTTP)
           res.resume();
           if (redirectsLeft <= 0) return reject(new Error("Too many redirects"));
           let next;
@@ -206,7 +208,15 @@ export function request(url, { method = "GET", headers = {}, maxRedirects = 10, 
 
 /** Discover size, range support, validators and a file name without downloading the body. */
 export async function probe(url, { headers = {}, signal, timeoutMs } = {}) {
-  const res = await request(url, { headers: { ...headers, range: "bytes=0-0" }, signal, timeoutMs });
+  let onTheWay = null;
+  let site = null;
+  let siteAt = null;
+  const onRedirect = (from, replyHeaders) => {
+    // The first site that names a checksum on the way counts: it is the one the link belongs to.
+    const sum = onTheWay ? null : fromHeaders(replyHeaders, false);
+    if (sum) [onTheWay, site, siteAt] = [sum, from.hostname, from.host];
+  };
+  const res = await request(url, { headers: { ...headers, range: "bytes=0-0" }, signal, timeoutMs, onRedirect });
   const status = res.statusCode ?? 0;
   const h = res.headers;
   res.destroy(); // a server that ignores Range would otherwise stream the whole file here
@@ -222,8 +232,15 @@ export async function probe(url, { headers = {}, signal, timeoutMs } = {}) {
     size = Number(h["content-length"]);
   }
 
+  // Said by another site than the one that sends the file: the stronger word. Otherwise the file's own server's.
+  const final = new URL(res.finalUrl);
+  const host = final.hostname;
+  if (siteAt === final.host) site = null;
   return {
     finalUrl: res.finalUrl,
+    digest: onTheWay ?? fromHeaders(h, status === 200),
+    digestFrom: site ? "site" : "server",
+    digestWhere: site ?? host,
     size,
     resumable,
     etag: h.etag ?? null,

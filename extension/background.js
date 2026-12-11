@@ -369,6 +369,7 @@ async function lookAtSelf(fresh) {
     await chrome.storage.session.remove("reloadHeldSince");
     // The reload worked, or the folder changed again: forget the tries.
     if (selfReload && ["current", "elsewhere", "store"].includes(self.state)) await chrome.storage.local.remove("selfReload");
+    if (self.state !== "copying") lookAgainLeft = 5; // a later copy of the folder gets its quick looks too
     if (self.state === "copying" && !lookAgainTimer && lookAgainLeft-- > 0) {
       lookAgainTimer = setTimeout(() => {
         lookAgainTimer = null;
@@ -398,8 +399,13 @@ function reloadSoon(wanted) {
     }
     const { selfReload = null } = await chrome.storage.local.get("selfReload");
     const again = selfReload && DSM.compareVersions(selfReload.target, due.target) === 0;
+    if (busy > 0) return; // a hand-off began meanwhile: handOff() comes back here
     await chrome.storage.local.set({ selfReload: { target: due.target, from: due.running, count: again ? selfReload.count + 1 : 1, lastAt: Date.now() } });
-    if (busy > 0) return; // a hand-off began meanwhile
+    if (busy > 0) {
+      // A hand-off began during the write. This turn reloaded nothing, so it must not count as a try.
+      await (selfReload ? chrome.storage.local.set({ selfReload }) : chrome.storage.local.remove("selfReload"));
+      return;
+    }
     chrome.runtime.reload();
   }, RELOAD_DELAY_MS);
 }

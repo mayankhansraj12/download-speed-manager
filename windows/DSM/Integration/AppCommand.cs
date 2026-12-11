@@ -11,6 +11,7 @@ public sealed class AppCommand
     public string? Cookies { get; set; }
     public string? UserAgent { get; set; }
     public long? Size { get; set; }          // what the browser says the file's size is, when it knows
+    public string? Checksum { get; set; }   // what the file should hash to, as typed (--checksum)
     public bool Silent { get; set; }        // add without asking (/n)
     public bool StartNow { get; set; } = true; // false: add to the list paused (/a)
     public bool StartQueue { get; set; }    // resume everything waiting (/s)
@@ -45,6 +46,7 @@ public static class CommandLine
                 case "/p" or "-p" or "--folder": command.Folder = Next(); break;
                 case "/f" or "-f" or "--name": command.FileName = Next(); break;
                 case "/n" or "--silent": command.Silent = true; break;
+                case "--checksum": command.Checksum = Next(); break; // no slash form: IDM's own /h means "hang up"
                 case "/a" or "--add-only": command.StartNow = false; break;
                 case "/s" or "--start-queue": command.StartQueue = true; break;
                 case "/tray" or "--tray": command.Tray = true; break;

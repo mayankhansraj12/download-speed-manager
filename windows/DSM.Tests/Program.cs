@@ -1167,6 +1167,8 @@ static Task UpdateCommand()
     Check(CommandLine.Parse(["/update"]).Type == "update", "/update");
     Check(CommandLine.Parse(["--update", "https://example.com/a.zip"]).Type == "update", "a link doesn't turn an update into a download");
     Check(CommandLine.Parse(["https://example.com/a.zip"]).Type == "add", "a bare link still adds a download");
+    var sum = CommandLine.Parse(["/d", "https://example.com/a.zip", "--checksum", "SHA256: " + new string('a', 64)]);
+    Check(sum is { Type: "add", Checksum: var given } && given == "SHA256: " + new string('a', 64), "--checksum goes with the download, as typed");
     return Task.CompletedTask;
 }
 

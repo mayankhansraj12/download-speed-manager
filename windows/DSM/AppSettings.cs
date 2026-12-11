@@ -11,6 +11,9 @@ public sealed class AppSettings
     public int MaxConcurrent { get; set; } = 3;
     public long GlobalSpeedLimit { get; set; } // bytes per second, 0 = unlimited
     public bool PreferIPv4 { get; set; } = true;
+    public bool UseOtherNetworks { get; set; }              // large downloads also use the networks in OtherNetworks
+    public List<string> OtherNetworks { get; set; } = [];   // adapter ids, as Windows gives them
+    public bool UseMeteredNetworks { get; set; }            // ... also the ones that cost money per megabyte
     public bool MarkDownloads { get; set; } = true; // Mark of the Web on finished files
     public bool FindChecksums { get; set; } = true; // look for a checksum published next to a program, archive or disc image
     public bool MonitorClipboard { get; set; } = true;

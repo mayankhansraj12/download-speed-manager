@@ -241,6 +241,10 @@ public sealed class DownloadQueue
         }
         ApplyLimit();
         Http.PreferIPv4 = Settings.PreferIPv4;
+        NetLinks.Enabled = Settings.UseOtherNetworks;
+        NetLinks.Chosen = [.. Settings.OtherNetworks ?? []];
+        NetLinks.UseMetered = Settings.UseMeteredNetworks;
+        foreach (var item in Items) item.LookAtNetworks();
         MarkOfTheWeb.Enabled = Settings.MarkDownloads && !MarkOfTheWeb.HeldOff;
         ChecksumFiles.Enabled = Settings.FindChecksums && !ChecksumFiles.HeldOff;
         Pump();

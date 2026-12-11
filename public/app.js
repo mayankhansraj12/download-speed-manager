@@ -159,6 +159,9 @@ list.addEventListener("click", async (event) => {
   const row = button.closest(".download");
   const { id } = row.dataset;
   const { action } = button.dataset;
+  // Opening and closing the new-address form asks the app nothing.
+  if (action === "address") return openAddressForm(row);
+  if (action === "address-cancel") return closeAddressForm(row);
   const download = row.downloadData;
   const name = displayName(download);
   row.actionError = null;
@@ -191,11 +194,107 @@ function showRowError(row, d) {
   const stale = row.actionError && row.actionError.status !== d.status;
   if (stale) row.actionError = null;
   const advice = d.error && d.linkExpired && !/expired/i.test(d.error) ? ` ${EXPIRED_ADVICE}` : "";
-  const message = d.error ? d.error + advice : row.actionError?.message ?? "";
+  const own = d.error ? d.error + advice : row.actionError?.message ?? "";
+  // A refused new address first: the field it describes is what the user is working on.
+  const message = [row.addressError, own].filter(Boolean).join(" ");
   const el = row.querySelector(".row-error");
   setText(el, message);
   el.hidden = !message;
 }
+
+// ---- A new address for a download -------------------------------------------
+const firstButton = (row) => row.querySelector(".actions button:not([hidden])");
+
+/** Why a link can't be used, or null. The link is parsed, never matched as text. */
+function linkProblem(text) {
+  if (!text) return "Paste the new link first.";
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return "That isn't a valid link.";
+  }
+  return url.protocol === "http:" || url.protocol === "https:" ? null : "Only http and https links are supported.";
+}
+
+/** What the check of a new address compared, in a sentence. */
+function checkSentence({ check, size }) {
+  if (!check?.progress) return "Nothing was on disk to compare. The download starts with the new address.";
+  const tag = check.validators === "same" ? "the same version tag" : "the server gives no version tag to compare";
+  const samples = check.samples === 1 ? "1 sample" : `${check.samples} samples`;
+  return `The same file: ${size ? `${formatBytes(size)}, ` : ""}${tag}, ${samples} of the downloaded part match. The download continues with the new address.`;
+}
+
+/** A refusal in the row's error line, tied to the field it is about ("" clears it). */
+function setAddressError(row, message) {
+  row.addressError = message || null;
+  const input = row.querySelector(".address-form input");
+  if (message) {
+    input.setAttribute("aria-invalid", "true");
+    input.setAttribute("aria-describedby", row.querySelector(".row-error").id);
+  } else {
+    input.removeAttribute("aria-invalid");
+    input.removeAttribute("aria-describedby");
+  }
+  showRowError(row, row.downloadData);
+}
+
+function openAddressForm(row) {
+  row.querySelector(".address-form").hidden = false;
+  row.querySelector(".address-form input").focus();
+}
+
+/** Close the form; the focus goes back to New address…, or to the row's first button when that is gone. */
+function closeAddressForm(row, { refocus = true } = {}) {
+  const form = row.querySelector(".address-form");
+  form.hidden = true;
+  form.querySelector("input").value = "";
+  setAddressError(row, "");
+  if (!refocus) return;
+  const opener = row.querySelector('[data-action="address"]');
+  (opener.hidden ? firstButton(row) : opener)?.focus();
+}
+
+list.addEventListener("submit", async (event) => {
+  const form = event.target.closest(".address-form");
+  if (!form) return;
+  event.preventDefault();
+  const submit = form.querySelector("button[type=submit]");
+  if (submit.getAttribute("aria-disabled") === "true") return; // one check at a time
+  const row = form.closest(".download");
+  const name = displayName(row.downloadData);
+  const url = form.querySelector("input").value.trim();
+  const problem = linkProblem(url);
+  if (problem) {
+    setAddressError(row, problem);
+    $("#announcer").textContent = `${name}: ${problem}`;
+    return;
+  }
+  setAddressError(row, "");
+  submit.setAttribute("aria-disabled", "true");
+  try {
+    const result = await api("POST", `/api/downloads/${row.dataset.id}/address`, { url });
+    closeAddressForm(row, { refocus: false });
+    firstButton(row)?.focus();
+    $("#announcer").textContent = `${name}: ${checkSentence(result)}`;
+  } catch (err) {
+    // The form stays open with what was typed, so another link can be tried.
+    setAddressError(row, err.message);
+    $("#announcer").textContent = `${name}: ${err.message}`;
+  } finally {
+    submit.removeAttribute("aria-disabled");
+  }
+});
+list.addEventListener("input", (event) => {
+  const form = event.target.closest(".address-form");
+  if (form && event.target.hasAttribute("aria-invalid")) setAddressError(form.closest(".download"), "");
+});
+list.addEventListener("keydown", (event) => {
+  const form = event.key === "Escape" ? event.target.closest(".address-form") : null;
+  if (!form) return;
+  event.preventDefault();
+  closeAddressForm(form.closest(".download"));
+});
 
 // ---- Rendering ---------------------------------------------------------------
 function createRow(d) {
@@ -209,6 +308,11 @@ function createRow(d) {
     button.id = `${button.dataset.action}-${d.id}`;
     button.setAttribute("aria-labelledby", `${button.id} ${name.id}`);
   }
+  // The new-address field is named with the file too ("New address ubuntu.iso"); a refusal is read with it.
+  const label = row.querySelector(".address-label");
+  label.id = `address-label-${d.id}`;
+  row.querySelector(".address-form input").setAttribute("aria-labelledby", `${label.id} ${name.id}`);
+  row.querySelector(".row-error").id = `row-error-${d.id}`;
   return row;
 }
 
@@ -265,8 +369,12 @@ function renderRow(d) {
   show("pause", ["queued", "connecting", "downloading"].includes(d.status));
   show("resume", ["paused", "error", "cancelled"].includes(d.status));
   show("cancel", !["completed", "cancelled"].includes(d.status));
+  show("address", d.status !== "completed");
   show("restart", d.status === "error" && d.linkExpired);
-  if (focused?.hidden) row.querySelector(".actions button:not([hidden])")?.focus();
+  if (focused?.hidden) firstButton(row)?.focus();
+  // The new-address form is left alone, so the live list never wipes a half-typed link; a finished download needs none.
+  const form = row.querySelector(".address-form");
+  if (d.status === "completed" && !form.hidden) closeAddressForm(row, { refocus: form.contains(document.activeElement) });
 
   showRowError(row, d);
   return row;

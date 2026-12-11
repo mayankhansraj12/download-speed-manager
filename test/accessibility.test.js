@@ -376,3 +376,78 @@ test("web page: no violations live or offline, named row buttons, focus kept, re
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("web page: a row's new-address form is accessible, keeps the focus and survives live updates", { skip: env.skip }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "dsm-a11y-"));
+  const files = await fileServer();
+  const app = await startServer({ port: 0, dataDir: join(dir, "data"), downloadDir: join(dir, "downloads") });
+  const src = `http://127.0.0.1:${files.address().port}`;
+  try {
+    app.manager.add({ url: `${src}/missing/broken.zip` }); // 404: the link no longer works
+    app.manager.add({ url: `${src}/slow/big.iso` }); // keeps the live list changing
+    const page = await env.browser.newPage({ viewport: { width: 1280, height: 900 } });
+    await page.goto(app.url);
+    const row = page.locator("#downloads li", { hasText: "broken.zip" });
+    await row.locator(".status", { hasText: "error" }).waitFor();
+    assert.match(await row.locator(".row-error").textContent(), /HTTP 404 .*The link may have expired\. Give the download a new address/);
+    assert.equal(await page.getByRole("button", { name: "Restart broken.zip" }).count(), 1, "Restart for a link that stopped working");
+    const opener = page.getByRole("button", { name: "New address… broken.zip" });
+
+    await opener.focus();
+    await page.keyboard.press("Enter");
+    const field = page.getByRole("textbox", { name: "New address broken.zip" });
+    assert.equal(await field.evaluate((el) => el === document.activeElement), true, "the focus moves into the field");
+    await page.keyboard.type(`${src}/half-typed`);
+    await page.waitForTimeout(1500); // three live updates
+    assert.equal(await field.inputValue(), `${src}/half-typed`, "the live list wiped the typed address");
+    assert.equal(await field.evaluate((el) => el === document.activeElement), true, "focus kept across live updates");
+    for (const scheme of ["light", "dark"]) {
+      await mode(page, scheme);
+      assert.deepEqual(await violations(page), [], `web page with the form open (${scheme})`);
+    }
+    await mode(page, "light");
+
+    // A link that can't be used: said in the row's error line, which describes the field.
+    await field.fill("ftp://example.com/broken.zip");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => document.querySelector(".address-form input[aria-invalid='true']"));
+    const described = await field.evaluate((el) => document.getElementById(el.getAttribute("aria-describedby"))?.textContent);
+    assert.match(described ?? "", /^Only http and https links are supported\./);
+    assert.match(await page.textContent("#announcer"), /broken\.zip: Only http and https/);
+    assert.deepEqual(await violations(page), [], "web page with a refused address");
+
+    // An address the app refuses keeps the form open, with the reason.
+    await field.fill(`${src}/missing/other.zip`);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => /answers HTTP 404/.test(document.getElementById("announcer").textContent));
+    assert.equal(await field.isVisible(), true, "the form stays open after a refusal");
+    assert.equal(await field.getAttribute("aria-invalid"), "true");
+
+    // Esc closes it, with the focus back on the button that opened it.
+    await field.focus();
+    await page.keyboard.press("Escape");
+    assert.equal(await field.isVisible(), false);
+    assert.equal(await opener.evaluate((el) => el === document.activeElement), true, "Esc puts the focus back on New address…");
+
+    await page.setViewportSize({ width: 320, height: 900 });
+    await opener.click();
+    await settle(page);
+    const scroll = await page.evaluate(() => document.scrollingElement.scrollWidth);
+    assert.ok(scroll <= 320, `horizontal scrolling at 320 px with the form open (${scroll} px wide)`);
+    await page.setViewportSize({ width: 1280, height: 900 });
+
+    // A link that works: the form closes, the focus stays in the row, and the result is said.
+    await field.fill(`${src}/fast/broken.zip`);
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => /broken\.zip: Nothing was on disk to compare/.test(document.getElementById("announcer").textContent));
+    assert.equal(await field.isVisible(), false);
+    assert.notEqual(await focused(page), "<body>", "the focus fell to the page");
+    await row.locator(".status", { hasText: "completed" }).waitFor();
+    await page.close();
+  } finally {
+    await app.close();
+    files.closeAllConnections();
+    files.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

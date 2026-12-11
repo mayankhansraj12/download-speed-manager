@@ -141,6 +141,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("an extra network carries part of the file", ExtraNetworkCarriesBytes),
     ("an extra network that drops never fails or parks the download", ExtraNetworkDrops),
     ("an extra network that goes silent is rested", ExtraNetworkGoesSilent),
+    ("an extra network the server refuses is not used", ExtraNetworkRefused),
+    ("an extra network the server stops accepting is checked again, not written off", ExtraNetworkRefusedLater),
     ("the server's connection cap is kept per network", CapPerNetwork),
     ("a download that waits for the network stops its extra networks too", WaitingStopsExtraNetworks),
     ("which networks may be used: the rules", NetworkRules),
@@ -3483,6 +3485,56 @@ static async Task ExtraNetworkGoesSilent()
         Check(Same(body, d.TargetPath!), "content differs");
         Check(LaneOf(d, "A").State == LaneState.Resting, $"the silent network is {LaneOf(d, "A").State}");
         NeverFailed(statuses, "an extra network went silent");
+    }));
+}
+
+static async Task ExtraNetworkRefused()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    // A link signed for one address: every request from another one is refused.
+    using var server = new RangeServer(body) { DelayFor = _ => 20, FaultFor = r => r.Remote == NetA ? RangeServer.Fault.Forbidden : RangeServer.Fault.None };
+    await WithNetworks(() => [Fake("A", NetA), Fake("B", NetB)], () => WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var statuses = Record(d);
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        var a = LaneOf(d, "A");
+        Check(a.State == LaneState.Refused && a.Reason!.Contains("HTTP 403") && a.Bytes == 0, $"{a.State}: {a.Reason}, {a.Bytes} bytes");
+        Check(server.Log.Count(r => r.Remote == NetA) == 1, $"{server.Log.Count(r => r.Remote == NetA)} requests over the refused network");
+        Check(LaneOf(d, "B").State == LaneState.Active && server.BytesFrom(NetB) > 0, "the other network should have been used");
+        NeverFailed(statuses, "a refused network");
+    }));
+}
+
+static async Task ExtraNetworkRefusedLater()
+{
+    var body = RandomNumberGenerator.GetBytes(32 * MB);
+    var expired = false; // a redirect target whose signature ran out refuses ranges; the download's own address still answers
+    using var server = new RangeServer(body)
+    {
+        DelayFor = _ => 60,
+        FaultFor = r => expired && r.Remote == NetA && r.End - r.Start + 1 > 16 * KB ? RangeServer.Fault.Forbidden : RangeServer.Fault.None,
+    };
+    await WithNetworks(() => [Fake("A", NetA)], () => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        d.LaneRestMs = 300;
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => server.BytesFrom(NetA) >= 1 * MB, "the extra network's first megabyte");
+        expired = true;
+        d.OnWake(); // every connection is replaced: the network's new requests meet the refusal
+        await WaitUntil(() => LaneOf(d, "A").State == LaneState.Resting, "the network to be rested", seconds: 5);
+        Check(LaneOf(d, "A").Reason == "the server stopped accepting it (HTTP 403)", LaneOf(d, "A").Reason);
+        var before = LaneOf(d, "A").Bytes;
+        expired = false;
+        await WaitUntil(() => LaneOf(d, "A").State == LaneState.Active && LaneOf(d, "A").Bytes > before, "the network to be used again", seconds: 5);
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        NeverFailed(statuses, "a network that was refused for a while");
     }));
 }
 

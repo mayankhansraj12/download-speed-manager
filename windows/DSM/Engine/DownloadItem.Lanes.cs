@@ -273,6 +273,7 @@ public sealed partial class DownloadItem
                 lane.Validator = ifRange;
                 lane.Limit = lane.Cap;
                 lane.Failures = 0;
+                lane.BytesAtJoin = lane.Bytes;
                 lane.Reason = null;
                 lane.State = LaneState.Active;
             }
@@ -326,7 +327,14 @@ public sealed partial class DownloadItem
             if (stalled && wrote) return false; // went quiet after delivering: a new connection, as on the own route
             lane.Failures = wrote ? 1 : lane.Failures + 1;
             var refused = ex is RangeReplyError or HttpStatusError { Retryable: false };
-            if (refused)
+            if (ex is HttpStatusError gone && refused && lane.Bytes > lane.BytesAtJoin)
+            {
+                // It delivered, and is refused now: its redirect target may have run out. The next check asks the
+                // download's own address again; a network refused straight after a check is not checked a third time.
+                close = LaneState.Resting;
+                reason = $"the server stopped accepting it (HTTP {gone.Status})";
+            }
+            else if (refused)
             {
                 close = LaneState.Refused;
                 reason = ex is HttpStatusError status ? $"the server refuses this download over it (HTTP {status.Status})"

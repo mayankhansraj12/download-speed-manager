@@ -10,7 +10,7 @@ import { ADDRESS_CHANGED, Download, FILE_CHANGED, NO_RESUME, WEB_PAGE_INSTEAD, s
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
 import {
-  DECOYS, HttpError, PROGRAMS, RangeReplyError, checkRange, compareValidators, fileNameFrom, fitName, isNoRoute, isTransport,
+  DECOYS, HttpError, PROGRAMS, RangeReplyError, USER_AGENT, checkRange, compareValidators, fileNameFrom, fitName, isNoRoute, isTransport,
   nameRisk, sameValidators, sanitizeFileName,
 } from "../src/engine/http-client.js";
 
@@ -1195,6 +1195,112 @@ test("with no validators in common, more of the part is compared", async (t) => 
     });
   } finally {
     for (const server of [a, b, c]) await server.close();
+  }
+});
+
+test("a new address gets the session only on the same site, or when a fresh one is given", async () => {
+  const body = randomBytes(8 * MB);
+  let expired = false;
+  const a = await serve(body, { delayFor: () => 25, accepts: (req) => !(expired && query(req, "sig") === "old") });
+  const b = await serve(body);
+  const c = await serve(body);
+  const sent = (server, from) =>
+    server.stats.log.slice(from).map((r) => ({
+      cookie: r.headers.cookie, authorization: r.headers.authorization, referer: r.headers.referer, ua: r.headers["user-agent"],
+    }));
+  try {
+    await withTemp(async (dir) => {
+      const headers = { cookie: "session=A", authorization: "Bearer A", referer: "https://a.example/page", "user-agent": "Browser/1.0" };
+      const d = await expiredDownload(dir, a, () => {
+        expired = true;
+      }, { headers, path: "/file?sig=old" });
+      const full = { cookie: "session=A", authorization: "Bearer A", referer: "https://a.example/page", ua: "Browser/1.0" };
+
+      // The same site: everything is kept.
+      let from = a.stats.log.length;
+      await d.rebind({ url: `${a.base}/file?sig=new` });
+      assert.ok(sent(a, from).length > 1);
+      for (const got of sent(a, from)) assert.deepEqual(got, full, "same origin");
+      assert.deepEqual(d.headers, headers);
+
+      // Another site: no cookie and no Authorization; the referer and the user agent stay.
+      await d.rebind({ url: `${b.base}/file` });
+      assert.ok(sent(b, 0).length > 1);
+      for (const got of sent(b, 0)) assert.deepEqual(got, { ...full, cookie: undefined, authorization: undefined }, "another origin");
+      assert.deepEqual(d.headers, { referer: "https://a.example/page", "user-agent": "Browser/1.0" });
+
+      // A fresh capture replaces everything.
+      await d.rebind({ url: `${c.base}/file`, headers: { Cookie: "session=C" } });
+      for (const got of sent(c, 0)) assert.deepEqual(got, { cookie: "session=C", authorization: undefined, referer: undefined, ua: USER_AGENT });
+      assert.deepEqual(d.headers, { cookie: "session=C" });
+      assert.equal(d.firstAddress, `${a.base}/file`, "the first address is remembered, without its query");
+
+      from = c.stats.log.length;
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.ok(sent(c, from).every((got) => got.cookie === "session=C"), "the transfer uses the fresh session");
+    });
+  } finally {
+    for (const server of [a, b, c]) await server.close();
+  }
+});
+
+test("a check of a new address gives way to a start, a cancel and a restart", async () => {
+  const body = randomBytes(8 * MB);
+  let expired = false;
+  let held = null; // while set, B holds every sample until it resolves
+  const a = await serve(body, { delayFor: () => 25, accepts: () => !expired });
+  const b = await serve(body, { holdFor: (r) => (r.probe ? null : held) });
+  try {
+    await withTemp(async (dir) => {
+      const d = await expiredDownload(dir, a, () => {
+        expired = true;
+      });
+      /** A check of B's `round`, stopped at its first sample while `meanwhile` runs. Resolves with how the check ended. */
+      const during = async (round, meanwhile) => {
+        let release;
+        held = new Promise((resolve) => (release = resolve));
+        const from = b.stats.log.length;
+        const checking = d.rebind({ url: `${b.base}/file?round=${round}` }).then((check) => ({ check }), (err) => ({ err }));
+        await waitFor(() => b.stats.log.slice(from).some((r) => !r.probe), `the first sample of ${round}`);
+        await meanwhile();
+        release();
+        held = null;
+        return checking;
+      };
+
+      const url = d.url;
+      const started = await during("start", () => d.start()); // fails at once: A answers 403
+      assert.equal(started.err?.reason, "busy", "a start during the check");
+      assert.equal(d.url, url);
+
+      let second;
+      const first = await during("again", async () => {
+        second = await d.rebind({ url: `${b.base}/file?round=other` }).then(() => null, (err) => err);
+      });
+      assert.equal(second?.reason, "busy", "a second check of the same download is refused at once");
+      assert.ok(first.check?.progress, `the first check went on: ${first.err?.message}`);
+      assert.equal(d.url, `${b.base}/file?round=again`);
+
+      const restarted = await during("restart", () => d.startOver());
+      assert.equal(restarted.err?.reason, "busy", "a restart during the check");
+      assert.equal(d.url, `${b.base}/file?round=again`);
+
+      const cancelled = await during("cancel", () => d.cancel());
+      assert.equal(cancelled.err?.reason, "busy", "a cancel during the check");
+      assert.equal(d.url, `${b.base}/file?round=again`);
+      assert.deepEqual(await readdir(dir), [], "the cancel removed the part");
+
+      // Nothing on disk: any address that answers is taken, without a comparison.
+      const check = await d.rebind({ url: `${b.base}/file` });
+      assert.deepEqual([check.progress, check.samples], [false, 0]);
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+    });
+  } finally {
+    await a.close();
+    await b.close();
   }
 });
 

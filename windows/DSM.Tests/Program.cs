@@ -190,6 +190,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a download made in two runs is checked as it is on disk", VerifyResumed),
     ("a finished file is hashed and checked when asked", VerifyLater),
     ("one connection hashes the file as it writes it", VerifySingleConnection),
+    ("checksums are saved with the list and read back", ChecksumsInTheList),
+    ("a download being checked gives up its place, and one file is read at a time", VerifyingFreesItsPlace),
+    ("checking a finished file again doesn't set off the action after the downloads", CheckIsNotAnEnd),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5916,6 +5919,103 @@ static async Task VerifySingleConnection()
         });
     }
     finally { FileHasher.AfterBlock = null; }
+}
+
+static async Task ChecksumsInTheList()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    await WithDataDir(async dir =>
+    {
+        var settings = new AppSettings { DownloadFolder = dir, SortByCategory = false, MaxConcurrent = 1, DefaultConnections = 2 };
+        var queue = new DownloadQueue(settings);
+        try
+        {
+            queue.Add(new AddRequest(server.BaseUrl + "/file", Checksum: "sha256:abc"));
+            throw new Exception("a checksum that can't be read was accepted");
+        }
+        catch (ArgumentException ex) { Check(ex.Message.Contains("this has 3"), ex.Message); }
+        Check(queue.Items.Count == 0, "nothing was added");
+
+        var good = queue.Add(new AddRequest(server.BaseUrl + "/file", "good.bin", Checksum: $"{Sha(body)} *good.bin"));
+        var bad = queue.Add(new AddRequest(server.BaseUrl + "/file", "bad.bin", Checksum: "SHA256: " + Sha("another file"u8)));
+        await WaitUntil(() => good.Status == DownloadStatus.Completed && bad.Status == DownloadStatus.Completed, "both downloads");
+        Check(good.Verify == VerifyState.Verified && bad.Verify == VerifyState.Mismatch, $"{good.Verify}, {bad.Verify}");
+        await queue.ShutdownAsync();
+
+        // A later version's words in the list must not make this version lose the list.
+        var path = Path.Combine(AppPaths.DataDir, "downloads.json");
+        var text = File.ReadAllText(path);
+        Check(text.Contains("\"verify\": \"Verified\"") && text.Contains("\"verify\": \"Mismatch\"") && text.Contains("\"checksumFrom\": \"You\""), "what the list holds: " + text);
+        File.WriteAllText(path, text.Replace("\"verify\": \"Mismatch\"", "\"verify\": \"SomethingNew\"").Replace("\"checksumFrom\": \"You\"", "\"checksumFrom\": \"AnOracle\""));
+        var again = new DownloadQueue(settings);
+        again.Load();
+        Check(again.Items.Count == 2, "the list was read");
+        var (good2, bad2) = (again.Items.First(i => i.DisplayName == "good.bin"), again.Items.First(i => i.DisplayName == "bad.bin"));
+        Check(good2.Verify == VerifyState.Verified && good2.Sha256 == Sha(body) && good2.HashIsCurrent(), $"after a restart: {good2.Verify}");
+        Check(bad2.Verify == VerifyState.Mismatch && bad2.ExpectedFrom == ChecksumFrom.File,
+            $"a result this version doesn't know is worked out again from what is saved; a source it doesn't know is the least trusted: {bad2.Verify}, {bad2.ExpectedFrom}");
+        await again.ShutdownAsync();
+    });
+}
+
+static async Task VerifyingFreesItsPlace()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    using var server = new RangeServer(body);
+    var release = new ManualResetEventSlim();
+    int inside = 0, most = 0;
+    FileHasher.AfterBlock = (_, at) =>
+    {
+        if (at != MB) return; // the first block of each pass
+        var now = Interlocked.Increment(ref inside);
+        if (now > Volatile.Read(ref most)) Volatile.Write(ref most, now);
+        release.Wait(TimeSpan.FromSeconds(20));
+        Interlocked.Decrement(ref inside);
+    };
+    try
+    {
+        await WithDataDir(async dir =>
+        {
+            var queue = new DownloadQueue(new AppSettings { DownloadFolder = dir, SortByCategory = false, MaxConcurrent = 1, DefaultConnections = 2 });
+            var first = queue.Add(new AddRequest(server.BaseUrl + "/file", "one.bin", Checksum: Sha(body)));
+            var second = queue.Add(new AddRequest(server.BaseUrl + "/file", "two.bin", Checksum: Sha(body)));
+            var third = queue.Add(new AddRequest(server.BaseUrl + "/file", "three.bin"));
+            await WaitUntil(() => first.Verifying && Volatile.Read(ref inside) == 1, "the first download being checked");
+            await WaitUntil(() => second.Verifying && third.Status == DownloadStatus.Completed, "the next downloads, started while the first is checked");
+            Check(first.Status == DownloadStatus.Downloading && second.Status == DownloadStatus.Downloading, "both wait for their check");
+            Check(Volatile.Read(ref most) == 1, "one file is read at a time");
+            release.Set();
+            await WaitUntil(() => first.Status == DownloadStatus.Completed && second.Status == DownloadStatus.Completed, "both checks");
+            Check(first.Verify == VerifyState.Verified && second.Verify == VerifyState.Verified && Volatile.Read(ref most) == 1, $"{first.Verify}, {second.Verify}, {most} at once");
+            await queue.ShutdownAsync();
+        });
+    }
+    finally
+    {
+        release.Set();
+        FileHasher.AfterBlock = null;
+    }
+}
+
+static async Task CheckIsNotAnEnd()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+    using var server = new RangeServer(body);
+    await WithScheduler(new(), At(14, 12), async (queue, scheduler, _, _, _) =>
+    {
+        var due = new List<string>();
+        scheduler.ActionDue += (action, _) => { lock (due) due.Add(action.ToString()); };
+        var d = queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: "checked.bin", Checksum: Sha(body)));
+        await WaitUntil(() => d.Status == DownloadStatus.Completed && !d.IsRunning, "the download");
+        await Ticks(scheduler);
+        scheduler.Armed = WhenDone.ShutDown;
+        Check(await d.CheckNowAsync() == VerifyState.Verified, "checked again by hand");
+        d.Expect(null);
+        await Ticks(scheduler);
+        lock (due) Check(due.Count == 0, "a finished file checked again is not a download that ended: " + string.Join(", ", due));
+        scheduler.Armed = WhenDone.Nothing;
+    });
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

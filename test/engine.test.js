@@ -38,11 +38,12 @@ const waitFor = async (condition, what, ms = 15_000) => {
  * `disposition` is the Content-Disposition sent with every file reply, and `accepts(req)` returning
  * false answers 403 to that request, probes included. `setDown(true)` resets every connection, and every new
  * one while it stays down, as a network that went away; `setPortal(true)` answers every request with a small
- * web page, as a sign-in page does.
+ * web page, as a sign-in page does. `location()` is where /redirect points: a path, or a whole address on another
+ * server. Each entry of `stats.log` keeps the request's headers.
  */
 async function serve(
   body,
-  { delayFor = () => 0, stallFor = () => false, faultFor = () => "none", disposition = 'attachment; filename="test file.bin"', accepts = () => true } = {},
+  { delayFor = () => 0, stallFor = () => false, faultFor = () => "none", disposition = 'attachment; filename="test file.bin"', accepts = () => true, location = () => "/file" } = {},
 ) {
   const stats = { open: 0, maxOpen: 0, bytes: 0, requests: 0, faults: 0, accepted: 0, log: [] };
   let replacement = null;
@@ -62,6 +63,7 @@ async function serve(
       end: range && range[2] ? Number(range[2]) : null,
       probe: !!range && range[1] === "0" && range[2] === "0",
       ifRange,
+      headers: req.headers,
     };
     stats.log.push(request);
     if (!accepts(req)) {
@@ -69,7 +71,7 @@ async function serve(
       return res.end();
     }
     if (req.url === "/redirect") {
-      res.writeHead(302, { location: "/file" });
+      res.writeHead(302, { location: location() });
       return res.end();
     }
     if (portal) {
@@ -226,6 +228,70 @@ test("follows redirects and avoids overwriting existing files", async () => {
       assert.deepEqual([first.status, second.status], ["completed", "completed"]);
       assert.deepEqual((await readdir(dir)).sort(), ["test file (1).bin", "test file.bin"]);
       assert.equal(sha(await readFile(second.targetPath)), sha(body));
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("credentials never reach a host the download was not added for", async () => {
+  const body = randomBytes(8 * MB);
+  // B is another origin: another port is another site, as far as cookies and Authorization go.
+  const b = await serve(body, { delayFor: () => 2 });
+  const a = await serve(body, { location: () => `${b.base}/file` });
+  try {
+    await withTemp(async (dir) => {
+      const headers = { cookie: "session=SECRET", authorization: "Bearer SECRET", referer: "https://example.com/page" };
+      const d = new Download({ url: `${a.base}/redirect`, dir, connections: 4, headers });
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+      assert.ok(a.stats.log.length >= 1, "the download's own address was asked");
+      for (const r of a.stats.log) {
+        assert.equal(r.headers.cookie, "session=SECRET", `request ${r.number} to A`);
+        assert.equal(r.headers.authorization, "Bearer SECRET", `request ${r.number} to A`);
+      }
+      assert.ok(b.stats.log.length > 2, "the redirect target was asked for ranges");
+      for (const r of b.stats.log) {
+        assert.equal(r.headers.cookie, undefined, `request ${r.number} to B carried the cookie`);
+        assert.equal(r.headers.authorization, undefined, `request ${r.number} to B carried Authorization`);
+        assert.equal(r.headers.referer, "https://example.com/page", `request ${r.number} to B`);
+      }
+    });
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
+
+test("a redirect within the same site keeps the sign-in on every request", async () => {
+  const body = randomBytes(8 * MB);
+  const srv = await serve(body, { delayFor: () => 2, accepts: (req) => req.headers.cookie === "session=SECRET" && req.headers.authorization === "Bearer SECRET" });
+  try {
+    await withTemp(async (dir) => {
+      const headers = { cookie: "session=SECRET", authorization: "Bearer SECRET" };
+      const d = new Download({ url: `${srv.base}/redirect`, dir, connections: 4, headers });
+      await d.start();
+      assert.equal(d.status, "completed", `the server wanted the sign-in: ${d.error}`);
+      assert.equal(sha(await readFile(d.targetPath)), sha(body));
+      assert.ok(srv.stats.log.filter((r) => r.path === "/file").length > 2, "ranges were asked of the target");
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a redirect to an address that can't be read fails the download, not the process", async () => {
+  const srv = await serve(randomBytes(1024), { location: () => "http://[bad" });
+  try {
+    await withTemp(async (dir) => {
+      const d = new Download({ url: `${srv.base}/redirect`, dir, ...TUNED });
+      const started = Date.now();
+      await d.start();
+      assert.equal(d.status, "error");
+      assert.match(d.error, /redirect/i);
+      assert.ok(Date.now() - started < 5000, "not retried as a network fault");
+      assert.equal(srv.stats.requests, 1, "a bad redirect is not asked again");
     });
   } finally {
     await srv.close();

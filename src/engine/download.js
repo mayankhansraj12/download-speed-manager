@@ -470,7 +470,8 @@ export class Download extends EventEmitter {
     if (this.validator) headers["if-range"] = this.validator;
     let res;
     try {
-      res = await request(this.finalUrl ?? this.url, { headers, signal });
+      // The redirect target is asked directly: the sign-in stays with the site the download was added for.
+      res = await request(this.finalUrl ?? this.url, { headers, signal, credentialOrigin: new URL(this.url).origin });
     } catch (err) {
       seg.attempt = null;
       throw err;

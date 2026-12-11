@@ -43,6 +43,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("multi-connection download is byte-identical and cleans up", MultiConnection),
     ("falls back to one connection without range support", NoRanges),
     ("follows redirects and never overwrites existing files", RedirectsAndUniqueNames),
+    ("credentials never reach a host the download was not added for", CredentialsStayHome),
+    ("a redirect within the same site keeps the sign-in on every request", CredentialsSameSite),
     ("fast connections take over a slow segment", SlowSegmentTakeover),
     ("a connection that goes silent is recycled", StalledConnection),
     ("pause and resume continue from the saved segments", PauseAndResume),
@@ -197,6 +199,57 @@ static async Task RedirectsAndUniqueNames()
         Check(Same(body, second.TargetPath!), "content differs");
     });
 }
+
+static async Task CredentialsStayHome()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    // B is another site: another port is another authority, as far as cookies and Authorization go.
+    using var b = new RangeServer(body) { DelayFor = _ => 2 };
+    using var a = new RangeServer(body) { Location = () => b.BaseUrl + "/file" };
+    await WithTemp(async dir =>
+    {
+        var d = new DownloadItem(new DownloadRecord
+        {
+            Url = a.BaseUrl + "/redirect", Folder = dir, Connections = 4,
+            Headers = new() { ["cookie"] = "session=SECRET", ["authorization"] = "Bearer SECRET", ["referer"] = "https://example.com/page" },
+        });
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(a.Log.Count >= 1 && a.Log.All(r => HasHeader(r, "Cookie: session=SECRET") && HasHeader(r, "Authorization: Bearer SECRET")),
+            "every request to the download's own site carries its sign-in");
+        Check(b.Log.Count > 2, $"the redirect target was asked for ranges: {b.Log.Count} requests");
+        var leaked = b.Log.Count(r => HasHeader(r, "Cookie:") || HasHeader(r, "Authorization:"));
+        Check(leaked == 0, $"{leaked} of {b.Log.Count} requests to the redirect target carried the sign-in");
+        Check(b.Log.All(r => HasHeader(r, "Referer: https://example.com/page")), "the referrer still goes to the target");
+    });
+}
+
+static async Task CredentialsSameSite()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body)
+    {
+        DelayFor = _ => 2,
+        Accepts = head => head.Contains("\r\nCookie: session=SECRET\r\n", StringComparison.OrdinalIgnoreCase)
+            && head.Contains("\r\nAuthorization: Bearer SECRET\r\n", StringComparison.OrdinalIgnoreCase),
+    };
+    await WithTemp(async dir =>
+    {
+        var d = new DownloadItem(new DownloadRecord
+        {
+            Url = server.BaseUrl + "/redirect", Folder = dir, Connections = 4,
+            Headers = new() { ["cookie"] = "session=SECRET", ["authorization"] = "Bearer SECRET" },
+        });
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, "the server wanted the sign-in: " + d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.Log.Count(r => r.Path == "/file") > 2, "ranges were asked of the target");
+    });
+}
+
+static bool HasHeader(RangeServer.Request request, string line) =>
+    request.Head.Contains("\r\n" + line, StringComparison.OrdinalIgnoreCase);
 
 static async Task SlowSegmentTakeover()
 {

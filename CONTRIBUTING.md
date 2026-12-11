@@ -69,6 +69,9 @@ Guidelines:
 - A copy started with `DSM_DATA_DIR` never sleeps, hibernates or shuts down the PC and arms no wake timer.
   The test runner replaces those calls with `PowerActions.Apply` and `WakeTimer.Apply` before the first test;
   never call `PowerActions.Do` in a test without a hook of its own.
+- Tests never touch the clipboard or open a dialog that waits: use `Shell.ClipboardOverride`, `CopyOverride`
+  and `ConfirmOverride`. No test download searches for checksum files unless it runs inside `WithLookup`.
+- A new value in the saved list is saved as text and read leniently, never as an enum (see `LoadCheck`).
 
 ## Accessibility
 

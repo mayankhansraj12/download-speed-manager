@@ -480,7 +480,7 @@ public sealed partial class DownloadItem
                     if (now - seg.ActiveSince >= 1500)
                     {
                         seg.Speed = seg.Speed is double previous ? previous * 0.5 + segInstant * 0.5 : segInstant;
-                        if (seg.Lane is null) measured.Add(seg.Speed.Value); // an extra network keeps its own figure
+                        if (seg.Lane is null) measured.Add(seg.Speed.Value); // an extra network keeps its own figure (TickLanes)
                     }
                     var quiet = now - Math.Max(Math.Max(seg.LastDataAt, seg.LastReadAt), seg.AttemptStart);
                     var othersCanHelp = flowing || ActiveOn(null) < _limit;
@@ -510,6 +510,7 @@ public sealed partial class DownloadItem
                     _limit++; // probe whether the server accepts one more connection now
                     _lastCappedAt = now;
                 }
+                if (_join is not null) TickLanes(now, seconds); // only while the segmented transfer runs
                 // Every socket went silent while Windows says there is no network: wait for it instead of DeadMs.
                 var heard = _lastProgressAt;
                 foreach (var seg in _active) heard = Math.Max(heard, seg.LastReadAt);

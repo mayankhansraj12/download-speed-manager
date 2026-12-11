@@ -378,4 +378,30 @@ public sealed partial class DownloadItem
         lane.Failures = 0;
         if (lane.Link.Metered) Interlocked.Add(ref _meteredBytes, bytes);
     }
+
+    /// <summary>Once a second, inside <see cref="Tick"/> and its lock: each lane's speeds and its limit after a 429.</summary>
+    private void TickLanes(long now, double seconds)
+    {
+        foreach (var lane in _lanes)
+        {
+            if (lane.State != LaneState.Active) continue;
+            var instant = lane.WindowBytes / seconds;
+            lane.WindowBytes = 0;
+            lane.Speed = lane.Speed > 0 ? lane.Speed * 0.7 + instant * 0.3 : instant;
+            var measured = new List<double>();
+            foreach (var seg in _active)
+                if (ReferenceEquals(seg.Lane, lane) && seg.Speed is double speed) measured.Add(speed);
+            if (measured.Count >= 1)
+            {
+                measured.Sort();
+                var median = measured[measured.Count / 2];
+                lane.ConnSpeed = lane.ConnSpeed > 0 ? lane.ConnSpeed * 0.8 + median * 0.2 : median;
+            }
+            if (lane.Limit < lane.Cap && now - lane.LastCappedAt > RecoverMs)
+            {
+                lane.Limit++; // does the server take one more connection from this address now?
+                lane.LastCappedAt = now;
+            }
+        }
+    }
 }

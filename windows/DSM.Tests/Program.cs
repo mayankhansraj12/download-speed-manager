@@ -178,6 +178,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the schedule shows in the status bar and the menus", ScheduleShown),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
+    ("checksums are read the way they are copied, from lists and from headers", ChecksumReading),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5415,6 +5416,48 @@ static Task ScheduleShown() => OnUi(async (shell, queue, _) =>
         Announcer.Heard = heard;
     }
 }, SampleList());
+
+// ---- Checksums (1.8.0) --------------------------------------------------------------------------
+
+static string Sha(ReadOnlySpan<byte> body) => Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
+
+static Task ChecksumReading()
+{
+    var sha = Sha("test"u8);
+    var want = new Checksum("sha256", sha);
+    const string base64 = "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=";
+    static Checksum? Read(string text) => Checksums.Parse(text, out _);
+    static string? Why(string text)
+    {
+        Checksums.Parse(text, out var problem);
+        return problem;
+    }
+    Check(sha == "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "the test's own value");
+    foreach (var text in new[]
+    {
+        sha, sha.ToUpperInvariant(), $"  {sha}\r\n", $"sha256:{sha}", $"SHA-256={sha}", $"SHA256: {sha}", $"sha2-256:{sha}", $"`{sha}`",
+        $"{sha}  tool.zip", $"{sha} *tool.zip", $"SHA256 (tool.zip) = {sha}",
+        string.Join(' ', Enumerable.Range(0, 32).Select(i => sha.Substring(i * 2, 2))),
+        string.Join(':', Enumerable.Range(0, 32).Select(i => sha.Substring(i * 2, 2).ToUpperInvariant())),
+        $"sha256-{base64}", $"sha-256=:{base64}:", $"SHA-256={base64}",
+        $"SHA256 hash of tool.zip:\r\n{sha}\r\nCertUtil: -hashfile command completed successfully.",
+    }) Check(Read(text) == want, $"not read: {text}");
+    var md5 = Convert.ToHexString(MD5.HashData("test"u8)).ToLowerInvariant();
+    Check(Read(md5) is { Algorithm: "md5", Legacy: true } && Read($"MD5 (x.iso) = {md5}") is { Algorithm: "md5" }, "MD5 by its length and by its name");
+    Check(Read(new string('a', 40)) is { Algorithm: "sha1", Legacy: true, Label: "SHA-1" }, "SHA-1 by its length");
+    Check(Read(new string('b', 96)) is { Algorithm: "sha384" } && Read(new string('c', 128)) is { Algorithm: "sha512", Legacy: false }, "SHA-384 and SHA-512 by their length");
+    Check(Read($"SHA={Convert.ToBase64String(SHA1.HashData("test"u8))}") is { Algorithm: "sha1" }, "SHA means SHA-1 in a Digest header");
+    Check(Read("") is null && Why("") is null && Why("   ") is null, "nothing typed is no problem");
+    Check(Read("hello") is null && Why("hello")!.Contains("isn't a checksum"), Why("hello"));
+    Check(Why(sha[..63])!.Contains("this has 63"), Why(sha[..63]));
+    Check(Why($"md5:{sha}")!.Contains("MD5 checksums have 32"), Why($"md5:{sha}"));
+    Check(Why($"sha3-256:{sha}")!.Contains("can't check sha3-256"), Why($"sha3-256:{sha}"));
+    Check(Why("https://example.com/files/tool.zip")!.Contains("isn't a checksum"), Why("https://example.com/files/tool.zip"));
+    Check(Why($"{sha}\n{Sha("other"u8)}")!.Contains("more than one"), "two different checksums");
+    Check(Read($"{sha}\n{sha}") == want, "the same checksum twice is one");
+    Check(Checksums.FromSaved(want.ToString()) == want && Checksums.FromSaved("sha256:XYZ") is null && Checksums.FromSaved("crc32:00000000") is null, "the saved form");
+    return Task.CompletedTask;
+}
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

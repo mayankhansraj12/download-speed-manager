@@ -35,7 +35,7 @@ const formatEta = (seconds) =>
 // forge or hide output lines.
 const printable = (text) =>
   String(text ?? "")
-    .replace(/[\r\n]+/g, " ")
+    .replace(/\n|\r/g, "")
     .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "");
 
 const SIDECAR = ".part.dsm";

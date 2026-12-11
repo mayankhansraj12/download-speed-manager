@@ -9,6 +9,25 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-11
+
+### Fixed
+
+- The browser extension updates itself within about a minute of an app update, and at once when you open
+  its menu. It used to take up to 30 minutes. **Check for updates** in the extension's menu now checks the
+  extension too.
+- After an app update while the browser was closed, the browser could keep running the old extension in
+  the background. The extension now notices this and reloads itself. **If your browser was closed during
+  this update, open the extension's menu once** to finish it.
+- An extension added from a folder the app doesn't update now says so in its menu and shows **!** on its
+  icon. **Options → Browser** says when a browser's extension is behind the app.
+
+### Security
+
+- Sign-in cookies and login headers are no longer sent to another site when a download redirects there. Both
+  engines kept sending them on every connection after the first.
+- The Node.js engine no longer stops when a server sends a broken redirect; the download fails instead.
+
 ## [1.5.0] - 2026-12-11
 
 ### Added

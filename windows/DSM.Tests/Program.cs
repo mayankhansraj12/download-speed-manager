@@ -126,6 +126,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
+    ("Properties shows what a download knows, with every field in reach of Tab", PropertiesWindow),
+    ("Properties never shows a cookie", PropertiesKeepsSecrets),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
@@ -2674,6 +2676,52 @@ static Task RefreshWindowOffer() => OnUi((shell, queue, _) =>
     return Task.CompletedTask;
 }, SampleList());
 
+static Task PropertiesWindow() => OnUi((shell, queue, _) =>
+{
+    var paused = queue.Find("a2")!;
+    var properties = new PropertiesForm(shell, paused);
+    ShowOffScreen(properties);
+    var fields = AllControls(properties).OfType<TextBox>().Where(f => f.Visible).ToList();
+    Console.WriteLine("      Properties: " + string.Join(" | ", fields.Select(f => $"{f.AccessibilityObject.Name}: {f.Text}")));
+    Check(fields.Count >= 12 && fields.All(f => f.ReadOnly && f.TabStop && !string.IsNullOrWhiteSpace(f.AccessibilityObject.Name)), "a field without a name, or one that can be typed in");
+    string Value(string caption) => fields.Single(f => f.AccessibilityObject.Name == caption).Text;
+    Check(Value("Address") == paused.Url && Value("File name") == "holiday.mp4" && Value("Status") == "Paused" && Value("Sign-in") == "None", "the fields say what the download knows");
+    Check(Value("Size").StartsWith("1000 MB (1,048,576,000 bytes)", StringComparison.Ordinal) || Value("Size").Contains("bytes"), Value("Size"));
+    Check(!fields.Any(f => f.AccessibilityObject.Name is "Finished" or "Address refreshed" or "First address" or "Page"), "a row with nothing to say is shown");
+    var stops = TabStops(properties);
+    Console.WriteLine("      Properties, Tab: " + string.Join(" > ", stops));
+    Check(stops.Take(fields.Count).SequenceEqual(fields.Select(f => f.AccessibilityObject.Name!)), "Tab goes through the fields top to bottom");
+    Check(stops.Skip(fields.Count).SequenceEqual(["Refresh address…", "Copy address", "Open folder", "Show progress", "Close"]), "then the buttons, left to right");
+    properties.Close();
+
+    return Task.CompletedTask;
+}, SampleList());
+
+static Task PropertiesKeepsSecrets() => OnUi((shell, queue, _) =>
+{
+    var d = queue.Find("p1")!;
+    var properties = new PropertiesForm(shell, d);
+    ShowOffScreen(properties);
+    var fields = AllControls(properties).OfType<TextBox>().Where(f => f.Visible).ToList();
+    string Value(string caption) => fields.Single(f => f.AccessibilityObject.Name == caption).Text;
+    Check(Value("Sign-in") == "Saved with this download, encrypted for your Windows account", Value("Sign-in"));
+    Check(!AllControls(properties).Any(c => c.Text.Contains("SECRET", StringComparison.Ordinal)), "a control shows the cookie");
+    Check(Value("First address") == "http://cdn.example.com/f/movie.mkv" && !Value("First address").Contains('?'), Value("First address"));
+    Check(Value("Page") == "https://example.com/watch/42", Value("Page"));
+    Check(Value("Status").Contains("HTTP 403 from cdn.example.com", StringComparison.Ordinal)
+        && Value("Status").Contains("The link may have expired", StringComparison.Ordinal), Value("Status"));
+    Check(Value("Address refreshed").Length > 0, "the refresh date is shown");
+    properties.Close();
+    return Task.CompletedTask;
+}, new DownloadRecord
+{
+    Id = "p1", Url = "http://cdn7.example.com/f/movie.mkv?sig=NEW", FileName = "movie.mkv", Folder = @"C:\Downloads", Status = DownloadStatus.Error,
+    Size = 8 * MB, Received = 2 * MB, Resumable = true, Error = "HTTP 403 from cdn.example.com", LinkExpired = true,
+    FirstAddress = "http://cdn.example.com/f/movie.mkv", RefreshedAt = new DateTime(2026, 12, 11, 6, 0, 0),
+    Headers = new() { ["cookie"] = "session=SECRET", ["referer"] = "https://example.com/watch/42" },
+    CreatedAt = new DateTime(2026, 12, 11, 5, 0, 0),
+});
+
 // ---- 1.6.0: a new address for a download ------------------------------------------------------------
 
 /// <summary>8 MiB at 4 connections, paused with at least 2 MiB on disk.</summary>
@@ -3228,7 +3276,7 @@ static List<Form> AppWindows(Shell shell, DownloadQueue queue)
         shell.MainWindow, new ProgressForm(shell, paused), new ProgressForm(shell, queue.Find("a3")!), new ProgressForm(shell, done),
         new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon),
         new CompletedForm(shell, done), new CompletedForm(shell, queue.Find("a4")!),
-        new RefreshAddressForm(shell, paused),
+        new PropertiesForm(shell, paused), new PropertiesForm(shell, done), new RefreshAddressForm(shell, paused),
     };
     windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
     return windows;
@@ -3346,6 +3394,11 @@ static Task AmpersandNames()
         var title = AllControls(completed).OfType<Label>().Single(l => l.Text == "R&D notes.iso");
         Check(!title.UseMnemonic && title.AccessibilityObject.Name == "R&D notes.iso", $"completion heading: '{title.AccessibilityObject.Name}'");
         completed.Close();
+
+        var properties = new PropertiesForm(shell, queue.Find("a2")!);
+        ShowOffScreen(properties);
+        Check(properties.AccessibilityObject.Name?.Contains("R&D report.pdf", StringComparison.Ordinal) == true, $"properties window: '{properties.AccessibilityObject.Name}'");
+        properties.Close();
         return Task.CompletedTask;
     }, records);
 }

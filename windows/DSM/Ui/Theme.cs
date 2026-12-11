@@ -179,6 +179,10 @@ internal static partial class Theme
                 case Button button:
                     StyleButton(button);
                     break;
+                case TextBox { ReadOnly: true, BorderStyle: BorderStyle.None } field:
+                    field.BackColor = Window; // a value, not an input: no frame, the window's own colours
+                    field.ForeColor = Text;
+                    break;
                 case TextBox textBox when IsDark:
                     textBox.BorderStyle = BorderStyle.FixedSingle; // the 3D border stays bright in dark mode
                     textBox.BackColor = Input;

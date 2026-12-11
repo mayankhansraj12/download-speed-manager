@@ -437,6 +437,26 @@ internal sealed class Shell : ApplicationContext
         return result;
     }
 
+    private readonly Dictionary<string, PropertiesForm> _properties = [];
+
+    /// <summary>Open, or bring forward, a download's Properties window.</summary>
+    public PropertiesForm ShowProperties(DownloadItem item)
+    {
+        if (!_properties.TryGetValue(item.Id, out var form) || form.IsDisposed)
+        {
+            var created = new PropertiesForm(this, item);
+            created.FormClosed += (_, _) =>
+            {
+                if (_properties.TryGetValue(item.Id, out var current) && current == created) _properties.Remove(item.Id);
+            };
+            _properties[item.Id] = form = created;
+        }
+        form.Show();
+        if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal;
+        form.Activate();
+        return form;
+    }
+
     /// <summary>A download handed over while a Refresh address window waits: when it fits that download it goes to the
     /// window instead of becoming a new download. The window's user still has to press Continue.</summary>
     internal bool OfferToRefresh(AddRequest request)
@@ -461,10 +481,11 @@ internal sealed class Shell : ApplicationContext
         if (_progress.Remove(item.Id, out var form)) form.Close();
     }
 
-    /// <summary>Close every window of a download that is being deleted: its progress and Refresh address.</summary>
+    /// <summary>Close every window of a download that is being deleted: its progress, Properties and Refresh address.</summary>
     public void CloseWindows(DownloadItem item)
     {
         CloseProgress(item);
+        if (_properties.Remove(item.Id, out var properties)) properties.Close();
         if (_refresh.Remove(item.Id, out var refresh)) refresh.Close();
     }
 
@@ -522,6 +543,7 @@ internal sealed class Shell : ApplicationContext
         _trayTimer.Stop();
         _updateTimer.Stop();
         foreach (var form in _progress.Values.ToList()) form.Close();
+        foreach (var form in _properties.Values.ToList()) form.Close();
         foreach (var form in _refresh.Values.ToList()) form.Close();
         _main.Hide();
         try

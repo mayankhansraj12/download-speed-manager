@@ -161,6 +161,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the list says how many networks a download uses, and which", NetworkTexts),
     ("the progress window shows each network, and why one isn't used", ProgressNetworks),
     ("the status bar shows each network's speed, and only while two are used", StatusBarNetworks),
+    ("a screen reader is told once when a download starts or stops using a network", NetworkChangesSaidOnce),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
@@ -4102,6 +4103,36 @@ static Task StatusBarNetworks() => OnUi(async (shell, queue, dir) =>
         Check(shown.Text!.StartsWith(DownloadItem.OwnRouteName + " ", StringComparison.Ordinal) && shown.Text.Contains(" · A "), shown.Text);
         await item.PauseAsync();
     });
+}, SampleList());
+
+static Task NetworkChangesSaidOnce() => OnUi(async (shell, queue, dir) =>
+{
+    var said = new List<string>();
+    var heard = Announcer.Heard;
+    Announcer.Heard = (text, important) => { if (!important) said.Add(text); };
+    try
+    {
+        var body = RandomNumberGenerator.GetBytes(32 * MB);
+        using var server = new RangeServer(body) { DelayFor = _ => 60 };
+        IReadOnlyList<NetLink> now = [Fake("A", NetA)];
+        await WithNetworks(() => now, async () =>
+        {
+            var item = queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: "big.bin", Folder: dir, Connections: 4));
+            await WaitUntil(() => said.Count > 0, "a sentence about the extra network");
+            await Task.Delay(1500); // more ticks: nothing new to say
+            Check(said.SequenceEqual(["big.bin now also uses A."]), string.Join(" / ", said));
+            now = [];
+            NetworkWatch.RaiseChanged();
+            await WaitUntil(() => said.Count > 1, "a sentence about the network that went");
+            await Task.Delay(1500);
+            Check(said.Count == 2 && said[1] == "big.bin no longer uses A. It is no longer available.", string.Join(" / ", said));
+            await item.PauseAsync();
+        });
+    }
+    finally
+    {
+        Announcer.Heard = heard;
+    }
 }, SampleList());
 
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>

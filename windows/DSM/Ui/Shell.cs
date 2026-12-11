@@ -16,6 +16,7 @@ internal sealed class Shell : ApplicationContext
     private readonly Dictionary<string, ProgressForm> _progress = [];
     private readonly HashSet<string> _quiet = [];
     private readonly HashSet<string> _failedTold = [];
+    private readonly Dictionary<(string Id, string Name), LaneState> _lanesSaid = []; // what a screen reader was told of each network
     private readonly Digest _finished;
     private readonly Digest _failed;
     private readonly Digest _mismatched;
@@ -74,6 +75,7 @@ internal sealed class Shell : ApplicationContext
         _trayTimer.Tick += (_, _) =>
         {
             UpdateTray();
+            foreach (var item in Queue.Items) if (item.Status == DownloadStatus.Downloading) SayNetworkChanges(item);
             // Windows' time zone may have been changed, and .NET keeps the old one until it is told. Once a minute costs half a millisecond.
             if (++_ticks % 60 == 0) TimeZoneInfo.ClearCachedData();
             // Once a second, on this thread, which also owns the settings: the schedule needs no lock and no timer of its own.
@@ -828,8 +830,32 @@ internal sealed class Shell : ApplicationContext
         }
         // A failure changes one word in the list and opens no window. Say it, once, unless the download was added to be quiet.
         // These calls arrive late: two changes in a row can both find the download already failed. Tell each failure once.
+        if (!item.IsRunning) // the run ended: its networks are found again by the next one
+            foreach (var key in _lanesSaid.Keys.Where(k => k.Id == item.Id).ToList()) _lanesSaid.Remove(key);
         if (item.Status != DownloadStatus.Error) _failedTold.Remove(item.Id);
         else if (_failedTold.Add(item.Id) && !_quiet.Contains(item.Id)) _failed.Add(item.DisplayName, item.Error ?? "");
+    }
+
+    /// <summary>One sentence when a download starts or stops using a network; nothing while a network is checked, or rests
+    /// again after a check that failed. Not important: it interrupts nothing.</summary>
+    private void SayNetworkChanges(DownloadItem item)
+    {
+        foreach (var lane in item.SnapshotLanes().Skip(1))
+        {
+            var key = (item.Id, lane.Name);
+            var known = _lanesSaid.TryGetValue(key, out var before);
+            if (known && before == lane.State) continue;
+            _lanesSaid[key] = lane.State;
+            var text = lane.State switch
+            {
+                LaneState.Active => $"{item.DisplayName} now also uses {lane.Name}.",
+                LaneState.Refused => $"{lane.Name} is not used for {item.DisplayName}. {Format.Sentence(lane.Reason)}",
+                LaneState.Resting or LaneState.Gone when known && before == LaneState.Active
+                    => $"{item.DisplayName} no longer uses {lane.Name}. {Format.Sentence(lane.Reason)}",
+                _ => null,
+            };
+            if (text is not null) Announcer.Say(text.TrimEnd());
+        }
     }
 
     private void OnItemCompleted(DownloadItem item)

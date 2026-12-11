@@ -180,6 +180,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     ("checksums are read the way they are copied, from lists and from headers", ChecksumReading),
     ("a file is hashed in one pass, stops when asked, and is tried again while in use", FileHashing),
+    ("a checksum and its result are read from the list leniently", ChecksumRecord),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5559,6 +5560,50 @@ static Task FileHashing() => WithTemp(dir =>
         (FileHasher.OpenTries, FileHasher.OpenWait) = (tries, wait);
     }
     return Task.CompletedTask;
+});
+
+static Task ChecksumRecord() => WithDataDir(async dir =>
+{
+    var (sha, zeros) = (Sha("test"u8), new string('0', 64));
+    var written = new DateTime(2026, 12, 11, 8, 0, 0, DateTimeKind.Utc);
+    DownloadRecord Finished(string id, string? verify, string? note = null) => new()
+    {
+        Id = id, Url = $"http://example.com/{id}.zip", FileName = $"{id}.zip", Folder = dir, Status = DownloadStatus.Completed, Size = 4, Received = 4,
+        Checksum = "sha256:" + zeros, ChecksumFrom = "You", Hashes = new() { ["sha256"] = sha }, Verify = verify, VerifyNote = note,
+        CheckedSize = 4, CheckedWrite = written,
+    };
+    var item = new DownloadItem(Finished("c1", "Mismatch"));
+    Check(item.Expected == new Checksum("sha256", zeros) && item is { ExpectedFrom: ChecksumFrom.You, Verify: VerifyState.Mismatch, VerifyNote: null }
+        && item.Sha256 == sha && item.CheckedStamp == (4, written), $"a finished download: {item.Verify}");
+    Check(new DownloadItem(Finished("c2", "Verified")).Verify == VerifyState.Mismatch, "the result is worked out from the hash, not taken as saved");
+    var stopped = new DownloadItem(Finished("c3", "Unknown", "The check was stopped before it finished."));
+    Check(stopped is { Verify: VerifyState.Unknown, VerifyNote: "The check was stopped before it finished." }, $"not checked, and why: {stopped.Verify}");
+
+    var paused = new DownloadItem(new DownloadRecord
+    {
+        Id = "c4", Url = "http://example.com/c4.zip", Folder = dir, Status = DownloadStatus.Paused,
+        Checksum = "sha256:" + sha, ChecksumFrom = "Server", ChecksumWhere = "example.com", Hashes = new() { ["sha256"] = sha }, Verify = "Verified",
+    });
+    Check(paused is { ExpectedFrom: ChecksumFrom.Server, ExpectedWhere: "example.com", Verify: VerifyState.None } && paused.Hashes.Count == 0,
+        "an unfinished download keeps only what is expected");
+    var record = paused.ToRecord();
+    Check(record is { Checksum: not null, ChecksumFrom: "Server", Hashes: null, Verify: null, CheckedSize: null }, "and saves only that");
+    Check(new DownloadItem(new DownloadRecord { Id = "c5", Url = "http://example.com/c5.zip", Checksum = "sha256:XYZ", ChecksumFrom = "You" }).Expected is null,
+        "a saved value that can't be read is no value");
+
+    // A later version's words in the list must not make this version lose the list.
+    var path = Path.Combine(AppPaths.DataDir, "downloads.json");
+    Json.WriteAtomic(path, new List<DownloadRecord> { item.ToRecord(), record });
+    var text = File.ReadAllText(path);
+    Check(text.Contains("\"verify\": \"Mismatch\"") && text.Contains("\"checksumFrom\": \"You\""), "saved as text: " + text);
+    File.WriteAllText(path, text.Replace("\"verify\": \"Mismatch\"", "\"verify\": \"SomethingNew\"").Replace("\"checksumFrom\": \"You\"", "\"checksumFrom\": \"AnOracle\""));
+    var queue = new DownloadQueue(new AppSettings { DownloadFolder = dir });
+    queue.Load();
+    Check(queue.Items.Count == 2, "the list was read");
+    var loaded = queue.Find("c1")!;
+    Check(loaded is { Verify: VerifyState.Mismatch, ExpectedFrom: ChecksumFrom.File },
+        $"a result this version doesn't know is worked out again; a source it doesn't know is the least trusted: {loaded.Verify}, {loaded.ExpectedFrom}");
+    await queue.ShutdownAsync();
 });
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

@@ -33,6 +33,14 @@ public sealed class DownloadRecord
     public DateTime? RefreshedAt { get; set; }  // when the address was last replaced
     public bool LinkExpired { get; set; }       // the last run ended because the address no longer gives this file
     public DateTime? StartAt { get; set; }      // start by itself at this local time (wall clock, no offset)
+    public string? Checksum { get; set; }       // what the file should hash to: "sha256:9f86…"
+    public string? ChecksumFrom { get; set; }   // who said so: You, Site, Server or File
+    public string? ChecksumWhere { get; set; }  // the site, or the checksum file's address
+    public Dictionary<string, string>? Hashes { get; set; } // what the finished file hashed to, by algorithm
+    public string? Verify { get; set; }         // Verified, Mismatch or Unknown; a string, so that a later version's values don't break this one
+    public string? VerifyNote { get; set; }     // why it wasn't checked
+    public long? CheckedSize { get; set; }      // the file's size and time of last change when it was hashed
+    public DateTime? CheckedWrite { get; set; }
     public string? Secrets { get; set; }                          // cookie and authorization, encrypted for this Windows account
 }
 
@@ -157,6 +165,7 @@ public sealed partial class DownloadItem
         FirstAddress = record.FirstAddress;
         RefreshedAt = record.RefreshedAt;
         LinkExpired = record.LinkExpired;
+        LoadCheck(record);
         // Wall-clock time, whatever kind the list or the caller gave it. A finished or cancelled download has none.
         StartAt = record.Status is DownloadStatus.Paused or DownloadStatus.Error && record.StartAt is { } at ? DateTime.SpecifyKind(at, DateTimeKind.Unspecified) : null;
         var headers = new Dictionary<string, string>(record.Headers ?? [], StringComparer.OrdinalIgnoreCase);
@@ -376,7 +385,14 @@ public sealed partial class DownloadItem
             : "Receiving data";
     }
 
-    public DownloadRecord ToRecord() => new()
+    public DownloadRecord ToRecord()
+    {
+        var record = Record();
+        SaveCheck(record);
+        return record;
+    }
+
+    private DownloadRecord Record() => new()
     {
         Id = Id, Url = Url, FileName = FileName, SuggestedName = SuggestedName, Folder = Folder, Category = Category,
         Status = Status, Size = Size, Received = Received, Connections = Connections, SpeedLimit = SpeedLimit,

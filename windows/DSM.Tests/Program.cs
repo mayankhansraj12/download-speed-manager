@@ -6221,6 +6221,21 @@ static Task ChecksumShown()
         Check(said[4] == "Not checked against the SHA-256 you gave. Another program was using the file, so it couldn't be read.", said[4]);
         Check(said[5] == "" && said[6] == "It will be checked against the SHA-256 you gave when it has finished.", said[6]);
 
+        // Properties: three rows, there only when they have something to say.
+        string[] rows = ["Checksum", "Expected checksum", "SHA-256"];
+        Dictionary<string, string> Fields(string id)
+        {
+            var form = new PropertiesForm(shell, Item(id));
+            ShowOffScreen(form);
+            var fields = AllControls(form).OfType<TextBox>().Where(f => f.Visible).ToDictionary(f => f.AccessibilityObject.Name!, f => f.Text);
+            form.Close();
+            return fields;
+        }
+        var shown = Fields("v1");
+        Check(shown["Checksum"] == said[0] && shown["Expected checksum"] == "SHA-256: " + sha && shown["SHA-256"] == sha, "Properties of a verified download");
+        Check(!Fields("n1").Keys.Any(rows.Contains), "Properties shows empty checksum rows");
+        Check(Fields("p1").Keys.Intersect(rows).SequenceEqual(["Checksum", "Expected checksum"]), "an unfinished download: what is expected, no hash yet");
+
         // The list: the Status column and the row's tooltip.
         var main = shell.MainWindow;
         ShowOffScreen(main);

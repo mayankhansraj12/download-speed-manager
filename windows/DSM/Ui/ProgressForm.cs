@@ -153,7 +153,7 @@ internal sealed class ProgressForm : Form
         var running = d.IsRunning;
         var pct = Format.Percent(d);
         // The title is what a screen reader reads on request (and Alt+Tab shows): the state first when it isn't simply downloading.
-        var plain = d.Waiting == WaitReason.None && d.Status is DownloadStatus.Downloading or DownloadStatus.Completed;
+        var plain = d.Waiting == WaitReason.None && !d.Verifying && d.Status is DownloadStatus.Downloading or DownloadStatus.Completed;
         var title = (plain ? "" : Format.Status(d).TrimEnd('…') + " – ") + (pct.Length > 0 ? $"{pct} {d.DisplayName}" : d.DisplayName);
         if (Text != title)
         {
@@ -167,7 +167,8 @@ internal sealed class ProgressForm : Form
             WaitReason.Server => "The server can't be reached. Trying again…",
             _ => d.Status switch
             {
-                DownloadStatus.Downloading => d.Checking ? "Checking the file…" : $"Downloading with {d.ActiveConnections} of {d.Connections} connections",
+                DownloadStatus.Downloading => d.Verifying ? Format.Verifying(d) : d.Checking ? "Checking the file…" : $"Downloading with {d.ActiveConnections} of {d.Connections} connections",
+                DownloadStatus.Completed => Format.Checksum(d) is { Length: > 0 } checksum && !d.Verifying ? checksum : Format.Status(d),
                 DownloadStatus.Error => $"Error: {d.Error} {Format.Advice(d)}".TrimEnd(),
                 _ => Format.Status(d),
             },
@@ -184,7 +185,7 @@ internal sealed class ProgressForm : Form
         _bar.SetValue(d.Fraction ?? 0, Theme.ForStatus(d), pct);
         _map.Show(d);
         var canPause = running || d.Status == DownloadStatus.Queued;
-        var pauseText = canPause ? "&Pause" : "&Resume";
+        var pauseText = running && d.Verifying ? "S&kip check" : canPause ? "&Pause" : "&Resume"; // the transfer is done: pausing can only end the check
         if (_pause.Text != pauseText) _pause.Text = pauseText;
         _pause.ForeColor = Theme.HighContrast ? Theme.ButtonText : canPause ? Theme.WarningText : Theme.SuccessText; // yellow pauses, green resumes
         var done = d.Status == DownloadStatus.Completed;

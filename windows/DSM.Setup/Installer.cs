@@ -47,6 +47,7 @@ internal static class Installer
 
     public static bool HasDesktopShortcut => File.Exists(DesktopShortcut);
 
+    /// <summary>Close a running copy, copy the files into <paramref name="folder"/>, add the uninstaller and the shortcuts, and register the app with Settings → Apps.</summary>
     /// <param name="desktopShortcut">null keeps the user's current choice (silent installs and updates).</param>
     public static void Install(string folder, bool? desktopShortcut, IProgress<(int Percent, string Message)> progress)
     {

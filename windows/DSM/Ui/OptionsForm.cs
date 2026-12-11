@@ -665,14 +665,17 @@ internal sealed class OptionsForm : Form
     private void Save()
     {
         var (schedule, field, problem) = ReadSchedule();
-        if (schedule is null || field is not null)
+        if (schedule is null)
         {
             // Not saved with a time that can't be read: go to the field and say what it needs.
             _sections[_schedulerSection].Nav.Checked = true;
             ShowSchedule();
-            field!.AccessibleDescription = problem;
-            field.Focus();
-            Announcer.Say(problem!, important: true);
+            if (field is not null)
+            {
+                field.AccessibleDescription = problem;
+                field.Focus();
+            }
+            if (problem is not null) Announcer.Say(problem, important: true);
             return;
         }
         // Field by field: what the scheduler noted (LastStart, LastStop, RunOpen) and LateStartMinutes are not Options' to write.

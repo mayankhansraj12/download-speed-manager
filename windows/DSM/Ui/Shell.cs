@@ -463,7 +463,7 @@ internal sealed class Shell : ApplicationContext
     internal bool OfferToRefresh(AddRequest request)
     {
         if (_refresh.Count == 0 || !Uri.TryCreate(request.Url, UriKind.Absolute, out var found)) return false;
-        var best = _refresh.Values.Where(form => !form.IsDisposed)
+        var best = _refresh.Values.Where(form => !form.IsDisposed && !form.Checking) // a check under way keeps its address
             .Select(form => (Form: form, Score: RefreshMatch.Score(form.Item, found, request.FileName, request.Size, windowOpen: true)))
             .Where(m => m.Score > 0).OrderByDescending(m => m.Score).FirstOrDefault();
         if (best.Form is null) return false;

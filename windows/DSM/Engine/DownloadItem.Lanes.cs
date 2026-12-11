@@ -47,6 +47,8 @@ public sealed partial class DownloadItem
     /// <summary>Tests: something went wrong in the code that looks after extra networks. Never set in a healthy run.</summary>
     internal static Exception? LaneFault;
 
+    private static void NoteLaneFault(Exception ex) => LaneFault ??= ex; // the first one is the one to read
+
     /// <summary>An extra network is used when the own route alone would still need at least this long. A slow network is
     /// found out by the takeover of slow tails, which needs two or three seconds to notice it: on a download that is nearly
     /// done, that is a loss.</summary>
@@ -238,7 +240,7 @@ public sealed partial class DownloadItem
         catch (OperationCanceledException) when (token.IsCancellationRequested) { /* paused or cancelled */ }
         catch (Exception ex)
         {
-            LaneFault ??= ex;
+            NoteLaneFault(ex);
             ErrorLog.Write(ex, "Networks of a download"); // the download itself is not touched
         }
     });
@@ -350,7 +352,7 @@ public sealed partial class DownloadItem
         }
         catch (Exception ex)
         {
-            LaneFault ??= ex;
+            NoteLaneFault(ex);
             ErrorLog.Write(ex, "Checking a network");
             Close(lane, LaneState.Refused, "it couldn't be checked");
         }

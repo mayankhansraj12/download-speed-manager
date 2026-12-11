@@ -12,8 +12,9 @@ internal static partial class RefreshMatch
         var sameSize = size is > 0 && size == waiting.Size;
         var sameHost = Same(found.Host, old.Host);
         var first = waiting.FirstAddress is { } text && Uri.TryCreate(text, UriKind.Absolute, out var parsed) ? parsed : null;
-        var samePath = found.AbsolutePath.Length > 1
-            && ((sameHost && found.AbsolutePath == old.AbsolutePath) || (first is not null && Same(found.Host, first.Host) && found.AbsolutePath == first.AbsolutePath));
+        var asNow = sameHost && found.AbsolutePath == old.AbsolutePath;
+        var asFirst = first is not null && Same(found.Host, first.Host) && found.AbsolutePath == first.AbsolutePath;
+        var samePath = found.AbsolutePath.Length > 1 && (asNow || asFirst);
         var offered = Plain(string.IsNullOrWhiteSpace(name) ? Http.FileNameFromUrl(found) : name); // a link without a name: its last part
         var sameName = offered.Length > 0 && Names(waiting, old, first).Any(n => Same(n, offered));
         if (!windowOpen)

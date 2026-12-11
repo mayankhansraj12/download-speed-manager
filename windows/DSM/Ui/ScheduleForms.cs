@@ -216,10 +216,11 @@ internal sealed class LimitRuleForm : Form
 
     private void Accept()
     {
-        var (field, problem) = _from.Value is null ? (_from, "Type the time the limit begins, for example 09:00.")
-            : _to.Value is null ? (_to, "Type the time the limit ends, for example 18:00.")
-            : _days.Value == Days.None ? ((Control)_days.Choice, "Choose at least one day.")
-            : (null, null);
+        Control? field = null;
+        string? problem = null;
+        if (_from.Value is null) (field, problem) = (_from, "Type the time the limit begins, for example 09:00.");
+        else if (_to.Value is null) (field, problem) = (_to, "Type the time the limit ends, for example 18:00.");
+        else if (_days.Value == Days.None) (field, problem) = (_days.Choice, "Choose at least one day.");
         if (field is not null)
         {
             _problem.Text = problem;

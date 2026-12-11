@@ -164,3 +164,73 @@ internal sealed class CountdownForm : Form
         Close();
     }
 }
+
+/// <summary>One speed limit for part of the day: from, to, days, limit.</summary>
+internal sealed class LimitRuleForm : Form
+{
+    private readonly TimeBox _from = new();
+    private readonly TimeBox _to = new();
+    private readonly DaysPicker _days = new();
+    private readonly NumericUpDown _limit = new() { Minimum = 0, Maximum = 1_000_000, Increment = 64, Width = UiKit.Em(90) };
+    private readonly Label _problem = UiKit.Caption("", data: true);
+
+    public LimitRuleForm(Shell shell, LimitRule? rule)
+    {
+        UiKit.Dialog(this, rule is null ? "Add a speed limit" : "Edit the speed limit");
+        Icon = shell.AppIcon;
+        rule ??= new LimitRule { BytesPerSecond = 1024 * 1024 };
+        var grid = UiKit.Grid(0, 100);
+        grid.Controls.Add(UiKit.Caption("&From"), 0, 0);
+        grid.Controls.Add(_from, 1, 0);
+        grid.Controls.Add(UiKit.Caption("&To"), 0, 1);
+        grid.Controls.Add(_to, 1, 1);
+        grid.Controls.Add(UiKit.Caption("&Days"), 0, 2);
+        grid.Controls.Add(_days.Choice, 1, 2);
+        grid.Controls.Add(_days.List, 0, 3);
+        grid.SetColumnSpan(_days.List, 2);
+        grid.Controls.Add(UiKit.Caption("&Limit (KB/s, 0 = no limit)"), 0, 4);
+        grid.Controls.Add(_limit, 1, 4);
+        var note = UiKit.Caption("A limit that ends at or before the time it begins runs past midnight. The same time twice means the whole day.", muted: true, data: true);
+        note.MaximumSize = new Size(this.Em(410), 0);
+        grid.Controls.Add(note, 0, 5);
+        grid.SetColumnSpan(note, 2);
+        _problem.ForeColor = Theme.DangerText;
+        _problem.Visible = false;
+        grid.Controls.Add(_problem, 0, 6);
+        grid.SetColumnSpan(_problem, 2);
+        _from.Value = rule.From;
+        _to.Value = rule.To;
+        _days.Value = rule.Days;
+        _limit.Value = Math.Clamp(rule.BytesPerSecond / 1024, 0, 1_000_000);
+
+        var ok = UiKit.Button("OK", (_, _) => Accept());
+        var cancel = UiKit.Button("Cancel", (_, _) => Close());
+        Controls.Add(grid);
+        Controls.Add(UiKit.ButtonRow(cancel, ok));
+        AcceptButton = ok;
+        CancelButton = cancel;
+    }
+
+    /// <summary>The rule, set when OK was pressed with times that can be read.</summary>
+    public LimitRule? Result { get; private set; }
+
+    private void Accept()
+    {
+        var (field, problem) = _from.Value is null ? (_from, "Type the time the limit begins, for example 09:00.")
+            : _to.Value is null ? (_to, "Type the time the limit ends, for example 18:00.")
+            : _days.Value == Days.None ? ((Control)_days.Choice, "Choose at least one day.")
+            : (null, null);
+        if (field is not null)
+        {
+            _problem.Text = problem;
+            _problem.Visible = true;
+            field.AccessibleDescription = problem; // read with the field the focus goes to
+            field.Focus();
+            Announcer.Say(problem!, important: true);
+            return;
+        }
+        Result = new LimitRule { From = _from.Value!.Value, To = _to.Value!.Value, Days = _days.Value, BytesPerSecond = (long)_limit.Value * 1024 };
+        DialogResult = DialogResult.OK;
+        Close();
+    }
+}

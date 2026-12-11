@@ -3,6 +3,7 @@ using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Dsm.Engine;
 using Dsm.Platform;
 using Microsoft.Win32;
 
@@ -147,15 +148,16 @@ public static class UpdateService
         if (url.Scheme != Uri.UriSchemeHttps && !url.IsLoopback)
             throw new InvalidDataException("Updates are only downloaded over HTTPS.");
         // A fresh folder that holds nothing but the installer, so nothing else can be loaded next to it.
-        folder ??= Path.Combine(Path.GetTempPath(), "DownloadSpeedManager-Update");
+        folder ??= Path.Join(Path.GetTempPath(), "DownloadSpeedManager-Update");
         if (Directory.Exists(folder))
         {
             try { Directory.Delete(folder, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         }
         Directory.CreateDirectory(folder);
-        var name = Path.GetFileName(url.AbsolutePath);
-        if (string.IsNullOrEmpty(name) || !name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = "DownloadSpeedManager-Setup.exe";
-        var path = Path.Combine(folder, name);
+        // A plain file name and nothing else: a name with a drive or a folder in it would leave the folder.
+        var name = Http.Sanitize(Path.GetFileName(url.AbsolutePath));
+        if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = "DownloadSpeedManager-Setup.exe";
+        var path = Path.Join(folder, name);
 
         using var response = await Client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();

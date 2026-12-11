@@ -1118,6 +1118,15 @@ static async Task UpdateAvailable()
         Check(reports.Count > 0 && reports[^1] == 1, "progress reaches 100%");
     });
 
+    // The installer's name comes from the manifest's address. Whatever that says, the file stays in its folder.
+    server.Files["/download/C:evil.exe"] = setup;
+    await WithTemp(async dir =>
+    {
+        var odd = FeedServer.Manifest("1.4.0", server.BaseUrl + "/download/C:evil.exe", setup);
+        var path = await UpdateService.DownloadSetupAsync(odd, null, folder: dir);
+        Check(Path.GetDirectoryName(path) == dir && Path.GetFileName(path) == "C_evil.exe" && Same(setup, path), $"saved as {path}");
+    });
+
     // Key rotation: the app trusts both keys for a while, so releases signed with the new key still install.
     using var next = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     server.Publish(manifest, next);

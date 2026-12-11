@@ -90,4 +90,12 @@ internal static class Format
             ? "The link may have expired. Refresh the address to carry on with a new one." : "";
 
     public static string Date(DateTime? date) => date?.ToString("g") ?? "";
+
+    /// <summary>"Limit 1 MB/s until 18:00 (schedule)" or "No limit until 07:00 (schedule)": the scheduled limit in force.</summary>
+    public static string ScheduledLimit(DownloadQueue queue)
+    {
+        var now = queue.Now;
+        var until = Schedule.LimitChange(queue.Settings.Schedule.Limits, now) is { } change ? $" until {Schedule.Describe(change, now)}" : "";
+        return (queue.SpeedLimit > 0 ? $"Limit {Limit(queue.SpeedLimit)}" : "No limit") + until + " (schedule)";
+    }
 }

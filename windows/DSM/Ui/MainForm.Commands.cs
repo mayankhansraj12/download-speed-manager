@@ -51,11 +51,16 @@ internal sealed partial class MainForm
         var speed = new ToolStripMenuItem("&Speed limit", Glyphs.Render(Glyphs.Speed, 16));
         speed.DropDownOpening += (_, _) => FillSpeedMenu(speed.DropDownItems, _shell);
         FillSpeedMenu(speed.DropDownItems, _shell);
+        var whenDone = new ToolStripMenuItem("&When downloads finish", Glyphs.Render(Glyphs.Clock, 16));
+        whenDone.DropDownOpening += (_, _) => FillWhenDoneMenu(whenDone.DropDownItems, _shell);
+        FillWhenDoneMenu(whenDone.DropDownItems, _shell);
         var tools = new ToolStripMenuItem("&Tools");
         tools.DropDownItems.AddRange(
         [
             Item("&Options…", Glyphs.Settings, (_, _) => _shell.ShowOptions()),
             speed,
+            Item("S&cheduler…", Glyphs.Clock, (_, _) => _shell.ShowOptions(OptionsTab.Scheduler)),
+            whenDone,
             Item("&Browser integration…", Glyphs.Link, (_, _) => _shell.ShowOptions(OptionsTab.Browser)),
         ]);
 
@@ -244,15 +249,42 @@ internal sealed partial class MainForm
     internal static void FillSpeedMenu(ToolStripItemCollection items, Shell shell)
     {
         items.Clear();
+        // During a scheduled limit's hours that limit is the one in force: it is shown, ticked, above the choices. Choosing
+        // one of them replaces it until the schedule changes next.
+        var scheduled = shell.Queue.LimitIsScheduled;
+        if (scheduled)
+        {
+            items.Add(new ToolStripMenuItem(Format.ScheduledLimit(shell.Queue)) { Checked = true, Enabled = false });
+            items.Add(new ToolStripSeparator());
+        }
         foreach (var (label, bytes) in SpeedPresets)
         {
             items.Add(new ToolStripMenuItem(label, null, (_, _) => shell.SetGlobalSpeedLimit(bytes))
             {
-                Checked = shell.Settings.GlobalSpeedLimit == bytes,
+                Checked = !scheduled && shell.Settings.GlobalSpeedLimit == bytes,
             });
         }
         items.Add(new ToolStripSeparator());
         items.Add(new ToolStripMenuItem("Custom…", null, (_, _) => shell.ShowOptions(OptionsTab.Connection)));
+    }
+
+    /// <summary>"When downloads finish": for this once. The schedule's own choice is in Options.</summary>
+    internal static void FillWhenDoneMenu(ToolStripItemCollection items, Shell shell)
+    {
+        items.Clear();
+        var (sleep, hibernate) = Dsm.Platform.PowerActions.Can();
+        foreach (var action in Enum.GetValues<WhenDone>())
+        {
+            if ((action == WhenDone.Sleep && !sleep) || (action == WhenDone.Hibernate && !hibernate)) continue;
+            items.Add(new ToolStripMenuItem(OptionsForm.WhenDoneText(action), null, (_, _) =>
+            {
+                shell.Scheduler.Armed = action;
+                Announcer.Say(action == WhenDone.Nothing ? "Nothing happens when downloads finish" : $"When downloads finish: {OptionsForm.WhenDoneText(action)}");
+            })
+            {
+                Checked = shell.Scheduler.Armed == action,
+            });
+        }
     }
 
     private void StartSelectedAt() => _shell.ShowStartAt([.. Selected().Where(d => d.Status != DownloadStatus.Completed)]);

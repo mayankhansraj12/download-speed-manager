@@ -175,6 +175,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("limits by time of day are listed in Options and change nothing before OK", LimitsInOptions),
     ("a download that waits for its start time says so, and Start at asks for the time", StartAtShown),
     ("New download can schedule a download for a time", NewDownloadStartAt),
+    ("the schedule shows in the status bar and the menus", ScheduleShown),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -5352,6 +5353,67 @@ static Task NewDownloadStartAt() => OnUi((shell, queue, _) =>
         Announcer.Heard = heard;
     }
     return Task.CompletedTask;
+}, SampleList());
+
+static Task ScheduleShown() => OnUi(async (shell, queue, _) =>
+{
+    var (said, heard) = (new List<string>(), Announcer.Heard);
+    Announcer.Heard = (text, _) => said.Add(text);
+    try
+    {
+        var main = shell.MainWindow;
+        ShowOffScreen(main);
+        var strip = Only<StatusStrip>(main);
+        string Bar() => string.Join(" | ", strip.Items.Cast<ToolStripItem>().Where(i => i is ToolStripStatusLabel && i.Visible && !string.IsNullOrEmpty(i.Text)).Select(i => i.Text));
+        await Task.Delay(700); // the window refreshes from a 500 ms timer
+        Check(!Bar().Contains("start", StringComparison.OrdinalIgnoreCase) && Bar().EndsWith("No speed limit", StringComparison.Ordinal), Bar());
+
+        // A schedule and a limit of the hour show in the status bar.
+        var s = shell.Settings.Schedule;
+        (s.StartEnabled, s.StartTime) = (true, TimeOnly.FromDateTime(DateTime.Now.AddHours(2)));
+        var from = TimeOnly.FromDateTime(DateTime.Now.AddHours(-1));
+        s.Limits = [new() { From = from, To = from.AddHours(3), BytesPerSecond = 512 * KB }];
+        shell.Scheduler.Tick();
+        await Task.Delay(700);
+        Check(Bar().Contains("Next start ", StringComparison.Ordinal) && Bar().Contains("Limit 512 KB/s until ", StringComparison.Ordinal) && Bar().EndsWith("(schedule)", StringComparison.Ordinal), Bar());
+
+        // The speed menu shows the limit in force first; the presets are not ticked while it applies.
+        var menu = new ToolStripMenuItem();
+        MainForm.FillSpeedMenu(menu.DropDownItems, shell);
+        var first = (ToolStripMenuItem)menu.DropDownItems[0];
+        Check(first.Text!.StartsWith("Limit 512 KB/s until ", StringComparison.Ordinal) && first.Checked && !first.Enabled, first.Text);
+        Check(!menu.DropDownItems.OfType<ToolStripMenuItem>().Skip(1).Any(i => i.Checked), "a preset is ticked while the schedule's limit applies");
+
+        // When downloads finish: only what this PC can do, the choice ticked, and said.
+        var can = PowerActions.CanOverride;
+        PowerActions.CanOverride = () => (false, true);
+        try
+        {
+            MainForm.FillWhenDoneMenu(menu.DropDownItems, shell);
+            var texts = menu.DropDownItems.OfType<ToolStripMenuItem>().Select(i => i.Text).ToList();
+            Check(texts.SequenceEqual(["Do nothing", "Exit Download Speed Manager", "Hibernate the PC", "Shut down the PC"]), string.Join(", ", texts));
+            menu.DropDownItems.OfType<ToolStripMenuItem>().Single(i => i.Text == "Shut down the PC").PerformClick();
+            Check(shell.Scheduler.Armed == WhenDone.ShutDown && said[^1] == "When downloads finish: Shut down the PC", said.LastOrDefault());
+            MainForm.FillWhenDoneMenu(menu.DropDownItems, shell);
+            Check(menu.DropDownItems.OfType<ToolStripMenuItem>().Single(i => i.Checked).Text == "Shut down the PC", "the choice is ticked");
+        }
+        finally
+        {
+            PowerActions.CanOverride = can;
+        }
+        menu.Dispose();
+        await Task.Delay(700);
+        Check(Bar().Contains(", then shut down", StringComparison.Ordinal), Bar());
+
+        shell.SetGlobalSpeedLimit(MB); // chosen in the menu during the scheduled hours
+        await Task.Delay(700);
+        Check(Bar().EndsWith("Limit 1 MB/s", StringComparison.Ordinal) && shell.Settings.GlobalSpeedLimit == MB && queue.SpeedLimit == MB, Bar());
+        shell.Scheduler.Armed = WhenDone.Nothing;
+    }
+    finally
+    {
+        Announcer.Heard = heard;
+    }
 }, SampleList());
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

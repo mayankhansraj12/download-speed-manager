@@ -137,7 +137,7 @@ internal sealed class RefreshAddressForm : Form
     private async Task ContinueAsync()
     {
         if (Shell.AsHttpUrl(_url.Text) is not { } url || _check is not null) return;
-        var check = _check = new CancellationTokenSource();
+        using var check = _check = new CancellationTokenSource();
         _continue.Enabled = _url.Enabled = false;
         Info("Checking that it is the same file…", Theme.Muted);
         try
@@ -161,7 +161,6 @@ internal sealed class RefreshAddressForm : Form
         finally
         {
             _check = null;
-            check.Dispose();
             if (!IsDisposed) _continue.Enabled = _url.Enabled = true;
         }
     }

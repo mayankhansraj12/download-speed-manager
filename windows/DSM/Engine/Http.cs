@@ -268,7 +268,7 @@ public static partial class Http
         var sendCredentials = url.GetLeftPart(UriPartial.Authority) == firstAuthority;
         for (var hop = 0; ; hop++)
         {
-            var request = new HttpRequestMessage(HttpMethod.Get, uri)
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri)
             {
                 // HTTP/1.1 only: HTTP/2 would multiplex every "connection" over one TCP stream.
                 Version = HttpVersion.Version11,

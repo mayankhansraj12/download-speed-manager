@@ -39,11 +39,17 @@ const waitFor = async (condition, what, ms = 15_000) => {
  * false answers 403 to that request, probes included. `setDown(true)` resets every connection, and every new
  * one while it stays down, as a network that went away; `setPortal(true)` answers every request with a small
  * web page, as a sign-in page does. `location()` is where /redirect points: a path, or a whole address on another
- * server. Each entry of `stats.log` keeps the request's headers.
+ * server. Each entry of `stats.log` keeps the request's headers. `etag` is the ETag of every file reply ('"v1"'; null
+ * sends none) and `lastModified` an HTTP date sent as Last-Modified (none by default); If-Range is honoured when it
+ * equals either. `holdFor(request)` returns a promise the reply waits for before its headers, so a test can act in the
+ * middle of a check.
  */
 async function serve(
   body,
-  { delayFor = () => 0, stallFor = () => false, faultFor = () => "none", disposition = 'attachment; filename="test file.bin"', accepts = () => true, location = () => "/file" } = {},
+  {
+    delayFor = () => 0, stallFor = () => false, faultFor = () => "none", disposition = 'attachment; filename="test file.bin"', accepts = () => true,
+    location = () => "/file", etag: fileTag = '"v1"', lastModified, holdFor = () => null,
+  } = {},
 ) {
   const stats = { open: 0, maxOpen: 0, bytes: 0, requests: 0, faults: 0, accepted: 0, log: [] };
   let replacement = null;
@@ -66,6 +72,8 @@ async function serve(
       headers: req.headers,
     };
     stats.log.push(request);
+    const hold = holdFor(request);
+    if (hold) await hold;
     if (!accepts(req)) {
       res.writeHead(403, { "content-length": 0 });
       return res.end();
@@ -78,7 +86,7 @@ async function serve(
       res.writeHead(200, { "content-type": "text/html", "content-length": page.length });
       return res.end(page);
     }
-    let [file, etag] = replacement && number > replacement.after ? [replacement.body, replacement.etag] : [body, '"v1"'];
+    let [file, etag] = replacement && number > replacement.after ? [replacement.body, replacement.etag] : [body, fileTag];
     const fault = faultFor(request) ?? "none";
     if (fault !== "none") stats.faults++;
     if (fault === "forbidden" || fault === "server-error" || fault === "unavailable") {
@@ -87,12 +95,13 @@ async function serve(
     }
 
     const ranges = req.url !== "/norange";
-    const honour = ranges && range && fault !== "ignore-range" && (!ifRange || ifRange === etag);
+    const honour = ranges && range && fault !== "ignore-range" && (!ifRange || ifRange === etag || ifRange === lastModified);
     const headers = {
       "content-type": "application/octet-stream",
       "content-disposition": disposition,
-      etag,
     };
+    if (etag) headers.etag = etag;
+    if (lastModified) headers["last-modified"] = lastModified;
     let start = 0;
     let end = file.length - 1;
     let status = 200;
@@ -990,3 +999,4 @@ test("a server that answers but never delivers is given up on, not waited for", 
     await srv.close();
   }
 });
+

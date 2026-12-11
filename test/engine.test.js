@@ -1469,3 +1469,44 @@ test("a new address works after a restart, through the manager", async () => {
   }
 });
 
+test("a redirect target that expires is asked for again", async (t) => {
+  for (const renewed of [true, false]) {
+    const body = randomBytes(8 * MB);
+    let srv = null;
+    // Two seconds into the transfer the signed target stops working; the stable /redirect hands out a fresh one, or not.
+    const late = () => srv.stats.bytes >= 2 * MB;
+    srv = await serve(body, {
+      delayFor: (start) => (start >= 4 * MB ? 60 : 0), // the second half is slow: the first half's connections go on to help
+      location: () => (renewed && late() ? "/file?t=2" : "/file?t=1"),
+      accepts: (req) => !(query(req, "t") === "1" && late()),
+    });
+    const asked = () => srv.stats.log.filter((r) => r.path === "/redirect").length;
+    try {
+      await withTemp(async (dir) => {
+        const d = new Download({ url: `${srv.base}/redirect`, dir, connections: 4 }, TUNED);
+        const statuses = [];
+        d.on("status", (status) => statuses.push(status));
+        const started = Date.now();
+        await d.start();
+        const took = Date.now() - started;
+        t.diagnostic(`renewed ${renewed}: ${took} ms, /redirect asked ${asked()} times, ${srv.stats.requests} requests`);
+        if (renewed) {
+          assert.equal(d.status, "completed", d.error);
+          assert.ok(!statuses.includes("error"), "the download went through error");
+          assert.equal(sha(await readFile(d.targetPath)), sha(body));
+          assert.ok(asked() >= 2, `/redirect asked ${asked()} times`);
+          assert.ok(srv.stats.log.some((r) => r.path === "/file?t=2" && !r.probe), "a range was asked of the fresh target");
+        } else {
+          assert.equal(d.status, "error");
+          assert.match(d.error, /403/);
+          assert.equal(d.linkExpired, true);
+          const most = 2 + Math.ceil(took / TUNED.tuning.recoverMs);
+          assert.ok(asked() <= most, `/redirect asked ${asked()} times in ${took} ms, at most ${most}`);
+        }
+      });
+    } finally {
+      await srv.close();
+    }
+  }
+});
+

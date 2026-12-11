@@ -1,5 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
 import { formatBytes } from "../public/format.js";
 import { formatBytes as cliFormatBytes } from "../src/cli.js";
 
@@ -109,4 +111,80 @@ test("the extension knows when the browser runs other files than its folder hold
   assert.deepEqual(decide({ ...same, unpacked: false }), { state: "current", target: null });
   assert.deepEqual(decide({ ...same, unpacked: false, bundled: "1.6.0" }), { state: "store", target: "1.6.0" });
   assert.equal(state({ running: "1.6.0", code: "1.5.1", disk: { manifest: "1.7.0", code: "1.7.0" }, unpacked: false }), "current");
+});
+
+/**
+ * The background worker in a sandbox, with a stand-in for chrome.* whose native host is always there. Returns what the
+ * worker sent to the host (as JSON, which is how native messages travel), its event listeners, and its globals.
+ */
+function backgroundWorker() {
+  const sent = [];
+  const listeners = {};
+  const event = (name) => ({ addListener: (listener) => (listeners[name] = listener) });
+  const storage = { get: async () => ({}), set: async () => {}, remove: async () => {} };
+  const chrome = {
+    runtime: {
+      id: "test",
+      getManifest: () => ({ version: DSM.VERSION }),
+      getURL: (path) => `chrome-extension://test/${path}`,
+      async sendNativeMessage(host, message) {
+        sent.push(JSON.parse(JSON.stringify(message)));
+        return message.type === "ping" ? { ok: true, version: DSM.VERSION } : { ok: true };
+      },
+      onInstalled: event("installed"),
+      onStartup: event("startup"),
+      onMessage: event("message"),
+    },
+    storage: { local: storage, session: storage, onChanged: event("storage") },
+    cookies: { getAll: async () => [] },
+    downloads: { cancel: async () => {}, erase: async () => {}, download() {}, onDeterminingFilename: event("filename") },
+    webRequest: { onHeadersReceived: event("headers") },
+    tabs: { create() {}, onUpdated: event("tabUpdated"), onRemoved: event("tabRemoved") },
+    alarms: { get() {}, create() {}, clear() {}, onAlarm: event("alarm") },
+    contextMenus: { create() {}, removeAll() {}, onClicked: event("menu") },
+  };
+  const sandbox = vm.createContext({
+    chrome, console, URL, URLSearchParams, AbortSignal,
+    navigator: { userAgent: "Mozilla/5.0 Test" },
+    fetch: async () => {
+      throw new Error("no network in this test");
+    },
+    setTimeout: () => 0, // the worker's own timers (version checks) never run here
+    setInterval: () => 0,
+    clearTimeout() {},
+  });
+  for (const file of ["shared.js", "background.js"]) {
+    vm.runInContext(readFileSync(new URL(`../extension/${file}`, import.meta.url), "utf8"), sandbox, { filename: file });
+  }
+  return { sent, listeners, sandbox };
+}
+
+test("the extension sends a size only when the browser knows it", async () => {
+  assert.equal(DSM.knownSize(5_046_586_573), 5_046_586_573);
+  for (const unknown of [-1, 0, 1.5, Number.NaN, Infinity, 2 ** 53, "5046586573", null, undefined]) {
+    assert.equal(DSM.knownSize(unknown), undefined, String(unknown));
+  }
+
+  const item = { id: 1, url: "https://example.com/get/42", finalUrl: "https://cdn.example.com/f/movie.mkv?sig=NEW", referrer: "https://example.com/watch/42", filename: "C:\\Users\\someone\\Downloads\\movie.mkv" };
+  for (const [totalBytes, size] of [[5_046_586_573, 5_046_586_573], [-1, undefined], [0, undefined]]) {
+    const worker = backgroundWorker();
+    await worker.sandbox.handleDownload({ ...item, totalBytes });
+    const downloads = worker.sent.filter((m) => m.type === "download");
+    assert.equal(downloads.length, 1, `totalBytes ${totalBytes}: one download sent`);
+    const [message] = downloads;
+    assert.equal(message.url, item.finalUrl);
+    assert.equal(message.fileName, "movie.mkv");
+    assert.equal(message.size, size, `totalBytes ${totalBytes}`);
+    assert.equal("size" in message, size !== undefined, `totalBytes ${totalBytes}: an unknown size is left out`);
+  }
+
+  // Many links at once carry no sizes: they are added without a dialog and never matched.
+  const worker = backgroundWorker();
+  const reply = await new Promise((resolve) => {
+    const items = [{ url: "https://example.com/a.zip", fileName: "a.zip", size: 1000 }];
+    worker.listeners.message({ type: "batch", items, referrer: "https://example.com/" }, { url: "chrome-extension://test/links.html" }, resolve);
+  });
+  assert.equal(reply.ok, true, reply.error);
+  const batch = worker.sent.find((m) => m.type === "batch");
+  assert.deepEqual(batch.items.map((i) => Object.keys(i).sort()), [["cookies", "fileName", "url"]]);
 });

@@ -336,3 +336,56 @@ test("the schedule is set through the settings, and a bad one is refused whole",
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("API: a checksum with the download, a check when asked, and a value given later", async () => {
+  const body = randomBytes(2 * 1024 * 1024);
+  const files = http.createServer((req, res) => {
+    res.writeHead(200, { "content-length": body.length });
+    res.end(body);
+  });
+  await new Promise((resolve) => files.listen(0, "127.0.0.1", resolve));
+  const fileUrl = `http://127.0.0.1:${files.address().port}/payload.bin`;
+  const dir = await mkdtemp(join(tmpdir(), "dsm-api-"));
+  const app = await startServer({ port: 0, dataDir: join(dir, "data"), downloadDir: join(dir, "downloads") });
+  const entry = async (id, done) => {
+    for (let i = 0; i < 200; i++) {
+      const found = (await call(app.port, "GET", "/api/downloads")).json.find((d) => d.id === id);
+      if (done(found)) return found;
+      await wait(25);
+    }
+    throw new Error("timed out");
+  };
+  try {
+    const bad = await call(app.port, "POST", "/api/downloads", { body: { url: fileUrl, checksum: "sha256:abc" } });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /this has 3/);
+
+    const waiting = await call(app.port, "POST", "/api/downloads", { body: { url: "http://127.0.0.1:9/a.zip", start: false } });
+    assert.equal((await call(app.port, "POST", `/api/downloads/${waiting.json.id}/verify`)).status, 409, "only a finished download can be checked");
+
+    const created = await call(app.port, "POST", "/api/downloads", { body: { url: fileUrl, checksum: `SHA256: ${sha(body)}` } });
+    assert.equal(created.status, 201);
+    assert.equal(created.json.checksum, `sha256:${sha(body)}`);
+    const finished = await entry(created.json.id, (d) => d.status === "completed" || d.status === "error");
+    assert.deepEqual([finished.status, finished.verify, finished.sha256, finished.checksumFrom], ["completed", "verified", sha(body), "you"]);
+
+    const plain = await call(app.port, "POST", "/api/downloads", { body: { url: fileUrl, fileName: "second.bin" } });
+    const second = await entry(plain.json.id, (d) => d.status === "completed" || d.status === "error");
+    assert.deepEqual([second.verify, second.sha256], [null, sha(body)], "one connection: the SHA-256 is there without asking");
+
+    const patched = await call(app.port, "PATCH", `/api/downloads/${plain.json.id}`, { body: { checksum: "0".repeat(64) } });
+    assert.deepEqual([patched.status, patched.json.verify], [200, "mismatch"]);
+    assert.equal((await call(app.port, "PATCH", `/api/downloads/${plain.json.id}`, { body: { checksum: "nonsense" } })).status, 400);
+    const asked = await call(app.port, "POST", `/api/downloads/${plain.json.id}/verify`);
+    assert.equal(asked.status, 202);
+    const checked = await entry(plain.json.id, (d) => !d.verifying);
+    assert.equal(checked.verify, "mismatch");
+    const cleared = await call(app.port, "PATCH", `/api/downloads/${plain.json.id}`, { body: { checksum: "" } });
+    assert.deepEqual([cleared.json.checksum, cleared.json.verify, cleared.json.sha256], [null, null, sha(body)]);
+  } finally {
+    await app.close();
+    files.closeAllConnections();
+    await new Promise((resolve) => files.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

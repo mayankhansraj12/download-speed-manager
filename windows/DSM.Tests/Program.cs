@@ -122,6 +122,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a new address works after a restart of the app", RebindAfterRestart),
     ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
+    ("a redirect target that expires is asked for again", RedirectTargetExpires),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
@@ -2927,6 +2928,46 @@ static Task SameFileRules()
     var fixedPlan = Segments.SamplePlan(segments, 8, L, n => n / 2);
     Check(fixedPlan.SequenceEqual(Segments.SamplePlan(segments, 8, L, n => n / 2)), "the same random numbers give the same plan");
     return Task.CompletedTask;
+}
+
+static async Task RedirectTargetExpires()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    foreach (var renewed in new[] { true, false })
+    {
+        var ticket = 1;
+        var refuseOld = false;
+        using var server = new RangeServer(body)
+        {
+            DelayFor = start => start >= 4 * MB ? 60 : 10, // the first half finishes early, so its connections go on to help: new requests
+            Location = () => $"/file?t={Volatile.Read(ref ticket)}",
+            Accepts = head => !(refuseOld && head.StartsWith("GET /file?t=1 ", StringComparison.Ordinal)),
+        };
+        await WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + "/redirect", dir, 4));
+            var statuses = Record(d);
+            var run = d.StartAsync();
+            await WaitUntil(() => d.Received >= 2 * MB, "the first 2 MB");
+            if (renewed) Volatile.Write(ref ticket, 2);
+            refuseOld = true;
+            var watch = Stopwatch.StartNew();
+            await run;
+            var asked = server.Log.Count(r => r.Path == "/redirect");
+            if (renewed)
+            {
+                Check(d.Status == DownloadStatus.Completed, $"renewed: {d.Status}: {d.Error}");
+                NeverFailed(statuses, "renewed");
+                Check(Same(body, d.TargetPath!), "renewed: content differs");
+                Check(asked >= 2 && server.Log.Any(r => r.Path == "/file?t=2" && !r.Probe), $"renewed: the address was asked {asked} times");
+            }
+            else
+            {
+                Check(d.Status == DownloadStatus.Error && d.Error?.Contains("403") == true && d.LinkExpired, $"not renewed: {d.Status}: {d.Error}");
+                Check(asked <= 2 + watch.ElapsedMilliseconds / d.RecoverMs, $"not renewed: the address was asked {asked} times in {watch.ElapsedMilliseconds} ms");
+            }
+        });
+    }
 }
 
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>

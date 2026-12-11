@@ -29,6 +29,7 @@ public sealed class DownloadRecord
     public DateTime? CompletedAt { get; set; }
     public DateTime? LastTryAt { get; set; }
     public Dictionary<string, string> Headers { get; set; } = []; // referer and user-agent. Lists from before 1.3.0 also hold cookie and authorization here
+    public bool LinkExpired { get; set; }       // the last run ended because the address no longer gives this file
     public string? Secrets { get; set; }                          // cookie and authorization, encrypted for this Windows account
 }
 
@@ -81,7 +82,11 @@ public sealed partial class DownloadItem
     internal static Func<DownloadItem, long, Exception?>? WriteFault;
 
     internal const string FileChanged =
-        "The file on the server changed while it was downloading. Resume to download it again from the beginning.";
+        "The file on the server changed while it was downloading. Refresh the address if the link expired, or restart the download from the beginning.";
+    internal const string AddressChanged =
+        "The address now gives a different file than the part already downloaded. Refresh the address if the link expired, or restart the download from the beginning.";
+    internal const string NoResume =
+        "The server no longer lets the download continue where it stopped. Refresh the address if the link expired, or restart the download from the beginning.";
     internal const string SignInPage =
         "The network answers with a sign-in page instead of the file. Sign in to the network; the download continues by itself.";
     internal const string WebPageInstead =
@@ -116,6 +121,8 @@ public sealed partial class DownloadItem
     private Action<WaitReason, Exception>? _park; // guarded by _sync: set while the segmented transfer runs
     private TaskCompletionSource _poke = new(TaskCreationOptions.RunContinuationsAsynchronously); // guarded by _sync: "look now"
     private long _netChangedAt; // guarded by _sync
+    private int _epoch;       // guarded by _sync: counts starts, cancels and restarts; a check of a new address applies only if none came since it began
+    private bool _startOver;  // guarded by _sync: the next run ignores the progress on disk (StartOver)
     private DateTime _lastTickUtc;
     private DateTime _waitStartedUtc;   // guarded by _sync: the clock for AwakeGrace, unaffected by daylight saving
     private long _receivedAtGateEnd;    // guarded by _sync: Received when the last wait ended, -1 before the first
@@ -144,6 +151,7 @@ public sealed partial class DownloadItem
         CreatedAt = record.CreatedAt == default ? DateTime.Now : record.CreatedAt;
         CompletedAt = record.CompletedAt;
         LastTryAt = record.LastTryAt;
+        LinkExpired = record.LinkExpired;
         var headers = new Dictionary<string, string>(record.Headers ?? [], StringComparer.OrdinalIgnoreCase);
         if (record.Status == DownloadStatus.Completed)
         {
@@ -169,6 +177,7 @@ public sealed partial class DownloadItem
 
     public string Id { get; }
     public string Url { get; }
+    public bool LinkExpired { get; private set; }
     public string? FileName { get; private set; }
     public string? SuggestedName { get; }
     public string Folder { get; private set; }
@@ -239,6 +248,8 @@ public sealed partial class DownloadItem
             if (Status == DownloadStatus.Completed) return Task.CompletedTask;
             _cancelRequested = false;
             Error = null;
+            _epoch++;
+            LinkExpired = false;
             _cts = new CancellationTokenSource();
             var token = _cts.Token;
             _running = Task.Run(() => RunAsync(token));
@@ -271,6 +282,7 @@ public sealed partial class DownloadItem
     public async Task CancelAsync()
     {
         if (Status == DownloadStatus.Completed) return;
+        lock (_sync) _epoch++;
         _cancelRequested = true;
         Task? running;
         lock (_sync) running = _running is { IsCompleted: false } ? _running : null;
@@ -351,6 +363,7 @@ public sealed partial class DownloadItem
         Id = Id, Url = Url, FileName = FileName, SuggestedName = SuggestedName, Folder = Folder, Category = Category,
         Status = Status, Size = Size, Received = Received, Connections = Connections, SpeedLimit = SpeedLimit,
         Resumable = Resumable, Error = Error, CreatedAt = CreatedAt, CompletedAt = CompletedAt, LastTryAt = LastTryAt,
+        LinkExpired = LinkExpired,
         Headers = Headers.Where(h => !Secrets.IsSecret(h.Key)).ToDictionary(h => h.Key, h => h.Value),
         Secrets = Status == DownloadStatus.Completed ? null : _sealed ??= Secrets.Protect(Headers, Url),
     };
@@ -361,6 +374,23 @@ public sealed partial class DownloadItem
         Headers = Headers.Where(h => !Secrets.IsSecret(h.Key)).ToDictionary(h => h.Key, h => h.Value, StringComparer.OrdinalIgnoreCase);
         _sealed = null;
         SecretsUnreadable = false;
+    }
+
+    /// <summary>The run ended because the address no longer gives this file: a new address may help.</summary>
+    internal static bool IsLinkTrouble(Exception ex) =>
+        ex is HttpStatusError { Retryable: false } or DownloadError { Message: WebPageInstead or FileChanged or AddressChanged or NoResume };
+
+    /// <summary>The next run downloads from the beginning, under the same name, instead of continuing the part on disk.
+    /// False when the download is running or complete.</summary>
+    public bool StartOver()
+    {
+        lock (_sync)
+        {
+            if (_running is { IsCompleted: false } || Status == DownloadStatus.Completed) return false;
+            _epoch++; // a new address being checked right now must not undo this
+            _startOver = true;
+            return true;
+        }
     }
 
     private void SetStatus(DownloadStatus status)
@@ -735,15 +765,19 @@ public sealed partial class DownloadItem
     }
 
     /// <summary>What the progress on disk belongs to, or null when there is none worth keeping.</summary>
-    private Expected? ReadSaved()
+    private Expected? ReadSaved() => ReadProgress() is { } state ? new Expected(state.Size, state.ETag, state.LastModified) : null;
+
+    /// <summary>The progress on disk when it can be continued: a sidecar whose ranges fit its size, a part file of that
+    /// size, and something downloaded. Null otherwise.</summary>
+    private ResumeState? ReadProgress()
     {
         try
         {
-            if (TargetPath is null || !File.Exists(PartPath)) return null;
+            if (TargetPath is null) return null;
             var state = Json.Read<ResumeState>(MetaPath);
-            return state is not null && state.Size > 0 && state.Segments.Sum(s => s.Received) > 0
-                ? new Expected(state.Size, state.ETag, state.LastModified)
-                : null;
+            var part = new FileInfo(PartPath);
+            return state is not null && state.Size > 0 && part.Exists && part.Length == state.Size
+                && Segments.AreValid(state.Segments, state.Size) && state.Segments.Sum(s => s.Received) > 0 ? state : null;
         }
         catch
         {
@@ -772,7 +806,9 @@ public sealed partial class DownloadItem
                 }
                 if (IsWebPageReply(info) && !IsWebPageName(DisplayName))
                     throw new DownloadError(WebPageInstead); // keeps the partial file: nothing was touched yet
-                return info; // the file changed on the server: the caller starts over, as before
+                // There is progress on disk and this reply can't continue it. The progress is kept: only StartOver throws it away.
+                var sameFile = info.Size == saved.Size && Http.SameValidators(saved.ETag, saved.LastModified, info.ETag, info.LastModified);
+                throw new DownloadError(sameFile && !info.Resumable ? NoResume : AddressChanged);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested && (Http.IsTransport(ex) || ex is HttpStatusError { Retryable: true }))
             {
@@ -823,6 +859,7 @@ public sealed partial class DownloadItem
             return false; // can't tell: treat the reply as that connection's problem
         }
     }
+
 
     /// <summary>End this worker and put its range back in the pool, running with one connection fewer for now.</summary>
     private void HandBack()

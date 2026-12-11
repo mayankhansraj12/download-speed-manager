@@ -198,6 +198,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("checking a finished file again doesn't set off the action after the downloads", CheckIsNotAnEnd),
     ("a server's digest headers are used, and never against the user's own value", DigestHeaders),
     ("a checksum published next to the address is found, without the sign-in", ChecksumFileLookup),
+    ("the list, Properties and the completion dialog say what the checksum found", ChecksumShown),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -6168,6 +6169,66 @@ static async Task ChecksumFileLookup()
         "https://example.com/a%20b/SHA256SUMS.txt", "https://example.com/a%20b/tool.zip.sha512"]), string.Join(" ", places));
     Check(ChecksumFiles.Candidates(new Uri("https://example.com/")).Count == 0 && ChecksumFiles.Candidates(new Uri("https://example.com/folder/")).Count == 0, "an address that names no file");
     Check(ChecksumFiles.Worth("setup.exe") && ChecksumFiles.Worth("disc.iso") && !ChecksumFiles.Worth("film.mkv") && !ChecksumFiles.Worth("page"), "which files are worth a search");
+}
+
+static DownloadRecord[] ChecksumList(string folder, string sha)
+{
+    DownloadRecord Done(string id, string name) => new()
+    {
+        Id = id, Url = $"http://example.org/files/{name}", FileName = name, Folder = folder, Category = "Archives", Status = DownloadStatus.Completed,
+        Size = 4 * KB, Received = 4 * KB, CreatedAt = new DateTime(2026, 12, 11, 9, 0, 0), CompletedAt = new DateTime(2026, 12, 11, 9, 1, 0),
+    };
+    var other = new string('0', 64);
+    var md5 = new string('a', 32);
+    var verified = Done("v1", "verified.zip");
+    (verified.Checksum, verified.ChecksumFrom, verified.Hashes, verified.Verify) = ("sha256:" + sha, "You", new() { ["sha256"] = sha }, "Verified");
+    var mismatch = Done("m1", "mismatch.zip");
+    (mismatch.Checksum, mismatch.ChecksumFrom, mismatch.Hashes, mismatch.Verify) = ("sha256:" + other, "You", new() { ["sha256"] = sha }, "Mismatch");
+    var listed = Done("s1", "listed.zip");
+    (listed.Checksum, listed.ChecksumFrom, listed.ChecksumWhere, listed.Hashes) = ("sha256:" + sha, "File", "https://example.org/files/SHA256SUMS", new() { ["sha256"] = sha });
+    var old = Done("l1", "old.zip");
+    (old.Checksum, old.ChecksumFrom, old.Hashes) = ("md5:" + md5, "You", new() { ["md5"] = md5, ["sha256"] = sha });
+    var unknown = Done("u1", "unknown.zip");
+    (unknown.Checksum, unknown.ChecksumFrom, unknown.Verify, unknown.VerifyNote) = ("sha256:" + sha, "You", "Unknown", "Another program was using the file, so it couldn't be read.");
+    var paused = new DownloadRecord
+    {
+        Id = "p1", Url = "http://example.org/files/later.zip", FileName = "later.zip", Folder = folder, Category = "Archives", Status = DownloadStatus.Paused,
+        Size = 8 * MB, Received = MB, Resumable = true, Checksum = "sha256:" + sha, ChecksumFrom = "You", CreatedAt = new DateTime(2026, 12, 11, 9, 5, 0),
+    };
+    return [verified, mismatch, listed, old, unknown, Done("n1", "plain.zip"), paused];
+}
+
+static Task ChecksumShown()
+{
+    var sha = Sha("the file"u8);
+    return OnUi(async (shell, queue, _) =>
+    {
+        DownloadItem Item(string id) => queue.Find(id)!;
+        string[] ids = ["v1", "m1", "s1", "l1", "u1", "n1", "p1"];
+        var status = ids.Select(id => Format.Status(Item(id))).ToArray();
+        Check(status.SequenceEqual(["Complete, verified", "Checksum doesn't match", "Complete, intact", "Complete, intact", "Complete, not verified", "Complete", "Paused"]),
+            string.Join(" | ", status));
+        Check(Theme.TextForStatus(Item("v1")) == Theme.SuccessText && Theme.TextForStatus(Item("n1")) == Theme.SuccessText, "green: verified, and nothing to verify");
+        Check(Theme.TextForStatus(Item("m1")) == Theme.DangerText && Theme.ForStatus(Item("m1")) == Theme.Danger, "red: it isn't the file it should be");
+        Check(Theme.TextForStatus(Item("u1")) == Theme.WarningText, "yellow: not checked");
+
+        var said = ids.Select(id => Format.Checksum(Item(id))).ToArray();
+        foreach (var line in said) Console.WriteLine("      " + (line.Length > 0 ? line : "(nothing)"));
+        Check(said[0] == "Verified: the file matches the SHA-256 you gave.", said[0]);
+        Check(said[1].StartsWith("The file does not match the SHA-256 you gave.", StringComparison.Ordinal), said[1]);
+        Check(said[2] == "Intact: the file matches the SHA-256 published next to it (SHA256SUMS on example.org).", said[2]);
+        Check(said[3].StartsWith("Intact: the file matches the MD5 you gave. MD5 is an old kind of checksum", StringComparison.Ordinal), said[3]);
+        Check(said[4] == "Not checked against the SHA-256 you gave. Another program was using the file, so it couldn't be read.", said[4]);
+        Check(said[5] == "" && said[6] == "It will be checked against the SHA-256 you gave when it has finished.", said[6]);
+
+        // The list: the Status column and the row's tooltip.
+        var main = shell.MainWindow;
+        ShowOffScreen(main);
+        await Task.Delay(700); // the window fills its list from a 500 ms timer
+        var list = Only<ListView>(main);
+        var row = list.Items.Cast<ListViewItem>().Single(r => r.Text == "mismatch.zip");
+        Check(row.SubItems[5].Text == "Checksum doesn't match" && row.ToolTipText.StartsWith(said[1], StringComparison.Ordinal), $"{row.SubItems[5].Text} / {row.ToolTipText}");
+    }, ChecksumList(@"C:\Downloads", sha));
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

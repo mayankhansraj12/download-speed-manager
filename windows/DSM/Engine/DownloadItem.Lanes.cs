@@ -9,6 +9,9 @@ namespace Dsm.Engine;
 /// later. Refused: the server doesn't give this file over it; not tried again in this run. Gone: Windows no longer has it.</summary>
 public enum LaneState { Joining, Active, Resting, Refused, Gone }
 
+/// <summary>One network of a running download, for the windows. Own: the route Windows chooses, which every download has.</summary>
+public readonly record struct LaneInfo(string Name, bool Own, bool Metered, LaneState State, string? Reason, int Connections, double Speed, long Bytes);
+
 /// <summary>An extra network of one run: its own connection limit, speeds, redirect target and validators.</summary>
 internal sealed class Lane(NetLink link, int cap)
 {
@@ -64,6 +67,21 @@ public sealed partial class DownloadItem
     private Action? _replan;                     // guarded by _sync: set while the segmented transfer runs
     private long _ownBytes;                      // guarded by _sync: written over the own route in this run
     private string? _lanesWhy;                   // guarded by _sync: why no extra network is used, when one was wanted
+
+    /// <summary>Why no extra network is used although Options asks for it; null when one is, or none was wanted.</summary>
+    public string? NetworksNote { get { lock (_sync) return _lanesWhy; } }
+
+    /// <summary>The networks of this run: the own route first, then every extra one with what became of it.</summary>
+    public LaneInfo[] SnapshotLanes()
+    {
+        lock (_sync)
+        {
+            var list = new List<LaneInfo> { new("Windows' own route", true, false, LaneState.Active, null, ActiveOn(null), 0, _ownBytes) };
+            foreach (var lane in _lanes)
+                list.Add(new LaneInfo(lane.Link.Name, false, lane.Link.Metered, lane.State, lane.Reason, ActiveOn(lane), lane.Speed, lane.Bytes));
+            return [.. list];
+        }
+    }
 
     /// <summary>Connections working over <paramref name="lane"/> (null: the own route). Caller holds _sync.</summary>
     private int ActiveOn(Lane? lane)

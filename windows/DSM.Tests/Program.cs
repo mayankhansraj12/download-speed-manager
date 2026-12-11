@@ -123,6 +123,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a resume that finds another file asks before starting over", ResumeAsksFirst),
     ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("a redirect target that expires is asked for again", RedirectTargetExpires),
+    ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
@@ -2597,6 +2598,37 @@ static async Task KeepAwakeWithWindows()
 }
 
 // ---- 1.6.0: the windows and the match ---------------------------------------------------------------
+
+static Task RefreshMatchRules()
+{
+    const long Size = 5_046_586_573;
+    DownloadItem Item(DownloadStatus status = DownloadStatus.Error, bool expired = true) => new(new DownloadRecord
+    {
+        Url = "https://cdn.example.com/f/movie.mkv?sig=old", FileName = "Movie.mkv", Folder = @"C:\Downloads", Status = status, Size = Size, Received = MB,
+        LinkExpired = expired, FirstAddress = "https://files.example.org/get/film.mkv",
+    });
+    int Score(string url, string? name, long? size, bool open, DownloadItem? d = null) => RefreshMatch.Score(d ?? Item(), new Uri(url), name, size, open);
+
+    // With the window open, one sign is enough.
+    Check(Score("https://cdn.example.com/f/movie.mkv?sig=new", "x.bin", null, true) > 0, "the same path on the same host");
+    Check(Score("https://files.example.org/get/film.mkv?t=2", "x.bin", null, true) > 0, "the path of the first address");
+    Check(Score("https://other.example.net/a", "x.bin", Size, true) > 0, "the same size");
+    Check(Score("https://other.example.net/a", "movie (1).MKV", null, true) > 0, "the same name, numbered and in another case");
+    Check(Score("https://other.example.net/dl/movie.mkv?x=1", null, null, true) > 0, "no name: the last part of the address");
+    Check(Score("https://other.example.net/a", "x.bin", null, true) == 0, "nothing in common");
+    Check(Score("https://cdn.example.com/f/movie.mkv", "movie.mkv", Size - 1, true) == 0, "another known size never fits");
+    Check(Score("https://cdn.example.com/f/movie.mkv", "movie.mkv", Size, true, Item(DownloadStatus.Completed)) == 0, "a complete download never fits");
+    Check(Score("https://cdn.example.com/f/movie.mkv", "movie.mkv", Size, true) > Score("https://other.example.net/a", "x.bin", Size, true), "more signs score higher");
+
+    // Without it: the same host, the same size, and the same name or path, for a download whose link stopped working.
+    Check(Score("https://cdn.example.com/f/movie.mkv?sig=new", "x.bin", Size, false) > 0, "host, size and path");
+    Check(Score("https://cdn.example.com/other", "movie.mkv", Size, false) > 0, "host, size and name");
+    Check(Score("https://cdn7.example.com/f/movie.mkv", "movie.mkv", Size, false) == 0, "another host");
+    Check(Score("https://cdn.example.com/f/movie.mkv", "movie.mkv", null, false) == 0, "no size");
+    Check(Score("https://cdn.example.com/x", "x.bin", Size, false) == 0, "the size alone");
+    Check(Score("https://cdn.example.com/f/movie.mkv", "movie.mkv", Size, false, Item(DownloadStatus.Paused, expired: false)) == 0, "a download whose link works");
+    return Task.CompletedTask;
+}
 
 static Task HostPassesSize()
 {

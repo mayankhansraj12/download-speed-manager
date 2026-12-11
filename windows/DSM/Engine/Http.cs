@@ -27,6 +27,8 @@ public sealed class RangeReplyError(string message, long? total = null) : IOExce
 /// <summary>A local file problem (disk full, drive gone). Never retried: fetching the bytes again can't help.</summary>
 public sealed class StorageError(string message, Exception? inner = null) : IOException(message, inner);
 
+public enum ValidatorMatch { None, Same, Differ }
+
 public sealed record ProbeResult(Uri FinalUri, long? Size, bool Resumable, string? ETag, string? LastModified,
     string? ContentType, string FileName);
 
@@ -200,6 +202,19 @@ public static partial class Http
     public static bool SameValidators(string? etag, string? lastModified, string? otherETag, string? otherLastModified) =>
         (etag is null || otherETag is null || etag == otherETag)
         && (lastModified is null || otherLastModified is null || lastModified == otherLastModified);
+
+    /// <summary>What two addresses' validators say about each other. Differ: a tag or a date both have is not the same.
+    /// Same: a strong tag or a date both have is. None: nothing in common to compare.</summary>
+    public static ValidatorMatch CompareValidators(string? etag, string? lastModified, string? otherETag, string? otherLastModified)
+    {
+        static bool Weak(string tag) => tag.StartsWith("W/", StringComparison.Ordinal);
+        static string Opaque(string tag) => Weak(tag) ? tag[2..] : tag;
+        if (etag is not null && otherETag is not null && Opaque(etag) != Opaque(otherETag)) return ValidatorMatch.Differ;
+        if (lastModified is not null && otherLastModified is not null && lastModified != otherLastModified) return ValidatorMatch.Differ;
+        if (etag is not null && otherETag is not null && !Weak(etag) && !Weak(otherETag)) return ValidatorMatch.Same;
+        if (lastModified is not null && otherLastModified is not null) return ValidatorMatch.Same;
+        return ValidatorMatch.None;
+    }
 
     /// <summary>Discover size, range support, validators and a file name without downloading the body.</summary>
     public static async Task<ProbeResult> ProbeAsync(Uri url, IReadOnlyDictionary<string, string> headers, CancellationToken ct)

@@ -114,6 +114,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("keep-awake rules", KeepAwakeRules),
     ("keep-awake follows the downloads", KeepAwakeFollowsDownloads),
     ("keep-awake with the real Windows request", KeepAwakeWithWindows),
+    ("samples lie in what was downloaded, and validators are compared", SameFileRules),
     ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
     ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
     ("a name with an ampersand is shown whole", AmpersandNames),
@@ -2583,6 +2584,52 @@ static async Task KeepAwakeWithWindows()
         KeepAwake.Apply = apply;
         KeepAwake.Reset();
     }
+}
+
+static Task SameFileRules()
+{
+    const string Date1 = "Tue, 01 Dec 2026 10:00:00 GMT", Date2 = "Wed, 02 Dec 2026 10:00:00 GMT";
+    var cases = new (string? E1, string? L1, string? E2, string? L2, ValidatorMatch Expect)[]
+    {
+        ("\"a\"", null, "\"a\"", null, ValidatorMatch.Same),
+        ("\"a\"", null, "\"b\"", null, ValidatorMatch.Differ),
+        ("\"a\"", null, "W/\"a\"", null, ValidatorMatch.None),
+        ("W/\"a\"", null, "W/\"b\"", null, ValidatorMatch.Differ),
+        ("W/\"a\"", Date1, "\"a\"", Date1, ValidatorMatch.Same),
+        ("\"a\"", Date1, "\"a\"", Date2, ValidatorMatch.Differ),
+        (null, Date1, null, Date1, ValidatorMatch.Same),
+        (null, Date1, null, Date2, ValidatorMatch.Differ),
+        ("\"a\"", null, null, Date1, ValidatorMatch.None),
+        (null, null, "\"a\"", Date1, ValidatorMatch.None),
+        (null, null, null, null, ValidatorMatch.None),
+    };
+    foreach (var c in cases)
+        Check(Http.CompareValidators(c.E1, c.L1, c.E2, c.L2) == c.Expect, $"({c.E1}, {c.L1}) and ({c.E2}, {c.L2}): {Http.CompareValidators(c.E1, c.L1, c.E2, c.L2)}");
+
+    const int L = 16 * KB;
+    // Four ranges of 1 MiB: the first finished, the second half done, the third untouched, the fourth a quarter done.
+    SegmentState[] segments = [new(0, MB - 1, MB), new(MB, 2 * MB - 1, MB / 2), new(2 * MB, 3 * MB - 1, 0), new(3 * MB, 4 * MB - 1, MB / 4)];
+    (long Start, long End)[] runs = [(0, MB + MB / 2), (3 * MB, 3 * MB + MB / 4)];
+    var seed = new Random(7);
+    for (var round = 0; round < 50; round++)
+    {
+        var plan = Segments.SamplePlan(segments, 24, L, seed.NextInt64);
+        Check(plan.Count is > 3 and <= 24, $"{plan.Count} samples");
+        Check(plan.All(s => runs.Any(r => s.Start >= r.Start && s.Start + s.Length <= r.End)), "a sample lies outside what was downloaded");
+        Check(plan.Contains(new Segments.Sample(0, L)), "the head of the file is compared");
+        Check(plan.Contains(new Segments.Sample(MB + MB / 2 - L, L)) && plan.Contains(new Segments.Sample(3 * MB + MB / 4 - L, L)), "the ends of the runs are compared");
+        Check(!plan.Contains(new Segments.Sample(MB - L, L)) || plan.IndexOf(new Segments.Sample(MB - L, L)) >= 3, "the end of a finished range inside a run is no frontier");
+        for (var i = 0; i < plan.Count; i++)
+            for (var j = i + 1; j < plan.Count; j++)
+                Check(plan[i].Start + plan[i].Length <= plan[j].Start || plan[j].Start + plan[j].Length <= plan[i].Start, "two samples overlap");
+    }
+    Check(Segments.SamplePlan(segments, 8, L).Count == 8, "never more than asked for");
+    Check(Segments.SamplePlan([new(0, MB - 1, 0)], 8, L).Count == 0, "nothing downloaded, nothing to compare");
+    var small = Segments.SamplePlan([new(0, MB - 1, 1000)], 8, L);
+    Check(small.Count == 1 && small[0] == new Segments.Sample(0, 1000), $"a small part is compared whole: {string.Join(", ", small)}");
+    var fixedPlan = Segments.SamplePlan(segments, 8, L, n => n / 2);
+    Check(fixedPlan.SequenceEqual(Segments.SamplePlan(segments, 8, L, n => n / 2)), "the same random numbers give the same plan");
+    return Task.CompletedTask;
 }
 
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>

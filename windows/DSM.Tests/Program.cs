@@ -199,6 +199,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a server's digest headers are used, and never against the user's own value", DigestHeaders),
     ("a checksum published next to the address is found, without the sign-in", ChecksumFileLookup),
     ("the list, Properties and the completion dialog say what the checksum found", ChecksumShown),
+    ("the Checksum window checks, copies, pastes and offers what to do about a mismatch", ChecksumWindow),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -3497,6 +3498,7 @@ static List<Form> AppWindows(Shell shell, DownloadQueue queue)
         new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.ExitApp, "All downloads have finished.", "A note.", 60),
         new CountdownForm(shell, WhenDone.Sleep, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.Hibernate, "All downloads have finished.", null, 60),
         new LimitRuleForm(shell, null), new StartAtForm(shell, [paused]),
+        new ChecksumForm(shell, paused), new ChecksumForm(shell, done),
         new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe", StartAt: DateTime.Today.AddDays(1).AddHours(1)), shell.AppIcon),
     };
     windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
@@ -3672,6 +3674,8 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
         "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Download later", "Start download", "Cancel");
     Expect(new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe", StartAt: DateTime.Today.AddDays(1).AddHours(1)), shell.AppIcon),
         "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Start time", "Download later", "Schedule download", "Cancel");
+    Expect(new ChecksumForm(shell, queue.Find("a1")!), "Expected checksum", "SHA-256 of the file", "Check now", "Close");
+    Expect(new ChecksumForm(shell, queue.Find("a2")!), "Expected checksum", "SHA-256 of the file", "Save", "Close");
     Expect(new ProgressForm(shell, queue.Find("a2")!),
         "Limit this download to", "Close this window when the download finishes", "Show connections", "Resume", "Stop");
     Expect(new ProgressForm(shell, queue.Find("a1")!),
@@ -6245,6 +6249,46 @@ static Task ChecksumShown()
         Check(row.SubItems[5].Text == "Checksum doesn't match" && row.ToolTipText.StartsWith(said[1], StringComparison.Ordinal), $"{row.SubItems[5].Text} / {row.ToolTipText}");
     }, ChecksumList(@"C:\Downloads", sha));
 }
+
+static Task ChecksumWindow() => WithTemp(async folder =>
+{
+    var body = RandomNumberGenerator.GetBytes(3 * MB);
+    var sha = Sha(body);
+    foreach (var name in new[] { "plain.zip", "mismatch.zip" }) File.WriteAllBytes(Path.Combine(folder, name), body);
+    var heard = new List<string>();
+    Announcer.Heard = (text, _) => heard.Add(text);
+    try
+    {
+        await OnUi(async (shell, queue, _) =>
+        {
+            var plain = queue.Find("n1")!;
+            var form = shell.ShowChecksum(plain);
+            Check(ReferenceEquals(form, shell.ShowChecksum(plain)), "one Checksum window per download");
+            ShowOffScreen(form);
+            TextBox Box(string name) => AllControls(form).OfType<TextBox>().Single(b => b.AccessibilityObject.Name == name);
+            Button Press(string text) => AllControls(form).OfType<Button>().Single(b => b.Text == text);
+            Label Line(Color color) => AllControls(form).OfType<Label>().Where(l => l.Visible && l.ForeColor == color).Last();
+            var (expected, actual) = (Box("Expected checksum"), Box("SHA-256 of the file"));
+            Check(actual.Text == "Not worked out yet" && actual.ReadOnly, actual.Text);
+
+            expected.Text = "hello";
+            Check(expected.AccessibleDescription!.Contains("isn't a checksum") && Line(Theme.DangerText).Text == expected.AccessibleDescription, "what is wrong with the text is under the field, and read with it");
+            Press("Check &now").PerformClick();
+            Check(plain.Expected is null && !plain.Verifying && heard.Last().Contains("isn't a checksum"), "text that isn't a checksum was accepted");
+
+            // Nothing expected: Check now works out the SHA-256, for showing and copying.
+            expected.Text = "";
+            Press("Check &now").PerformClick();
+            await WaitUntil(() => !plain.Verifying && plain.Sha256 is not null, "the hash");
+            form.ShowState();
+            Check(actual.Text == sha && heard.Last() == "The SHA-256 is worked out.", $"{actual.Text} / {heard.Last()}");
+        }, ChecksumList(folder, sha));
+    }
+    finally
+    {
+        Announcer.Heard = null;
+    }
+});
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

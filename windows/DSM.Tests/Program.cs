@@ -147,6 +147,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a contrast theme draws with the system's colours only", ContrastTheme),
     ("no colour outside the palette", NoColourOutsideThePalette),
     ("a contrast switch builds the main window again", ContrastSwitchRebuilds),
+    ("the queue reads the time from a clock tests can set", QueueClock),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -3934,6 +3935,32 @@ static Task DpiModeSetting() => WithTemp(dir =>
     Check(!File.ReadAllText(file).Contains("startDpiMode", StringComparison.OrdinalIgnoreCase), "a worked-out value was saved as a setting");
     foreach (var odd in new[] { "", "PerMonitor", "Unaware", "nonsense" })
         Check(new AppSettings { DpiMode = odd }.StartDpiMode == HighDpiMode.SystemAware, $"'{odd}' must mean SystemAware");
+    return Task.CompletedTask;
+});
+
+// ---- Scheduler ---------------------------------------------------------------------------------
+
+/// <summary>A time in December 2026 on the wall clock. The 14th is a Monday.</summary>
+static DateTime At(int day, int hour, int minute = 0, int second = 0) => new(2026, 12, day, hour, minute, second);
+
+static Task QueueClock() => WithDataDir(_ =>
+{
+    var clock = new ManualClock(At(14, 1, 30));
+    var queue = new DownloadQueue(new AppSettings(), clock);
+    Check(queue.Now == At(14, 1, 30) && queue.Now.Kind == DateTimeKind.Unspecified, $"the queue's time is {queue.Now:o}");
+    clock.Advance(TimeSpan.FromMinutes(90));
+    Check(queue.Now == At(14, 3), "the clock moves on when told to");
+    Check(new DownloadQueue(new AppSettings()).Clock == TimeProvider.System, "the app uses the system's clock");
+
+    // Central European Time: on 28 March 2027 the clock goes from 02:00 to 03:00, on 31 October 2027 from 03:00 back to 02:00.
+    var zone = TimeZoneInfo.FindSystemTimeZoneById("Central European Standard Time");
+    Check(zone.IsInvalidTime(new DateTime(2027, 3, 28, 2, 30, 0)) && zone.IsAmbiguousTime(new DateTime(2027, 10, 31, 2, 30, 0)), "the zone's rules are not the ones this test expects");
+    Check(Schedule.ToUtc(new DateTime(2027, 3, 28, 2, 30, 0), zone) == new DateTime(2027, 3, 28, 1, 0, 0), "a skipped time is the moment of the jump");
+    Check(Schedule.ToUtc(new DateTime(2027, 10, 31, 2, 30, 0), zone) == new DateTime(2027, 10, 31, 0, 30, 0), "a time shown twice is the first of the two");
+    Check(Schedule.ToUtc(new DateTime(2027, 6, 1, 2, 30, 0), zone) == new DateTime(2027, 6, 1, 0, 30, 0), "an ordinary time");
+    var berlin = new ManualClock(new DateTime(2027, 3, 28, 1, 59, 59), zone);
+    berlin.Advance(TimeSpan.FromSeconds(1));
+    Check(berlin.Local == new DateTime(2027, 3, 28, 3, 0, 0), $"the wall clock jumps: {berlin.Local}");
     return Task.CompletedTask;
 });
 

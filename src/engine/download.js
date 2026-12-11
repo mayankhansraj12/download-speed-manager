@@ -10,7 +10,7 @@ import {
   nameRisk, probe, request, sameValidators, sanitizeFileName,
 } from "./http-client.js";
 import { Throttle, sleep } from "./throttle.js";
-import { fileStamp, fromSaved } from "./checksum.js";
+import { fileStamp, fromSaved, hashFile } from "./checksum.js";
 import {
   insertSegment, isDone, planSegments, receivedBytes, serializeSegments, splitForHelper, validSegments,
 } from "./segments.js";
@@ -168,6 +168,7 @@ export class Download extends EventEmitter {
   #park = null; // set while the segmented transfer runs
   #poke = null; // ends the current sleep of a wait
   #poked = false; // a nudge arrived while no wait was sleeping
+  #finishing = false; // the transfer is done: no more resume saves
   #verifyDone = 0;
   #verifyTotal = 0;
   #epoch = 0; // counts start(), cancel() and startOver(): a check of a new address applies only if none came since
@@ -326,6 +327,34 @@ export class Download extends EventEmitter {
     if (!current) this.hashes = {};
     this.verify = this.#compare();
     this.emit("details", this);
+  }
+
+  #hash(path, signal) {
+    return hashFile(path, this.#wanted(), {
+      signal,
+      afterBlock: this.tuning.afterHashBlock,
+      onProgress: (done, total) => { [this.#verifyDone, this.#verifyTotal] = [done, total]; },
+    });
+  }
+
+  /**
+   * The transfer is done and the file still has its .part name: hash it and note what was found. This never fails the
+   * download: a mismatch is a result the list shows, and a check that can't be made, or is stopped, leaves "not checked".
+   */
+  async #verifyFinished(signal) {
+    if (!this.expected) return;
+    this.#phase(true);
+    try {
+      this.hashes = await this.#hash(this.partPath, signal);
+      this.verifyNote = null;
+      this.verify = this.#compare();
+    } catch (err) {
+      this.hashes = {};
+      this.verify = "unknown";
+      this.verifyNote = signal.aborted ? "The check was stopped before it finished." : `The file couldn't be read. ${sentence(err.message)}`;
+    } finally {
+      this.#phase(false);
+    }
   }
 
   toJSON() {
@@ -560,6 +589,7 @@ export class Download extends EventEmitter {
   async #run(signal) {
     this.#lastTick = Date.now();
     this.#poked = false;
+    this.#finishing = false;
     // A new run makes a new file: what was found about the old one no longer applies, nor what a server said about it.
     [this.hashes, this.checked, this.verify, this.verifyNote] = [{}, null, null, null];
     if (this.expectedFrom !== "you") this.expected = this.expectedFrom = this.expectedWhere = null;
@@ -626,9 +656,15 @@ export class Download extends EventEmitter {
         await fh.close();
       }
 
+      // The check below can take minutes. The sidecar says "everything is here" first, so a crash in the middle costs a
+      // second check and not a second download; after that it is not written again.
+      await this.#saveState(true);
+      this.#finishing = true;
       await this.#saving;
+      await this.#verifyFinished(signal); // while the file still has its .part name
       await rename(this.partPath, this.targetPath);
       await rm(this.metaPath, { force: true });
+      this.checked = Object.keys(this.hashes).length ? await fileStamp(this.targetPath) : null;
       this.headers = withoutSecrets(this.headers); // a finished download needs no sign-in: gone from memory and the next save
       this.completedAt = Date.now();
       this.#setStatus("completed");
@@ -1100,7 +1136,7 @@ export class Download extends EventEmitter {
   }
 
   #saveState(force = false) {
-    if (!this.resumable || !this.fileName || !this.segments.length) return this.#saving;
+    if (!this.resumable || !this.fileName || !this.segments.length || this.#finishing) return this.#saving;
     const now = Date.now();
     if (!force && now - this.#lastSave < SAVE_INTERVAL_MS) return this.#saving;
     this.#lastSave = now;

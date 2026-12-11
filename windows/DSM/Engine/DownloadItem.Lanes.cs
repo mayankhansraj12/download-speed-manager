@@ -28,7 +28,12 @@ internal sealed class Lane(NetLink link, int cap)
 
 public sealed partial class DownloadItem
 {
+    /// <summary>Bytes written over metered networks since the app started, by every download together.</summary>
+    public static long MeteredBytes => Interlocked.Read(ref _meteredBytes);
+    private static long _meteredBytes;
+
     private readonly List<Lane> _lanes = [];     // guarded by _sync: the extra networks of this run, in the order they came
+    private long _ownBytes;                      // guarded by _sync: written over the own route in this run
 
     /// <summary>Connections working over <paramref name="lane"/> (null: the own route). Caller holds _sync.</summary>
     private int ActiveOn(Lane? lane)
@@ -61,4 +66,13 @@ public sealed partial class DownloadItem
 
     /// <summary>The speed a new connection on this lane can expect: what its own connections manage, when that is known.</summary>
     private double HelperSpeed(Lane? lane) => lane is { ConnSpeed: > 0 } ? Math.Max(lane.ConnSpeed, MinHelperSpeed) : HelperSpeed();
+
+    /// <summary>Count bytes written over an extra network. Caller holds _sync.</summary>
+    private static void Count(Lane lane, int bytes)
+    {
+        lane.WindowBytes += bytes;
+        lane.Bytes += bytes;
+        lane.Failures = 0;
+        if (lane.Link.Metered) Interlocked.Add(ref _meteredBytes, bytes);
+    }
 }

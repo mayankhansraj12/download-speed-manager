@@ -364,15 +364,18 @@ public sealed partial class DownloadItem
         {
             long before;
             Uri? target;
+            Lane? lane;
             lock (_sync)
             {
                 if (seg.IsDone || _gate is not null) return; // done, or the download waits: the range goes back to the pool
+                lane = seg.Lane;
+                if (lane is { State: not LaneState.Active }) return; // its network was closed: another one takes the range
                 before = seg.Received;
-                target = FinalUrl;
+                target = lane is null ? FinalUrl : lane.FinalUrl;
             }
             try
             {
-                await FetchRangeAsync(seg, file, target, ct);
+                await FetchRangeAsync(seg, file, target, lane, ct);
                 lock (_sync)
                 {
                     if (seg.Received == before && !seg.IsDone)
@@ -468,7 +471,7 @@ public sealed partial class DownloadItem
         }
     }
 
-    private async Task FetchRangeAsync(Segment seg, SafeFileHandle file, Uri? target, CancellationToken ct)
+    private async Task FetchRangeAsync(Segment seg, SafeFileHandle file, Uri? target, Lane? lane, CancellationToken ct)
     {
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct); // stall detector / takeover cancel this
         long from, to;
@@ -486,12 +489,15 @@ public sealed partial class DownloadItem
         try
         {
             // The redirect target is asked directly: the sign-in stays with the site the download was added for.
-            var (response, finalUri) = await Http.GetAsync(target ?? new Uri(Url), Headers, from, to, _validator, attempt.Token, credentialsFor: new Uri(Url));
+            // An extra network sends the validator its own route gave it, and its reply is held against that one.
+            var (response, finalUri) = await Http.GetAsync(target ?? new Uri(Url), Headers, from, to, lane is null ? _validator : lane.Validator,
+                attempt.Token, credentialsFor: new Uri(Url), via: lane?.Link);
             using (response)
             {
                 var code = (int)response.StatusCode;
                 if (code >= 400 && code != 416) throw new HttpStatusError(code, finalUri.Host);
-                Http.CheckRange(response, from, Size!.Value, ETag, LastModified); // nothing from a reply that doesn't fit is written
+                // Nothing from a reply that doesn't fit is written.
+                Http.CheckRange(response, from, Size!.Value, lane is null ? ETag : lane.ETag, lane is null ? LastModified : lane.LastModified);
 
                 await using var stream = await response.Content.ReadAsStreamAsync(attempt.Token);
                 while (true)
@@ -528,6 +534,8 @@ public sealed partial class DownloadItem
                         _lastProgressAt = seg.LastDataAt;
                         Received += count;
                         _windowBytes += count;
+                        if (lane is null) _ownBytes += count;
+                        else Count(lane, count);
                         if (seg.IsDone) break;
                     }
                 }

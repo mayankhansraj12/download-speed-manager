@@ -23,6 +23,7 @@ public sealed partial class DownloadItem
             _poke = new(TaskCreationOptions.RunContinuationsAsynchronously); // a nudge from an earlier run says nothing now
         }
         Mark = null;
+        ForgetCheck();
         LastTryAt = DateTime.Now;
         using var timer = new System.Threading.Timer(_ => Tick(), null, 1000, 1000);
         NetworkWatch.Changed += OnNetworkChanged;
@@ -113,9 +114,15 @@ public sealed partial class DownloadItem
                 }
             }
 
+            // The check below can take minutes. The sidecar says "everything is here" first, so a crash in the middle
+            // costs a second check and not a second download.
+            await SaveStateAsync(force: true);
             lock (_sync) _finishing = true;
             await _saveLock.WaitAsync(CancellationToken.None); // let an in-flight resume save finish
             _saveLock.Release();
+
+            // Checksum: compared while the file still has its .part name, so nothing opens it by its real name before.
+            await VerifyFinishedAsync(ct);
 
             // Mark of the Web: stamped before the final name exists, then checked by Windows under that name.
             var source = (FinalUrl ?? new Uri(Url)).AbsoluteUri;
@@ -135,6 +142,7 @@ public sealed partial class DownloadItem
                 ? MarkResult.Marked // Windows managed what our own write could not
                 : stamp;
 
+            StampChecked(); // after the mark: writing it changes the file's time
             ForgetSecrets();
             CompletedAt = DateTime.Now;
             Speed = 0;

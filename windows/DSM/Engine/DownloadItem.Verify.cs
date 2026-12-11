@@ -2,7 +2,13 @@ namespace Dsm.Engine;
 
 public sealed partial class DownloadItem
 {
+    // One file is hashed at a time. Two passes over one hard disk take longer together than one after the other, and a
+    // pass keeps a processor core busy.
+    private static readonly SemaphoreSlim OnePass = new(1, 1);
+
     private readonly Dictionary<string, string> _hashes = []; // guarded by _sync: what the file hashed to, by algorithm
+    private long _verifyDone;
+    private long _verifyTotal;
 
     /// <summary>What the file should hash to, or null when nobody said.</summary>
     public Checksum? Expected { get; private set; }
@@ -24,6 +30,16 @@ public sealed partial class DownloadItem
 
     /// <summary>True during the first part of that: the search for a published checksum.</summary>
     public bool LookingForChecksum { get; private set; }
+
+    /// <summary>How far the pass over the file is, 0 to 1; null when none is running.</summary>
+    public double? VerifyFraction
+    {
+        get
+        {
+            var total = Volatile.Read(ref _verifyTotal);
+            return Verifying && !LookingForChecksum && total > 0 ? Math.Min(1, (double)Volatile.Read(ref _verifyDone) / total) : null;
+        }
+    }
 
     /// <summary>The size and the time of last change the finished file had when it was hashed.</summary>
     public (long Size, DateTime WriteUtc)? CheckedStamp { get; private set; }
@@ -58,11 +74,120 @@ public sealed partial class DownloadItem
     public bool HashIsCurrent() =>
         Status == DownloadStatus.Completed && TargetPath is { } path && CheckedStamp is { } stamp && FileHasher.Stamp(path) == stamp;
 
+    /// <summary>The transfer is done and the file still has its .part name. Find out what it should hash to, hash it, and
+    /// note what was found. This never fails the download: a mismatch is a result the list shows, and a check that can't
+    /// be made, or is stopped, leaves the file "not checked".</summary>
+    private async Task VerifyFinishedAsync(CancellationToken ct)
+    {
+        try
+        {
+            if (Expected is not { } expected) return;
+            Phase(verifying: true, looking: false);
+            Remember(await HashAsync(PartPath, Wanted(), ct));
+        }
+        catch (OperationCanceledException)
+        {
+            NotChecked("The check was stopped before it finished.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            NotChecked(Unreadable(ex));
+        }
+        finally
+        {
+            Phase(verifying: false, looking: false);
+        }
+    }
+
+    /// <summary>Under its final name: note which file the hashes belong to.</summary>
+    private void StampChecked()
+    {
+        bool any;
+        lock (_sync) any = _hashes.Count > 0;
+        CheckedStamp = any && TargetPath is { } path ? FileHasher.Stamp(path) : null;
+    }
+
+    /// <summary>A new run makes a new file: what was found about the old one no longer applies.</summary>
+    private void ForgetCheck()
+    {
+        lock (_sync)
+        {
+            _hashes.Clear();
+            Verify = VerifyState.None;
+            VerifyNote = null;
+            if (ExpectedFrom != ChecksumFrom.You) Expected = null; // what a server said belongs to the run it was said in
+        }
+        CheckedStamp = null;
+    }
+
+    private void Remember(Dictionary<string, string> hashes)
+    {
+        lock (_sync)
+        {
+            _hashes.Clear();
+            foreach (var (algorithm, hex) in hashes) _hashes[algorithm] = hex;
+            VerifyNote = null;
+            Verify = Compare();
+        }
+    }
+
+    private void NotChecked(string why)
+    {
+        lock (_sync)
+        {
+            _hashes.Clear();
+            Verify = Expected is null ? VerifyState.None : VerifyState.Unknown;
+            VerifyNote = Expected is null ? null : why;
+        }
+    }
+
     /// <summary>Caller holds _sync.</summary>
     private VerifyState Compare() =>
         Expected is { } expected && _hashes.TryGetValue(expected.Algorithm, out var have)
             ? (have == expected.Hex ? VerifyState.Verified : VerifyState.Mismatch)
             : VerifyState.None;
+
+    /// <summary>SHA-256 always, for showing and copying, and the expected algorithm when it is another one.</summary>
+    private string[] Wanted() => Expected is { Algorithm: not "sha256" } expected ? [expected.Algorithm, "sha256"] : ["sha256"];
+
+    private void Phase(bool verifying, bool looking)
+    {
+        if (Verifying == verifying && LookingForChecksum == looking) return;
+        if (!verifying || looking)
+        {
+            Volatile.Write(ref _verifyDone, 0);
+            Volatile.Write(ref _verifyTotal, 0);
+        }
+        Verifying = verifying;
+        LookingForChecksum = looking;
+        Raise(DetailsChanged, "DetailsChanged handler");
+    }
+
+    private async Task<Dictionary<string, string>> HashAsync(string path, IReadOnlyCollection<string> algorithms, CancellationToken ct)
+    {
+        await OnePass.WaitAsync(ct);
+        try
+        {
+            // A thread of its own, below the others: the windows and the running transfers come first.
+            return await Task.Factory.StartNew(() =>
+            {
+                Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
+                return FileHasher.Hash(path, algorithms, (done, total) =>
+                {
+                    Volatile.Write(ref _verifyDone, done);
+                    Volatile.Write(ref _verifyTotal, total);
+                }, ct);
+            }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+        finally
+        {
+            OnePass.Release();
+        }
+    }
+
+    private static string Unreadable(Exception ex) => (ex.HResult & 0xFFFF) is 32 or 33
+        ? "Another program was using the file, so it couldn't be read."
+        : $"The file couldn't be read. {Sentence(ex.Message)}";
 
     /// <summary>The checksum fields of a saved record. A finished file keeps what was found about it; anything else only
     /// what is expected. Values this version doesn't know are read as "nothing".</summary>

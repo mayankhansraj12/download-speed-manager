@@ -1749,3 +1749,39 @@ test("a check that is stopped leaves a finished download; it can be made later",
     await srv.close();
   }
 });
+
+test("one connection hashes the file as it writes it; a resumed download is checked as it is on disk", async () => {
+  const body = randomBytes(6 * MB);
+  const srv = await serve(body, { delayFor: () => 10 });
+  try {
+    await withTemp(async (dir) => {
+      let passes = 0;
+      const counting = { tuning: { afterHashBlock: () => { passes++; } } };
+      const single = new Download({ url: `${srv.base}/norange`, dir, connections: 8, checksum: `sha256:${sha(body)}`, checksumFrom: "you" }, counting);
+      await single.start();
+      assert.equal(single.status, "completed", single.error);
+      assert.equal(single.verify, "verified");
+      assert.equal(passes, 0, "hashed on the way, not read again");
+      const plain = new Download({ url: `${srv.base}/norange`, dir, connections: 8 }, counting);
+      await plain.start();
+      assert.equal(plain.verify, null);
+      assert.equal(plain.toJSON().sha256, sha(body), "nothing expected: the SHA-256 is there all the same");
+
+      const d = new Download({ url: `${srv.base}/file`, dir, connections: 4, checksum: `sha256:${sha(body)}`, checksumFrom: "you" });
+      const run = d.start();
+      await waitFor(() => d.received > 2 * MB, "some progress");
+      await d.pause();
+      await run;
+      // One byte of what the first run wrote goes wrong on the disk. No reply of the second run can show it.
+      const written = d.segments.find((s) => s.received > 0);
+      const part = await readFile(d.partPath);
+      part[written.start] ^= 0xff;
+      await writeFile(d.partPath, part);
+      await d.start();
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(d.verify, "mismatch", "the check reads the disk, not the network");
+    });
+  } finally {
+    await srv.close();
+  }
+});

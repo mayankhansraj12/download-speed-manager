@@ -167,7 +167,8 @@ foreach (var (name, run) in tests.Where(t => only is null ? !t.Name.StartsWith("
     catch (Exception ex)
     {
         failed++;
-        Console.WriteLine($"FAIL  {name}: {ex.Message}");
+        // A failed check says what it found; anything else is unexpected, and where it came from is what matters.
+        Console.WriteLine($"FAIL  {name}: {(ex is CheckFailed ? ex.Message : ex.ToString())}");
     }
 }
 try { Directory.Delete(testData, recursive: true); } catch { /* best effort */ }
@@ -3315,7 +3316,7 @@ static DownloadItem New(string url, string dir, int connections, long speedLimit
 
 static void Check(bool ok, string? message)
 {
-    if (!ok) throw new Exception(message ?? "check failed");
+    if (!ok) throw new CheckFailed(message ?? "check failed");
 }
 
 static bool Same(byte[] body, string path) => SHA256.HashData(body).SequenceEqual(SHA256.HashData(File.ReadAllBytes(path)));
@@ -3932,3 +3933,6 @@ static Task DpiModeSetting() => WithTemp(dir =>
         Check(new AppSettings { DpiMode = odd }.StartDpiMode == HighDpiMode.SystemAware, $"'{odd}' must mean SystemAware");
     return Task.CompletedTask;
 });
+
+/// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
+internal sealed class CheckFailed(string message) : Exception(message);

@@ -1,4 +1,6 @@
 // Checksums: reading what people copy, what servers say in headers, and hashing a file in one pass.
+import { createHash } from "node:crypto";
+import { open, stat } from "node:fs/promises";
 
 // name, bytes, label. SHA-256 first: it is the one shown, and the fastest on processors with SHA instructions.
 const KNOWN = [
@@ -9,6 +11,7 @@ const KNOWN = [
   ["md5", 16, "MD5"],
 ];
 export const SUPPORTED = "SHA-256, SHA-512, SHA-384, SHA-1 and MD5";
+const BLOCK = 1024 * 1024;
 const NOT_ONE = `That isn't a checksum this app can read. It reads ${SUPPORTED}, as the letters and digits a website shows.`;
 
 const bytesOf = (algorithm) => KNOWN.find(([name]) => name === algorithm)?.[1];
@@ -83,3 +86,73 @@ export function parseChecksum(text) {
   if (found.size === 1) return { checksum: [...found][0], problem: null };
   return { checksum: null, problem: found.size > 1 ? "That is more than one checksum. Paste the one for this file." : firstProblem ?? NOT_ONE };
 }
+
+/**
+ * The checksum a reply's headers give for the whole file, or null. Repr-Digest, Digest and x-goog-hash describe the whole
+ * file also in a reply that carries one part; Content-Digest and Content-MD5 describe what the reply carries, so they
+ * count only when that is the whole file (`whole`).
+ */
+export function fromHeaders(headers, whole) {
+  const found = [];
+  const take = (name) => {
+    const value = headers[name];
+    for (const item of String(Array.isArray(value) ? value.join(",") : value ?? "").split(",")) {
+      const at = item.indexOf("=");
+      const algorithm = at > 0 ? algorithmName(item.slice(0, at)) : null; // crc32c, unixsum and the like: null
+      const sum = algorithm ? fromBase64(algorithm, item.slice(at + 1).trim().replace(/^[:"]+|[:"]+$/g, "")) : null;
+      if (sum) found.push(sum);
+    }
+  };
+  take("repr-digest");
+  take("digest");
+  take("x-goog-hash");
+  if (whole) {
+    take("content-digest");
+    const md5 = headers["content-md5"] ? fromBase64("md5", String(headers["content-md5"]).trim()) : null;
+    if (md5) found.push(md5);
+  }
+  const rank = (sum) => KNOWN.findIndex(([name]) => sum.startsWith(`${name}:`));
+  return found.sort((a, b) => rank(a) - rank(b))[0] ?? null;
+}
+
+/** A file's size and time of last change: what tells whether it is still the file that was hashed. */
+export async function fileStamp(path) {
+  try {
+    const s = await stat(path);
+    return { size: s.size, mtimeMs: s.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The hashes of a file by algorithm, lower-case hex, in one pass of one megabyte at a time. Between two reads the event
+ * loop runs, so transfers in the same process keep going. `onProgress(done, total)`; `signal` stops it with its reason.
+ */
+export async function hashFile(path, algorithms, { signal, onProgress, afterBlock } = {}) {
+  const hashers = new Map([...new Set(algorithms)].map((a) => [a, createHash(a)]));
+  const fh = await open(path, "r");
+  try {
+    const { size } = await fh.stat();
+    const buffer = Buffer.allocUnsafe(BLOCK);
+    let at = 0;
+    onProgress?.(0, size);
+    for (;;) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await fh.read(buffer, 0, BLOCK, at);
+      if (!bytesRead) break;
+      const block = bytesRead === BLOCK ? buffer : buffer.subarray(0, bytesRead);
+      for (const hasher of hashers.values()) hasher.update(block);
+      at += bytesRead;
+      onProgress?.(at, size);
+      await afterBlock?.(at); // tests: slow the pass down
+    }
+    if (at !== size || (await fh.stat()).size !== size) throw new Error("The file changed while it was being checked.");
+    return Object.fromEntries([...hashers].map(([a, h]) => [a, h.digest("hex")]));
+  } finally {
+    await fh.close();
+  }
+}
+
+/** The value a digest would have if it described nothing, or only these bytes (a server that misreads the Digest header). */
+export const digestOf = (algorithm, bytes) => createHash(algorithm).update(bytes).digest("hex");

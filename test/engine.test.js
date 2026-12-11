@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { ADDRESS_CHANGED, Download, FILE_CHANGED, NO_RESUME, WEB_PAGE_INSTEAD, samplePlan } from "../src/engine/download.js";
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
-import { isLegacy, parseChecksum } from "../src/engine/checksum.js";
+import { fromHeaders, isLegacy, parseChecksum } from "../src/engine/checksum.js";
 import {
   DECOYS, HttpError, PROGRAMS, RangeReplyError, USER_AGENT, checkRange, compareValidators, fileNameFrom, fitName, isNoRoute, isTransport,
   nameRisk, sameValidators, sanitizeFileName,
@@ -1665,4 +1665,13 @@ test("checksums are read the way they are copied, and from headers", () => {
   assert.match(parseChecksum("https://example.com/files/tool.zip").problem, /isn't a checksum/);
   assert.match(parseChecksum(`${value}\n${sha(Buffer.from("other"))}`).problem, /more than one/);
   assert.ok(isLegacy("md5") && isLegacy("sha1") && !isLegacy("sha256"));
+
+  const md5 = createHash("md5").update("test").digest("base64");
+  assert.equal(fromHeaders({ "repr-digest": `sha-512=:${createHash("sha512").update("test").digest("base64")}:, sha-256=:${base64}:` }, false), want);
+  assert.equal(fromHeaders({ digest: `MD5=${md5}, SHA-256=${base64}` }, false), want);
+  assert.match(fromHeaders({ "x-goog-hash": `crc32c=O77zAQ==, md5=${md5}` }, false), /^md5:/);
+  assert.equal(fromHeaders({ "content-digest": `sha-256=:${base64}:`, "content-md5": md5 }, false), null, "about one part's content");
+  assert.match(fromHeaders({ "content-md5": md5 }, true), /^md5:/);
+  assert.equal(fromHeaders({ "repr-digest": "sha-256=:AAAA:" }, false), null);
+  assert.equal(fromHeaders({}, false), null);
 });

@@ -169,6 +169,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the scheduler asks to wake the PC for its next start, and only then", SchedulerWakes),
     ("the countdown: Cancel by default, and never after a sleep", CountdownRules),
     ("after the downloads: asked, counted down, done or cancelled", WhenDoneFlow),
+    ("a time is typed the way people type times", TimeBoxReads),
+    ("days are chosen from the usual sets, or one by one in the order of the week", DaysPickerValues),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -5041,6 +5043,62 @@ static Task WhenDoneFlow()
         }
     });
 }
+
+static Task TimeBoxReads()
+{
+    static string? Read(string text) => TimeBox.Parse(text)?.ToString("HH:mm", CultureInfo.InvariantCulture);
+    var culture = CultureInfo.CurrentCulture;
+    try
+    {
+        foreach (var name in new[] { "en-US", "en-GB", "de-DE", "en-IN", "fr-FR", "ja-JP" })
+        {
+            CultureInfo.CurrentCulture = new CultureInfo(name);
+            foreach (var (typed, means) in new[]
+            {
+                ("01:00", "01:00"), ("1:00", "01:00"), ("23:59", "23:59"), ("7", "07:00"), ("07", "07:00"), ("730", "07:30"), ("0730", "07:30"),
+                ("13.30", "13:30"), (" 9:05 ", "09:05"), ("1:30 pm", "13:30"), ("1:30 PM", "13:30"), ("12:00 am", "00:00"), ("0", "00:00"),
+            })
+                Check(Read(typed) == means, $"{name}: \"{typed}\" was read as {Read(typed) ?? "nothing"}");
+            foreach (var typed in new[] { "", "  ", "24:00", "25", "7:60", "760", "12345", "noon", "1:2:3:4", "-1" })
+                Check(Read(typed) is null, $"{name}: \"{typed}\" was read as {Read(typed)}");
+            // What the field shows is read back as the same time.
+            foreach (var time in new[] { new TimeOnly(0, 0), new TimeOnly(1, 0), new TimeOnly(12, 0), new TimeOnly(13, 45), new TimeOnly(23, 59) })
+                Check(TimeBox.Parse(TimeBox.Show(time)) == time, $"{name}: {time:HH:mm} is shown as \"{TimeBox.Show(time)}\" and read back as {Read(TimeBox.Show(time))}");
+        }
+    }
+    finally
+    {
+        CultureInfo.CurrentCulture = culture;
+    }
+    return Task.CompletedTask;
+}
+
+static Task DaysPickerValues() => OnUi((_, _, _) =>
+{
+    var culture = CultureInfo.CurrentCulture;
+    try
+    {
+        CultureInfo.CurrentCulture = new CultureInfo("en-US"); // a week that begins on Sunday
+        var days = new DaysPicker(once: true);
+        Check(days.Value == Days.All && (string)days.Choice.SelectedItem! == "Every day" && !days.List.Visible, "every day by default");
+        Check(days.Choice.Items.Cast<string>().SequenceEqual(["Every day", "Monday to Friday", "Saturday and Sunday", "Chosen days", "Only once (the next time)"]), "the choices");
+        days.Value = Days.Weekend;
+        Check(days.Choice.SelectedIndex == 2 && days.Value == Days.Weekend, "a usual set is chosen from the list");
+        days.Value = Days.Monday | Days.Sunday;
+        Check(days.Choice.SelectedIndex == 3 && days.List.Visible && days.Value == (Days.Monday | Days.Sunday), "other days are ticked one by one");
+        Check((string)days.List.Items[0] == CultureInfo.CurrentCulture.DateTimeFormat.GetAbbreviatedDayName(DayOfWeek.Sunday) && days.List.GetItemChecked(0) && days.List.GetItemChecked(1), "in the order of the user's week");
+        for (var i = 0; i < 7; i++) days.List.SetItemChecked(i, false);
+        Check(days.Value == Days.None, "none ticked");
+        days.Once = true;
+        Check(days.Once && days.Value == Days.All && !days.List.Visible, "once");
+        Check(!new DaysPicker().Choice.Items.Contains("Only once (the next time)"), "once is only offered when asked for");
+    }
+    finally
+    {
+        CultureInfo.CurrentCulture = culture;
+    }
+    return Task.CompletedTask;
+});
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

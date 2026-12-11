@@ -3484,6 +3484,14 @@ static DownloadRecord[] SampleList(string folder = @"C:\Downloads") =>
     new() { Id = "a4", Url = "http://example.com/files/invoice.pdf.exe", FileName = "invoice.pdf.exe", Folder = folder, Category = "Software", Status = DownloadStatus.Completed, Size = 700 * KB, Received = 700 * KB, CreatedAt = new DateTime(2026, 12, 9, 18, 0, 0) },
 ];
 
+/// <summary>A finished download whose file doesn't match its checksum: two windows look different for it.</summary>
+static DownloadItem Unmatched() => new(new DownloadRecord
+{
+    Id = "x1", Url = "http://example.com/files/wrong.zip", FileName = "wrong.zip", Folder = @"C:\Downloads", Category = "Archives",
+    Status = DownloadStatus.Completed, Size = 4 * KB, Received = 4 * KB,
+    Checksum = "sha256:" + new string('0', 64), ChecksumFrom = "You", Hashes = new() { ["sha256"] = new string('1', 64) },
+});
+
 /// <summary>Every window the app has, built for the sample list.</summary>
 static List<Form> AppWindows(Shell shell, DownloadQueue queue)
 {
@@ -3498,7 +3506,7 @@ static List<Form> AppWindows(Shell shell, DownloadQueue queue)
         new CountdownForm(shell, WhenDone.ShutDown, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.ExitApp, "All downloads have finished.", "A note.", 60),
         new CountdownForm(shell, WhenDone.Sleep, "All downloads have finished.", null, 60), new CountdownForm(shell, WhenDone.Hibernate, "All downloads have finished.", null, 60),
         new LimitRuleForm(shell, null), new StartAtForm(shell, [paused]),
-        new ChecksumForm(shell, paused), new ChecksumForm(shell, done),
+        new ChecksumForm(shell, paused), new ChecksumForm(shell, done), new ChecksumForm(shell, Unmatched()),
         new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe", StartAt: DateTime.Today.AddDays(1).AddHours(1)), shell.AppIcon),
     };
     windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
@@ -3676,6 +3684,7 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
         "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Start time", "Download later", "Schedule download", "Cancel");
     Expect(new ChecksumForm(shell, queue.Find("a1")!), "Expected checksum", "Paste", "SHA-256 of the file", "Check now", "Close");
     Expect(new ChecksumForm(shell, queue.Find("a2")!), "Expected checksum", "Paste", "SHA-256 of the file", "Save", "Close");
+    Expect(new ChecksumForm(shell, Unmatched()), "Expected checksum", "Paste", "SHA-256 of the file", "Copy", "Check now", "Download again…", "Delete file…", "Close");
     Expect(new ProgressForm(shell, queue.Find("a2")!),
         "Limit this download to", "Close this window when the download finishes", "Show connections", "Resume", "Stop");
     Expect(new ProgressForm(shell, queue.Find("a1")!),
@@ -6260,6 +6269,7 @@ static Task ChecksumWindow() => WithTemp(async folder =>
     Announcer.Heard = (text, _) => heard.Add(text);
     Shell.ClipboardOverride = () => clipboard;
     Shell.CopyOverride = copied.Add;
+    Shell.ConfirmOverride = (_, _) => true;
     try
     {
         await OnUi(async (shell, queue, _) =>
@@ -6305,11 +6315,46 @@ static Task ChecksumWindow() => WithTemp(async folder =>
             // An old kind of checksum says what it can and can't show.
             expected.Text = new string('a', 32);
             Check(Line(Theme.WarningText).Text.StartsWith("Read as MD5. MD5 is an old kind of checksum", StringComparison.Ordinal), "MD5 without a word of caution");
+
+            // A wrong value: red, with what can be done about it.
+            expected.Text = new string('0', 64);
+            Check(!Press("Download &again…").Visible, "a second download is offered before anything is wrong");
+            Press("Check &now").PerformClick();
+            Check(plain.Verify == VerifyState.Mismatch && Line(Theme.DangerText).Text.StartsWith("The file does not match", StringComparison.Ordinal), $"{plain.Verify}");
+            Check(Press("Download &again…").Visible && Press("&Delete file…").Visible, "nothing is offered for a file that doesn't match");
+            Check(File.Exists(plain.TargetPath), "the file is never deleted by itself");
+
+            // The file is changed behind the app's back: what was known is forgotten when the window opens.
+            form.Close();
+            File.AppendAllText(plain.TargetPath!, "x");
+            form = shell.ShowChecksum(plain);
+            ShowOffScreen(form);
+            await WaitUntil(() => plain.Sha256 is null, "the old hash to be forgotten");
+            Check(plain.Verify == VerifyState.None && Format.Checksum(plain).Contains("changed after it was checked"), Format.Checksum(plain));
+            form.Close();
+
+            // Delete file…, after a question.
+            var mismatch = queue.Find("m1")!;
+            form = shell.ShowChecksum(mismatch);
+            ShowOffScreen(form);
+            Press("&Delete file…").PerformClick();
+            await WaitUntil(() => queue.Find("m1") is null && !File.Exists(Path.Combine(folder, "mismatch.zip")), "the file and its entry to go");
+            Check(form.IsDisposed, "the window of a deleted download stays open");
+
+            // An unfinished download: the value is saved, and compared when the download ends.
+            var paused = queue.Find("p1")!;
+            paused.Expect(null);
+            form = shell.ShowChecksum(paused);
+            ShowOffScreen(form);
+            Check(Press("&Save").Visible && Box("SHA-256 of the file").Text == "Known when the download has finished", "an unfinished download");
+            Box("Expected checksum").Text = $"sha512:{new string('c', 128)}";
+            Press("&Save").PerformClick();
+            Check(paused.Expected is { Algorithm: "sha512" } && form.IsDisposed && heard.Last().StartsWith("Saved. It will be checked against the SHA-512 you gave", StringComparison.Ordinal), heard.Last());
         }, ChecksumList(folder, sha));
     }
     finally
     {
-        (Announcer.Heard, Shell.ClipboardOverride, Shell.CopyOverride, FileHasher.AfterBlock) = (null, null, null, null);
+        (Announcer.Heard, Shell.ClipboardOverride, Shell.CopyOverride, Shell.ConfirmOverride, FileHasher.AfterBlock) = (null, null, null, null, null);
     }
 });
 

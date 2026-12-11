@@ -598,6 +598,60 @@ internal sealed class Shell : ApplicationContext
         return form;
     }
 
+    /// <summary>Tests: answers a question instead of the dialog (heading, the button that says yes).</summary>
+    internal static Func<string, string, bool>? ConfirmOverride;
+
+    private static bool Confirm(IWin32Window? owner, string heading, string text, string yes)
+    {
+        if (ConfirmOverride is { } answer) return answer(heading, yes);
+        var go = new TaskDialogButton(yes);
+        var page = new TaskDialogPage
+        {
+            Caption = AppPaths.AppName, Heading = heading, Text = text, Icon = TaskDialogIcon.Warning,
+            Buttons = { go, TaskDialogButton.Cancel }, DefaultButton = TaskDialogButton.Cancel,
+        };
+        return (owner is null ? TaskDialog.ShowDialog(page) : TaskDialog.ShowDialog(owner, page)) == go;
+    }
+
+    /// <summary>Open a finished file. One that doesn't match its checksum is opened only after a question whose default is no.</summary>
+    public bool OpenFile(DownloadItem item, IWin32Window? owner)
+    {
+        if (item.TargetPath is not { } path) return false;
+        if (item.Verify == VerifyState.Mismatch && !Confirm(owner, $"Open \"{item.DisplayName}\" although it doesn't match its checksum?",
+                Format.Checksum(item), "Open anyway")) return false;
+        Open(path);
+        return true;
+    }
+
+    /// <summary>Download a finished file once more, after asking: the file that is there now is deleted first.</summary>
+    public bool DownloadAgain(DownloadItem item, IWin32Window? owner)
+    {
+        if (!Confirm(owner, $"Download \"{item.DisplayName}\" again?", "The file that is there now will be deleted, and the download starts from the beginning.", "Delete and download again")) return false;
+        CloseWindows(item);
+        _ = RunAsync();
+        return true;
+
+        async Task RunAsync()
+        {
+            try
+            {
+                var again = await Queue.DownloadAgainAsync(item, replace: true);
+                Announcer.Say($"Downloading {again.DisplayName} again");
+            }
+            catch (Exception ex) { ShowError("Couldn't download it again", ex.Message); }
+        }
+    }
+
+    /// <summary>Delete a finished file and its entry in the list, after asking.</summary>
+    public bool DeleteFile(DownloadItem item, IWin32Window? owner)
+    {
+        if (!Confirm(owner, $"Delete \"{item.DisplayName}\"?", "The file is deleted from the disk and the download is removed from the list.", "Delete")) return false;
+        CloseWindows(item);
+        _ = Queue.RemoveAsync(item, deleteFile: true);
+        Announcer.Say($"Deleted {item.DisplayName}");
+        return true;
+    }
+
     /// <summary>A download handed over while a Refresh address window waits: when it fits that download it goes to the
     /// window instead of becoming a new download. The window's user still has to press Continue.</summary>
     internal bool OfferToRefresh(AddRequest request)

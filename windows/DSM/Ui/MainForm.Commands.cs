@@ -380,7 +380,7 @@ internal sealed partial class MainForm
     {
         var d = Selected().FirstOrDefault();
         if (d is null) return;
-        if (d.Status == DownloadStatus.Completed && File.Exists(d.TargetPath)) Shell.Open(d.TargetPath!);
+        if (d.Status == DownloadStatus.Completed && File.Exists(d.TargetPath)) _shell.OpenFile(d, this);
         else _shell.ShowProgress(d);
     }
 

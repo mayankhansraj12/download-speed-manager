@@ -53,6 +53,8 @@ internal sealed class RangeServer : IDisposable
     public string? LastModified { get; init; }          // an HTTP date sent as Last-Modified; null sends none
     public Func<string> Location { get; init; } = () => "/file";   // where /redirect points: a path, or a whole address on another server
     public Func<Request, Task>? HoldFor { get; init; }  // awaited before a reply's headers, so a test can act in the middle of a check
+    public Func<Request, string>? Extra { get; init; }  // header lines ("Name: value\r\n") added to file replies and to /redirect's reply
+    public Func<string, (int Status, string Type, byte[] Body)?>? Pages { get; init; } // other small files by path; null: the path is the file
 
     public string BaseUrl => $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}";
     public int MaxServing => _maxServing;
@@ -212,7 +214,13 @@ internal sealed class RangeServer : IDisposable
 
         if (path == "/redirect")
         {
-            await WriteAsync(stream, $"HTTP/1.1 302 Found\r\nLocation: {Location()}\r\nContent-Length: 0\r\n\r\n");
+            await WriteAsync(stream, $"HTTP/1.1 302 Found\r\nLocation: {Location()}\r\n{Extra?.Invoke(request)}Content-Length: 0\r\n\r\n");
+            return true;
+        }
+        if (Pages?.Invoke(path) is { } small)
+        {
+            await WriteAsync(stream, $"HTTP/1.1 {(small.Status == 200 ? "200 OK" : $"{small.Status} Not Found")}\r\nContent-Type: {small.Type}\r\nContent-Length: {small.Body.Length}\r\n\r\n");
+            await stream.WriteAsync(small.Body, _cts.Token);
             return true;
         }
 
@@ -261,7 +269,7 @@ internal sealed class RangeServer : IDisposable
             }
             await WriteAsync(stream,
                 $"HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\n" +
-                $"Content-Disposition: {Disposition}\r\n{(etag is null ? "" : $"ETag: {etag}\r\n")}{(LastModified is null ? "" : $"Last-Modified: {LastModified}\r\n")}{extra}" +
+                $"Content-Disposition: {Disposition}\r\n{(etag is null ? "" : $"ETag: {etag}\r\n")}{(LastModified is null ? "" : $"Last-Modified: {LastModified}\r\n")}{Extra?.Invoke(request)}{extra}" +
                 (noLength ? "Connection: close\r\n\r\n" : $"Content-Length: {end - start + 1}\r\n\r\n"));
             if (fault == Fault.Cut) return false; // the headers, then the connection closes: the reply ends early
             if (fault == Fault.HeadersOnly)

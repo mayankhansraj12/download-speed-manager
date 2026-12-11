@@ -106,7 +106,39 @@ jobs:
           if ($LASTEXITCODE) { throw "UPDATE_SIGNING_KEY doesn't match windows/DSM/Updates/update-public-key.txt." }
           Get-Content dist/latest.json
 
+      # The public transparency log sometimes answers 500 for a moment, so try up to three times
+      # before giving up. Nothing has been published yet at this point.
       - name: Record build provenance
+        id: attest1
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.exe
+            dist/*.zip
+
+      - name: Wait before trying again
+        if: steps.attest1.outcome == 'failure'
+        shell: pwsh
+        run: Start-Sleep -Seconds 60
+
+      - name: Record build provenance (second try)
+        id: attest2
+        if: steps.attest1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.exe
+            dist/*.zip
+
+      - name: Wait before the last try
+        if: steps.attest1.outcome == 'failure' && steps.attest2.outcome == 'failure'
+        shell: pwsh
+        run: Start-Sleep -Seconds 180
+
+      - name: Record build provenance (last try)
+        if: steps.attest1.outcome == 'failure' && steps.attest2.outcome == 'failure'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |

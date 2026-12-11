@@ -129,3 +129,137 @@ test("the schedule is saved with the settings, and a bad one changes nothing", a
     assert.deepEqual(third.settings.schedule, { start: null, stop: null, limits: [], lateStartMinutes: 60 });
   });
 });
+
+test("the manager starts and stops by the clock, and runs a missed start only while it still makes sense", async () => {
+  // A second before, at, and after the start.
+  await withManager({ start: "01:00", stop: "07:00" }, local(14, 0, 59, 59), async (manager, clock, said) => {
+    manager.settings.schedule.lastStart = "2026-12-13T01:00";
+    manager.settings.schedule.lastStop = "2026-12-13T07:00";
+    manager.tick();
+    assert.deepEqual(said, []);
+    clock.now = local(14, 1);
+    manager.tick();
+    manager.tick();
+    assert.deepEqual(said, ["Scheduled start: there was nothing to download."]);
+    assert.equal(manager.settings.schedule.lastStart, "2026-12-14T01:00");
+    clock.now = local(14, 7);
+    manager.tick();
+    assert.equal(manager.settings.schedule.lastStop, "2026-12-14T07:00");
+    assert.equal(said.length, 1); // nothing was running: nothing to say
+  });
+  // The server starts inside the window: the start runs late.
+  await withManager({ start: "01:00", stop: "07:00" }, local(14, 3), async (manager, _clock, said) => {
+    manager.settings.schedule.lastStart = "2026-12-13T01:00";
+    const download = manager.add({ url: "http://127.0.0.1:9/never.bin", start: false });
+    manager.tick();
+    assert.deepEqual(said, ["Scheduled start: 1 download."]);
+    assert.notEqual(download.status, "paused");
+    await manager.pauseAll();
+  });
+  // After the window: missed.
+  await withManager({ start: "01:00", stop: "07:00" }, local(14, 9), async (manager, _clock, said) => {
+    manager.settings.schedule.lastStart = "2026-12-13T01:00";
+    manager.tick();
+    manager.tick();
+    assert.equal(said.length, 1);
+    assert.match(said[0], /^The scheduled start at 01:00 was missed/);
+    assert.equal(manager.settings.schedule.lastStop, "2026-12-14T07:00");
+  });
+  // No stop time: an hour's grace.
+  await withManager({ start: "01:00" }, local(14, 1, 59), async (manager, _clock, said) => {
+    manager.settings.schedule.lastStart = "2026-12-13T01:00";
+    manager.tick();
+    assert.match(said[0], /^Scheduled start/);
+  });
+  await withManager({ start: "01:00" }, local(14, 2, 1), async (manager, _clock, said) => {
+    manager.settings.schedule.lastStart = "2026-12-13T01:00";
+    manager.tick();
+    assert.match(said[0], /was missed/);
+  });
+  // A schedule set through the API counts from now; the clock put back ten minutes repeats nothing; days back forgets.
+  await withManager({}, local(14, 1, 30), async (manager, clock, said) => {
+    manager.tick();
+    manager.updateSettings({ schedule: { start: "01:00" } });
+    manager.tick();
+    assert.deepEqual(said, []);
+    assert.equal(manager.settings.schedule.lastStart, "2026-12-14T01:30");
+    clock.now = local(15, 1);
+    manager.tick();
+    assert.equal(said.length, 1);
+    clock.now = local(15, 0, 50);
+    manager.tick();
+    clock.now = local(15, 1);
+    manager.tick();
+    assert.equal(said.length, 1, "the same 01:00 again");
+    clock.now = local(10, 12);
+    manager.tick();
+    assert.equal(manager.settings.schedule.lastStart, "2026-12-10T12:00");
+    clock.now = local(11, 1);
+    manager.tick();
+    assert.equal(said.length, 2, "the next real 01:00");
+  });
+});
+
+// Does this Node follow process.env.TZ? (It does from 16.2 on; a build without time zone data would not.)
+const berlin = new Date(Date.UTC(2027, 5, 1, 12)).getHours() === 14;
+
+test("a time the clock skips runs once, and a time it shows twice runs once", { skip: !berlin && "this Node ignores process.env.TZ" }, async () => {
+  // 28 March 2027: 02:00 becomes 03:00. A start at 02:30 runs when the clock is past it.
+  await withManager({ start: "02:30" }, new Date(Date.UTC(2027, 2, 28, 0, 59, 59)), async (manager, clock, said) => {
+    manager.settings.schedule.lastStart = "2027-03-27T02:30";
+    assert.equal(clock.now.getHours(), 1);
+    manager.tick();
+    assert.deepEqual(said, []);
+    clock.now = new Date(clock.now.getTime() + 1000);
+    assert.equal(`${clock.now.getHours()}:${clock.now.getMinutes()}`, "3:0");
+    manager.tick();
+    assert.equal(said.length, 1);
+    clock.now = new Date(clock.now.getTime() + 3_600_000);
+    manager.tick();
+    assert.equal(said.length, 1);
+  });
+  // 31 October 2027: 03:00 becomes 02:00. A start at 02:30 runs the first time only.
+  await withManager({ start: "02:30" }, new Date(Date.UTC(2027, 9, 31, 0, 29, 59)), async (manager, clock, said) => {
+    manager.settings.schedule.lastStart = "2027-10-30T02:30";
+    manager.tick();
+    assert.deepEqual(said, []);
+    clock.now = new Date(clock.now.getTime() + 1000);
+    assert.equal(`${clock.now.getHours()}:${clock.now.getMinutes()}`, "2:30");
+    manager.tick();
+    assert.equal(said.length, 1);
+    clock.now = new Date(clock.now.getTime() + 3_600_000);
+    assert.equal(`${clock.now.getHours()}:${clock.now.getMinutes()}`, "2:30", "the second 02:30");
+    manager.tick();
+    assert.equal(said.length, 1);
+    clock.now = new Date(clock.now.getTime() + 24 * 3_600_000);
+    manager.tick();
+    assert.equal(said.length, 2);
+  });
+});
+
+test("the speed limit follows the time of day, and a limit set by hand holds until the schedule changes", async () => {
+  const schedule = { limits: [{ from: "09:00", to: "18:00", bytesPerSecond: 256 * 1024 }, { from: "22:00", to: "23:00", bytesPerSecond: 0 }] };
+  await withManager(schedule, local(14, 8, 59, 59), async (manager, clock) => {
+    manager.updateSettings({ globalSpeedLimit: 2 * MB });
+    manager.tick();
+    assert.deepEqual([manager.speedLimit, manager.limitScheduled, manager.throttle.rate], [2 * MB, false, 2 * MB]);
+    clock.now = local(14, 9);
+    manager.tick();
+    assert.deepEqual([manager.speedLimit, manager.limitScheduled, manager.throttle.rate], [256 * 1024, true, 256 * 1024]);
+    manager.updateSettings({ globalSpeedLimit: 0 }); // set by hand during the hours
+    manager.tick();
+    assert.deepEqual([manager.speedLimit, manager.limitScheduled, manager.throttle.rate], [0, false, 0]);
+    clock.now = local(14, 22);
+    manager.tick();
+    assert.deepEqual([manager.speedLimit, manager.limitScheduled], [0, true]);
+    manager.updateSettings({ globalSpeedLimit: MB });
+    clock.now = local(15, 9);
+    manager.tick();
+    assert.deepEqual([manager.speedLimit, manager.limitScheduled, manager.throttle.rate], [256 * 1024, true, 256 * 1024]);
+    manager.updateSettings({ maxConcurrent: 2 }); // another setting: the scheduled limit stays
+    assert.equal(manager.limitScheduled, true);
+    clock.now = local(15, 18);
+    manager.tick();
+    assert.deepEqual([manager.speedLimit, manager.limitScheduled, manager.throttle.rate], [MB, false, MB]);
+  });
+});

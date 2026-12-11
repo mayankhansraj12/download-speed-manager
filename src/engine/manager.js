@@ -3,10 +3,13 @@ import { EventEmitter } from "node:events";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Download, parseLink, withoutSecrets } from "./download.js";
-import { normalizeSchedule, unstamp } from "./schedule.js";
+import { limitAt, normalizeSchedule, stamp, startDue, stopDue, stopFor, unstamp, wallClock } from "./schedule.js";
 import { Throttle } from "./throttle.js";
 
 const ACTIVE = new Set(["connecting", "downloading"]);
+// A clock that went back by more than this was wrong: what was dealt with "later than now" is forgotten. Less is a
+// daylight-saving hour or a correction, and nothing runs twice because of it.
+const CLOCK_JUMP_MS = 3 * 3_600_000;
 const FORWARDED_HEADERS = new Set(["cookie", "referer", "user-agent", "authorization"]);
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
@@ -30,6 +33,7 @@ export class DownloadManager extends EventEmitter {
   #closing = false; // set by shutdown(): nothing new starts after it
   #scheduledLimit = null; // the limit the schedule asks for now; null outside its hours
   #limitChosen = false; // a limit was set by hand during those hours: it holds until the schedule changes
+  #shape = null; // the schedule's times at the last tick; null before the first
 
   /** `now`: tests give the time; the server uses the system's. */
   constructor({ dataDir, downloadDir, settings = {}, now = () => new Date() }) {
@@ -188,6 +192,84 @@ export class DownloadManager extends EventEmitter {
     download.removeAllListeners();
     this.#downloads.delete(id);
     this.#persist();
+  }
+
+  /** Queue everything that is paused or failed. Returns how many that were. */
+  resumeAll() {
+    const waiting = [...this.#downloads.values()].filter((d) => d.status === "paused" || d.status === "error");
+    for (const d of waiting) d.queue();
+    this.#pump();
+    return waiting.length;
+  }
+
+  /** Pause everything that is running or waiting for a slot. */
+  async pauseAll() {
+    await Promise.all([...this.#downloads.values()].filter((d) => d.isRunning || d.status === "queued").map((d) => d.pause()));
+  }
+
+  /**
+   * Carry out the schedule. The server calls this once a second; tests call it after setting their clock. Each call
+   * compares the clock with what was already dealt with, so a computer that slept, a clock that was changed and a call
+   * that came late are one case: "what is due now?".
+   */
+  tick() {
+    const s = this.settings.schedule;
+    const now = wallClock(this.now());
+    let changed = false;
+
+    // An edited schedule counts from now: nothing that was due before the edit runs because of the edit.
+    const shape = `${s.start} ${s.stop}`;
+    const first = this.#shape === null;
+    if (!first && shape !== this.#shape) {
+      s.lastStart = s.lastStop = stamp(now);
+      changed = true;
+    }
+    this.#shape = shape;
+    for (const key of ["lastStart", "lastStop"]) {
+      if (unstamp(s[key]) !== null && unstamp(s[key]) - now > CLOCK_JUMP_MS) {
+        s[key] = stamp(now);
+        changed = true;
+      }
+    }
+    const done = (key, at) => unstamp(s[key]) !== null && unstamp(s[key]) >= at;
+    const stop = stopDue(s, now);
+    const start = startDue(s, now);
+    const stopNew = stop !== null && !done("lastStop", stop) ? stop : null;
+    const startNew = start !== null && !done("lastStart", start) ? start : null;
+
+    let starting = false;
+    if (startNew !== null) {
+      s.lastStart = stamp(startNew);
+      changed = true;
+      const until = stopFor(s, startNew);
+      // In time: before its stop; with no stop, within the grace (an hour).
+      starting = until !== null ? now < until : now - startNew <= s.lateStartMinutes * 60_000;
+      if (starting) {
+        const count = this.resumeAll();
+        this.emit("schedule", count ? `Scheduled start: ${count} download${count === 1 ? "" : "s"}.` : "Scheduled start: there was nothing to download.");
+      } else {
+        this.emit("schedule", `The scheduled start at ${s.start} was missed: the computer was asleep or off, or the server wasn't running.`);
+      }
+    }
+    if (stopNew !== null) {
+      s.lastStop = stamp(stopNew);
+      changed = true;
+      // Nothing to stop on the first tick (nothing ran before the server started), or when a later start has just begun.
+      const moot = first || (starting && startNew > stopNew);
+      if (!moot && [...this.#downloads.values()].some((d) => d.isRunning || d.status === "queued")) {
+        this.emit("schedule", "Scheduled stop: the downloads are paused.");
+        this.pauseAll().catch((err) => this.emit("warning", err));
+      }
+    }
+
+    // The limit of the hour, every tick, so nothing depends on catching the moment a rule begins or ends.
+    const limit = limitAt(s.limits, now)?.bytesPerSecond ?? null;
+    if (limit !== this.#scheduledLimit) {
+      this.#scheduledLimit = limit;
+      this.#limitChosen = false; // a new hour of the schedule: its limit applies again
+      this.#applyLimit();
+    }
+    if (changed) this.#persist();
   }
 
   configure(id, { connections, speedLimit } = {}) {

@@ -1599,3 +1599,43 @@ test("the command line continues with a new link, or restarts, when asked", asyn
     await b.close();
   }
 });
+
+test("the queue starts and pauses at the schedule's times", async () => {
+  const body = randomBytes(4 * MB);
+  const srv = await serve(body, { delayFor: () => 40 });
+  try {
+    await withTemp(async (dir) => {
+      const clock = { now: new Date(2026, 11, 14, 0, 59, 59) };
+      const schedule = { start: "01:00", stop: "07:00" };
+      const manager = new DownloadManager({ dataDir: join(dir, "data"), downloadDir: dir, settings: { maxConcurrent: 2, connections: 2, schedule }, now: () => clock.now });
+      Object.assign(manager.settings.schedule, { lastStart: "2026-12-13T01:00", lastStop: "2026-12-13T07:00" }); // as load() restores them
+      const said = [];
+      manager.on("schedule", (text) => said.push(text));
+      const items = [0, 1, 2].map((n) => manager.add({ url: `${srv.base}/file?n=${n}`, fileName: `f${n}.bin`, start: false }));
+      manager.tick();
+      assert.deepEqual(items.map((d) => d.status), ["paused", "paused", "paused"], "a second before the start");
+
+      clock.now = new Date(2026, 11, 14, 1, 0, 0);
+      manager.tick();
+      assert.deepEqual(said, ["Scheduled start: 3 downloads."]);
+      await waitFor(() => items.filter((d) => d.status === "downloading").length === 2 && items.some((d) => d.received > 0), "two downloads to run");
+      assert.equal(items.filter((d) => d.status === "queued").length, 1, "the third waits for a slot");
+      manager.tick();
+      assert.equal(said.length, 1, "a start happens once");
+
+      clock.now = new Date(2026, 11, 14, 7, 0, 0);
+      manager.tick();
+      await waitFor(() => items.every((d) => d.status === "paused" && !d.isRunning), "everything to be paused");
+      assert.deepEqual(said.slice(1), ["Scheduled stop: the downloads are paused."]);
+      assert.ok(items.some((d) => d.received > 0) && !items.some((d) => d.status === "completed"));
+
+      clock.now = new Date(2026, 11, 15, 1, 0, 0); // the next night continues them
+      manager.tick();
+      await waitFor(() => items.every((d) => d.status === "completed"), "the downloads to finish the next night", 40_000);
+      for (const n of [0, 1, 2]) assert.equal(sha(await readFile(join(dir, `f${n}.bin`))), sha(body), `f${n}.bin`);
+      await manager.shutdown();
+    });
+  } finally {
+    await srv.close();
+  }
+});

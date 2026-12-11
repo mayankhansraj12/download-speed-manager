@@ -2,7 +2,7 @@
 import { EventEmitter } from "node:events";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Download, withoutSecrets } from "./download.js";
+import { Download, parseLink, withoutSecrets } from "./download.js";
 import { Throttle } from "./throttle.js";
 
 const ACTIVE = new Set(["connecting", "downloading"]);
@@ -110,6 +110,44 @@ export class DownloadManager extends EventEmitter {
 
   async cancel(id) {
     await this.#require(id).cancel();
+  }
+
+  /**
+   * Give a download a new address (Download.rebind). A running or queued download is paused for the check, and goes on
+   * afterwards: with the new address when the check passed, with the old one when not. Headers pass the same filter
+   * as add()'s.
+   */
+  async rebind(id, { url, headers, resume = true } = {}) {
+    const download = this.#require(id);
+    parseLink(url); // a link that can't be used stops nothing
+    const wasActive = download.isRunning || download.status === "queued"; // the pump must not start it during the check
+    if (wasActive) await download.pause();
+    let check;
+    try {
+      check = await download.rebind({ url, headers: pickHeaders(headers) });
+    } catch (err) {
+      if (wasActive) {
+        download.queue();
+        this.#pump();
+      }
+      throw err;
+    }
+    await this.flush(); // the new address and its sign-in are on disk before anything else happens
+    if (resume) {
+      download.queue();
+      this.#pump();
+    }
+    return { download, check };
+  }
+
+  /** Download again from the beginning, under the same name. What is on disk is discarded when the new run begins. */
+  async restart(id) {
+    const download = this.#require(id);
+    if (download.isRunning) await download.pause();
+    download.startOver(); // refuses a complete download
+    download.queue();
+    this.#pump();
+    return download;
   }
 
   async remove(id, { deleteFile = false } = {}) {

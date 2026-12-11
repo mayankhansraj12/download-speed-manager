@@ -43,6 +43,7 @@ internal sealed partial class MainForm
             NeedsUnfinished(Item("&Start at…", Glyphs.Clock, (_, _) => StartSelectedAt())),
             NeedsUnfinished(Item("Refresh &address…", Glyphs.Link, (_, _) => RefreshSelected())),
             NeedsUnfinished(Item("Restart from the &beginning…", Glyphs.Download, (_, _) => RestartSelected())),
+            NeedsUnfinished(OneNetworkItem("Use one &network only")),
             NeedsSelection(Item("Chec&ksum…", Glyphs.Check, (_, _) => ShowSelectedChecksum())),
             new ToolStripSeparator(),
             NeedsSelection(Item("Sho&w progress", Glyphs.Speed, (_, _) => ShowSelectedProgress())),
@@ -202,6 +203,7 @@ internal sealed partial class MainForm
             NeedsUnfinished(Item("Start at…", Glyphs.Clock, (_, _) => StartSelectedAt())),
             NeedsUnfinished(Item("Refresh address…", Glyphs.Link, (_, _) => RefreshSelected())),
             NeedsUnfinished(Item("Restart from the beginning…", Glyphs.Download, (_, _) => RestartSelected())),
+            NeedsUnfinished(OneNetworkItem("Use one network only")),
             Item("Checksum…", Glyphs.Check, (_, _) => ShowSelectedChecksum()),
             Item("Show progress", Glyphs.Speed, (_, _) => ShowSelectedProgress()),
             Item("Properties", Glyphs.Info, (_, _) => ShowSelectedProperties()),
@@ -234,6 +236,25 @@ internal sealed partial class MainForm
         var item = new ToolStripMenuItem(text, glyph is char g ? Glyphs.Render(g, 16, tint) : null, onClick) { ShortcutKeys = keys };
         if (keyText is not null) item.ShortcutKeyDisplayString = keyText;
         return item;
+    }
+
+    /// <summary>Use one network only: a ticked item for the selected downloads that aren't complete.</summary>
+    private ToolStripMenuItem OneNetworkItem(string text)
+    {
+        var item = new ToolStripMenuItem(text, null, (_, _) => ToggleOneNetwork());
+        _oneNetwork.Add(item);
+        return item;
+    }
+
+    private void ToggleOneNetwork()
+    {
+        var items = Selected().Where(d => d.Status != DownloadStatus.Completed).ToList();
+        if (items.Count == 0) return;
+        var only = !items.All(d => d.OneNetwork);
+        foreach (var d in items) _shell.Queue.SetOneNetwork(d, only);
+        UpdateCommands();
+        var who = items.Count == 1 ? items[0].DisplayName : $"{items.Count} downloads";
+        Announcer.Say(only ? $"{who}: one network only" : $"{who}: other networks may be used again");
     }
 
     private ToolStripItem NeedsSelection(ToolStripItem item)
@@ -305,6 +326,11 @@ internal sealed partial class MainForm
         foreach (var item in _needsUnfinished)
         {
             if (item.Enabled != unfinished) item.Enabled = unfinished;
+        }
+        var one = unfinished && Selected().Where(d => d.Status != DownloadStatus.Completed).All(d => d.OneNetwork);
+        foreach (var item in _oneNetwork)
+        {
+            if (item.Checked != one) item.Checked = one;
         }
     }
 

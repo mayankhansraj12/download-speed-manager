@@ -25,6 +25,7 @@ public sealed class DownloadQueue
     private bool _limitChosen;      // guarded by _gate: a limit was chosen by hand during those hours, and holds until the schedule changes
     private long _manualLimit;      // guarded by _gate: Settings.GlobalSpeedLimit as it was last applied
 
+    /// <summary>An empty queue that follows <paramref name="settings"/>: their limits apply at once, and changes are saved a moment after they happen.</summary>
     /// <param name="clock">Tests: the time. The app uses the system's.</param>
     public DownloadQueue(AppSettings settings, TimeProvider? clock = null)
     {

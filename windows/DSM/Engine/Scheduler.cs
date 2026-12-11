@@ -29,6 +29,7 @@ public sealed class Scheduler : IDisposable
 
     private sealed record Run(DateTime? Until);
 
+    /// <summary>A scheduler for <paramref name="queue"/>. It listens for downloads that end, and does nothing else until the first <see cref="Tick"/>.</summary>
     /// <param name="save">Called after a tick that changed the schedule's notes (what was dealt with), at most once per tick.</param>
     public Scheduler(DownloadQueue queue, Action? save = null)
     {

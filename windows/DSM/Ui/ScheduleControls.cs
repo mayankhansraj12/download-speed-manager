@@ -77,6 +77,7 @@ internal sealed class DaysPicker
     private readonly int _chosenIndex;
     private readonly int _onceIndex = -1;
 
+    /// <summary>The list and the seven boxes, in the order of this culture's week, set to every day.</summary>
     /// <param name="once">Offer "Only once (the next time)" too.</param>
     public DaysPicker(bool once = false)
     {

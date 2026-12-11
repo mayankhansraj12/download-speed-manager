@@ -149,11 +149,12 @@ public static class UpdateService
             throw new InvalidDataException("Updates are only downloaded over HTTPS.");
         // A fresh folder that holds nothing but the installer, so nothing else can be loaded next to it.
         folder ??= Path.Join(Path.GetTempPath(), "DownloadSpeedManager-Update");
-        if (Directory.Exists(folder))
+        if (!TryEmpty(folder))
         {
-            try { Directory.Delete(folder, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            // Something in the old folder is in use. A new one, so the installer is still alone in its folder.
+            folder = folder.TrimEnd('\\', '/') + "-" + Guid.NewGuid().ToString("N");
+            Directory.CreateDirectory(folder);
         }
-        Directory.CreateDirectory(folder);
         // A plain file name and nothing else: a name with a drive or a folder in it would leave the folder.
         var name = Http.Sanitize(Path.GetFileName(url.AbsolutePath));
         if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name = "DownloadSpeedManager-Setup.exe";
@@ -186,6 +187,21 @@ public static class UpdateService
             throw new InvalidDataException("The downloaded update didn't match the published checksum, so it was deleted.");
         }
         return path;
+    }
+
+    /// <summary>Leave <paramref name="folder"/> there and empty. False when something in it can't be removed.</summary>
+    private static bool TryEmpty(string folder)
+    {
+        try
+        {
+            if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
+            Directory.CreateDirectory(folder);
+            return !Directory.EnumerateFileSystemEntries(folder).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>Run the installer silently over this installation. It closes the app, updates it and starts it again.</summary>

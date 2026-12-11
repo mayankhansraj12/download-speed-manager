@@ -1127,6 +1127,20 @@ static async Task UpdateAvailable()
         Check(Path.GetDirectoryName(path) == dir && Path.GetFileName(path) == "C_evil.exe" && Same(setup, path), $"saved as {path}");
     });
 
+    // A folder that can't be emptied is not used: the installer is alone in the folder it is run from.
+    await WithTemp(async dir =>
+    {
+        var usual = Path.Join(dir, "update");
+        Directory.CreateDirectory(usual);
+        string path;
+        using (new FileStream(Path.Join(usual, "left.dll"), FileMode.Create, FileAccess.Write, FileShare.None))
+            path = await UpdateService.DownloadSetupAsync(check.Manifest!, null, folder: usual);
+        var used = Path.GetDirectoryName(path)!;
+        Check(used != usual && Directory.GetFileSystemEntries(used).Length == 1 && Same(setup, path), $"saved as {path}");
+        path = await UpdateService.DownloadSetupAsync(check.Manifest!, null, folder: usual);
+        Check(Path.GetDirectoryName(path) == usual && Directory.GetFileSystemEntries(usual).Length == 1, "the usual folder is used again once it can be emptied");
+    });
+
     // Key rotation: the app trusts both keys for a while, so releases signed with the new key still install.
     using var next = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     server.Publish(manifest, next);

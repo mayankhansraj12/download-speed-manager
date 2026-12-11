@@ -33,7 +33,11 @@ const TUNING = {
   wakeGapMs: 20_000, // the one-second timer was silent this long: the machine slept
 };
 export const FILE_CHANGED =
-  "The file on the server changed while it was downloading. Resume to download it again from the beginning.";
+  "The file on the server changed while it was downloading. Refresh the address if the link expired, or restart the download from the beginning.";
+export const ADDRESS_CHANGED =
+  "The address now gives a different file than the part already downloaded. Refresh the address if the link expired, or restart the download from the beginning.";
+export const NO_RESUME =
+  "The server no longer lets the download continue where it stopped. Refresh the address if the link expired, or restart the download from the beginning.";
 export const WEB_PAGE_INSTEAD =
   "The server answered with a web page instead of the file. The link may have expired, or the network needs a sign-in. The part already downloaded was kept.";
 const MIN_HELPER_SPEED = 32 * 1024;
@@ -64,6 +68,12 @@ const gaveUp = (reason, last, tuning) =>
 /** The headers without cookie and Authorization: what a finished download keeps. */
 export const withoutSecrets = (headers) =>
   Object.fromEntries(Object.entries(headers ?? {}).filter(([name]) => !SECRET_HEADERS.includes(name.toLowerCase())));
+
+/** The run ended because the address no longer gives this file: a new address may help. */
+const linkTrouble = (err) =>
+  (err instanceof HttpError && !err.retryable) || [WEB_PAGE_INSTEAD, FILE_CHANGED, ADDRESS_CHANGED, NO_RESUME].includes(err?.message);
+/** A refusal the API passes on: `status` 400 or 409, and a `reason` the page can act on. */
+const refuse = (reason, message, status = 409) => Object.assign(new Error(message), { status, reason });
 
 /**
  * Which bytes of the part on disk to compare with a new address, at most `count` pieces of up to `length` bytes, each
@@ -127,6 +137,8 @@ export class Download extends EventEmitter {
   #park = null; // set while the segmented transfer runs
   #poke = null; // ends the current sleep of a wait
   #poked = false; // a nudge arrived while no wait was sleeping
+  #epoch = 0; // counts start(), cancel() and startOver(): a check of a new address applies only if none came since
+  #startOver = false; // the next run ignores the progress on disk
 
   constructor(options = {}, { globalThrottle = null, tuning = {} } = {}) {
     super();
@@ -147,6 +159,7 @@ export class Download extends EventEmitter {
     this.error = options.error ?? null;
     this.createdAt = options.createdAt ?? Date.now();
     this.completedAt = options.completedAt ?? null;
+    this.linkExpired = options.linkExpired ?? false; // the last run ended because the address no longer gives this file
     this.finalUrl = null;
     this.etag = null;
     this.lastModified = null;
@@ -164,8 +177,10 @@ export class Download extends EventEmitter {
   start() {
     if (this.#running) return this.#running;
     if (this.status === "completed") return Promise.resolve();
+    this.#epoch++;
     this.#cancelRequested = false;
     this.error = null;
+    this.linkExpired = false;
     this.#abort = new AbortController();
     this.#running = this.#run(this.#abort.signal).finally(() => { this.#running = null; });
     return this.#running;
@@ -188,6 +203,7 @@ export class Download extends EventEmitter {
   /** Stop, delete the partial file and forget the progress. A completed file is left alone. */
   async cancel() {
     if (this.status === "completed") return;
+    this.#epoch++;
     this.#cancelRequested = true;
     if (this.#running) {
       this.#abort.abort();
@@ -238,6 +254,7 @@ export class Download extends EventEmitter {
       speedLimit: this.limiter.rate,
       resumable: this.resumable,
       error: this.error,
+      linkExpired: this.linkExpired,
       createdAt: this.createdAt,
       completedAt: this.completedAt,
       risk: nameRisk(this.fileName ?? this.suggestedName ?? ""), // "program" or "disguised": the web page says so
@@ -251,13 +268,22 @@ export class Download extends EventEmitter {
     return { ...rest, fileName: this.fileName, suggestedName: this.suggestedName, headers: this.headers };
   }
 
+  /** The next run downloads from the beginning, under the same name, instead of continuing the part on disk. */
+  startOver() {
+    if (this.status === "completed") throw refuse("completed", "The download is complete.");
+    if (this.#running) throw refuse("busy", "Pause the download before restarting it.");
+    this.#epoch++; // a new address being checked now must not undo this
+    this.#startOver = true;
+  }
+
   async #run(signal) {
     this.#lastTick = Date.now();
     this.#poked = false;
     const ticker = setInterval(() => this.#tick(), 1000);
     try {
       this.#setStatus("connecting");
-      const saved = this.fileName ? await this.#readSaved() : null;
+      const fresh = this.#startOver; // asked to start over: the progress on disk is neither read nor continued
+      const saved = this.fileName && !fresh ? await this.#readSaved() : null;
       const info = await this.#probeWithPatience(saved, signal);
       this.finalUrl = info.finalUrl;
       this.size = info.size;
@@ -268,7 +294,7 @@ export class Download extends EventEmitter {
       await mkdir(this.dir, { recursive: true });
 
       let fh;
-      let segments = this.fileName && this.resumable ? await this.#loadSegments() : null;
+      let segments = this.fileName && this.resumable && !fresh ? await this.#loadSegments() : null;
       if (this.size !== null) {
         // Before a name is claimed or a byte of the body is requested: will it fit? A resumed .part already holds space:
         // all of it on Windows (truncate allocates the whole file), about what was received where it is sparse.
@@ -280,10 +306,19 @@ export class Download extends EventEmitter {
         }
       }
       if (this.fileName) {
+        if (fresh) {
+          // First: the old progress must never describe the new .part.
+          for (const path of [this.metaPath, `${this.metaPath}.tmp`]) await rm(path, { force: true });
+        }
         fh = await open(this.partPath, segments ? "r+" : "w+");
+        if (!segments) {
+          this.segments = []; // the old progress is gone: a failure before the new plan must not save it again
+          this.received = 0;
+        }
       } else {
         ({ name: this.fileName, fh } = await claimName(this.dir, fitToDir(this.dir, this.suggestedName ?? info.fileName)));
       }
+      if (fresh) this.#startOver = false; // consumed once the old progress is really gone
 
       try {
         if (this.resumable) {
@@ -313,7 +348,10 @@ export class Download extends EventEmitter {
       this.completedAt = Date.now();
       this.#setStatus("completed");
     } catch (err) {
-      if (!signal.aborted) this.error = describe(err);
+      if (!signal.aborted) {
+        this.error = describe(err);
+        this.linkExpired = linkTrouble(err);
+      }
       // Discard before the status event, so listeners and the saved list see the reset values.
       if (signal.aborted && this.#cancelRequested) await this.#discard();
       else await this.#saveState(true);
@@ -626,13 +664,17 @@ export class Download extends EventEmitter {
     }
   }
 
-  /** What the progress on disk belongs to, or null when there is none worth keeping. */
+  /**
+   * The progress on disk when it can be continued, or null: a sidecar whose ranges fit its size, a .part of that size,
+   * and something downloaded. One rule for Resume and for a new address, so the two never disagree.
+   */
   async #readSaved() {
     try {
-      await stat(this.partPath);
       const saved = JSON.parse(await readFile(this.metaPath, "utf8"));
-      const received = (saved.segments ?? []).reduce((sum, s) => sum + (Number(s.received) || 0), 0);
-      return saved.size > 0 && received > 0 ? { size: saved.size, etag: saved.etag ?? null, lastModified: saved.lastModified ?? null } : null;
+      const part = await stat(this.partPath);
+      if (!(saved?.size > 0) || part.size !== saved.size || !validSegments(saved.segments, saved.size)) return null;
+      if (receivedBytes(saved.segments) <= 0) return null;
+      return { ...saved, etag: saved.etag ?? null, lastModified: saved.lastModified ?? null };
     } catch {
       return null;
     }
@@ -648,9 +690,10 @@ export class Download extends EventEmitter {
       try {
         const info = await probe(this.url, { headers: this.headers, signal });
         if (!saved || continues(saved, info)) return info;
-        // There is progress on disk and this reply can't continue it.
+        // There is progress on disk and this reply can't continue it. It is kept: only startOver() throws it away.
         if (isWebPageReply(info) && !isWebPageName(this.fileName)) throw fail(WEB_PAGE_INSTEAD, false);
-        return info; // the file changed on the server: start over, as before
+        const sameFile = info.size === saved.size && sameValidators(saved.etag, saved.lastModified, info.etag, info.lastModified);
+        throw fail(sameFile && !info.resumable ? NO_RESUME : ADDRESS_CHANGED, false);
       } catch (err) {
         if (signal.aborted) throw err;
         const transport = isTransport(err);

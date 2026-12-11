@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Download, FILE_CHANGED, WEB_PAGE_INSTEAD, samplePlan } from "../src/engine/download.js";
+import { ADDRESS_CHANGED, Download, FILE_CHANGED, NO_RESUME, WEB_PAGE_INSTEAD, samplePlan } from "../src/engine/download.js";
 import { DownloadManager } from "../src/engine/manager.js";
 import { isDone, planSegments, splitForHelper, validSegments } from "../src/engine/segments.js";
 import {
@@ -652,7 +652,7 @@ test("a reply for a different file is never written", async () => {
   }
 });
 
-test("a file that changes on the server stops the download; resume starts over", async () => {
+test("a file that changes on the server stops the download; a restart downloads it as it is now", async () => {
   for (const newLength of [6 * MB, 8 * MB]) {
     // A 200 with another length, and one with another ETag only.
     const bodyA = randomBytes(8 * MB);
@@ -668,6 +668,7 @@ test("a file that changes on the server stops the download; resume starts over",
         assert.ok(!(await readdir(dir)).includes("test file.bin"), "no finished file");
 
         const again = new Download({ url: `${srv.base}/file`, dir, connections: 4, fileName: d.fileName }, TUNED);
+        again.startOver();
         await again.start();
         assert.equal(again.status, "completed", again.error);
         assert.equal(sha(await readFile(again.targetPath)), sha(bodyB), "resume must give the new file");
@@ -997,6 +998,59 @@ test("a server that answers but never delivers is given up on, not waited for", 
     }
   } finally {
     await srv.close();
+  }
+});
+
+// ---- A new address for a download (1.6.0) ----
+
+/** Every downloaded range of the .part holds the same bytes as `body`. */
+async function partMatches(d, body) {
+  const part = await readFile(d.partPath);
+  const { segments } = JSON.parse(await readFile(d.metaPath, "utf8"));
+  return segments.every((s) => part.subarray(s.start, s.start + s.received).equals(body.subarray(s.start, s.start + s.received)));
+}
+
+test("a resume that finds another file asks before starting over", async () => {
+  for (const what of ["another size", "another version", "no more ranges"]) {
+    const body = randomBytes(8 * MB);
+    const newBody = { "another size": randomBytes(6 * MB), "another version": randomBytes(8 * MB) }[what] ?? null;
+    let ignoreRanges = false;
+    const srv = await serve(body, { delayFor: () => 25, faultFor: () => (ignoreRanges ? "ignore-range" : "none") });
+    try {
+      await withTemp(async (dir) => {
+        const d = new Download({ url: `${srv.base}/file`, dir, connections: 4 }, TUNED);
+        const run = d.start();
+        await waitFor(() => d.received >= 2 * MB, "about 2 MiB");
+        await d.pause();
+        await run;
+        const part = sha(await readFile(d.partPath));
+        if (newBody) srv.replaceAfter(srv.stats.requests, newBody, '"v2"');
+        else ignoreRanges = true;
+
+        await d.start();
+        assert.equal(d.status, "error", what);
+        assert.equal(d.error, newBody ? ADDRESS_CHANGED : NO_RESUME, what);
+        assert.equal(d.linkExpired, true, what);
+        assert.equal(sha(await readFile(d.partPath)), part, `${what}: the partial file changed`);
+        assert.ok(await partMatches(d, body), `${what}: the downloaded ranges are the old file's`);
+
+        // A restart that never began has discarded nothing.
+        d.startOver();
+        srv.setDown(true);
+        await d.start();
+        assert.equal(d.status, "error", `${what}: with the server away`);
+        assert.equal(sha(await readFile(d.partPath)), part, `${what}: a restart that failed to begin changed the part`);
+        assert.ok(await partMatches(d, body), `${what}: the progress file changed`);
+
+        srv.setDown(false);
+        await d.start();
+        assert.equal(d.status, "completed", `${what}: ${d.error}`);
+        assert.equal(sha(await readFile(d.targetPath)), sha(newBody ?? body), what);
+        assert.deepEqual(await readdir(dir), ["test file.bin"], what);
+      });
+    } finally {
+      await srv.close();
+    }
   }
 });
 

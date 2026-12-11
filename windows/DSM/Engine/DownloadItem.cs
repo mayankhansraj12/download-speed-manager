@@ -41,6 +41,7 @@ public sealed class DownloadRecord
     public string? VerifyNote { get; set; }     // why it wasn't checked
     public long? CheckedSize { get; set; }      // the file's size and time of last change when it was hashed
     public DateTime? CheckedWrite { get; set; }
+    public bool OneNetwork { get; set; }        // this download uses the route Windows chooses and no extra network
     public string? Secrets { get; set; }                          // cookie and authorization, encrypted for this Windows account
 }
 
@@ -166,6 +167,7 @@ public sealed partial class DownloadItem
         RefreshedAt = record.RefreshedAt;
         LinkExpired = record.LinkExpired;
         LoadCheck(record);
+        OneNetwork = record.OneNetwork;
         // Wall-clock time, whatever kind the list or the caller gave it. A finished or cancelled download has none.
         StartAt = record.Status is DownloadStatus.Paused or DownloadStatus.Error && record.StartAt is { } at ? DateTime.SpecifyKind(at, DateTimeKind.Unspecified) : null;
         var headers = new Dictionary<string, string>(record.Headers ?? [], StringComparer.OrdinalIgnoreCase);
@@ -359,12 +361,18 @@ public sealed partial class DownloadItem
         {
             Connections = Math.Clamp(count, 1, 32);
             _limit = Connections;
+            var live = Math.Max(1, _lanes.Count(l => l.State != LaneState.Gone));
+            foreach (var lane in _lanes) lane.Limit = lane.Cap = Math.Max(1, Math.Min(Connections, (MaxConnectionsInAll - Connections) / live));
             reschedule = _reschedule;
         }
         reschedule?.Invoke();
     }
 
-    public void SetSpeedLimit(long bytesPerSecond) => _limiter.Rate = Math.Max(0, bytesPerSecond);
+    public void SetSpeedLimit(long bytesPerSecond)
+    {
+        _limiter.Rate = Math.Max(0, bytesPerSecond);
+        LookAtNetworks(); // a metered network is not used under a limit
+    }
 
     public SegmentState[] SnapshotSegments()
     {
@@ -400,7 +408,7 @@ public sealed partial class DownloadItem
         Id = Id, Url = Url, FileName = FileName, SuggestedName = SuggestedName, Folder = Folder, Category = Category,
         Status = Status, Size = Size, Received = Received, Connections = Connections, SpeedLimit = SpeedLimit,
         Resumable = Resumable, Error = Error, CreatedAt = CreatedAt, CompletedAt = CompletedAt, LastTryAt = LastTryAt,
-        FirstAddress = FirstAddress, RefreshedAt = RefreshedAt, LinkExpired = LinkExpired, StartAt = StartAt,
+        FirstAddress = FirstAddress, RefreshedAt = RefreshedAt, LinkExpired = LinkExpired, StartAt = StartAt, OneNetwork = OneNetwork,
         Headers = Headers.Where(h => !Secrets.IsSecret(h.Key)).ToDictionary(h => h.Key, h => h.Value),
         Secrets = Status == DownloadStatus.Completed ? null : _sealed ??= Secrets.Protect(Headers, Url),
     };

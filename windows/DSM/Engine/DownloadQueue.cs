@@ -223,7 +223,9 @@ public sealed class DownloadQueue
     private void ApplyLimit()
     {
         var rate = SpeedLimit;
-        if ((long)_global.Rate != rate) _global.Rate = rate; // setting it empties the bucket: only when it really changes
+        if ((long)_global.Rate == rate) return; // setting it empties the bucket: only when it really changes
+        _global.Rate = rate;
+        foreach (var item in Items) item.LookAtNetworks(); // a metered network is not used under a limit, the schedule's included
     }
 
     public void ApplySettings()

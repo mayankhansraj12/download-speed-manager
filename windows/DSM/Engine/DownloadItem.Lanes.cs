@@ -68,6 +68,23 @@ public sealed partial class DownloadItem
     private long _ownBytes;                      // guarded by _sync: written over the own route in this run
     private string? _lanesWhy;                   // guarded by _sync: why no extra network is used, when one was wanted
 
+    /// <summary>This download uses the route Windows chooses and nothing else, whatever Options says.</summary>
+    public bool OneNetwork { get; private set; }
+
+    public void SetOneNetwork(bool only)
+    {
+        lock (_sync) OneNetwork = only;
+        LookAtNetworks();
+    }
+
+    /// <summary>Options or a speed limit changed: a running download looks at its networks again.</summary>
+    public void LookAtNetworks()
+    {
+        Action? replan;
+        lock (_sync) replan = _replan;
+        replan?.Invoke();
+    }
+
     /// <summary>Why no extra network is used although Options asks for it; null when one is, or none was wanted.</summary>
     public string? NetworksNote { get { lock (_sync) return _lanesWhy; } }
 
@@ -140,12 +157,13 @@ public sealed partial class DownloadItem
         try
         {
             long left;
-            bool any;
+            bool one, any;
             Uri url;
             Action<Lane>? join;
             lock (_sync)
             {
                 left = (Size ?? 0) - Received;
+                one = OneNetwork;
                 url = FinalUrl ?? new Uri(Url);
                 join = _join;
                 any = _lanes.Exists(l => l.State != LaneState.Gone);
@@ -154,8 +172,8 @@ public sealed partial class DownloadItem
             // With little left a new network is not worth its check. One that is in use already stays in use.
             var add = left >= LaneMinBytes;
             IReadOnlyList<NetLink> links = [];
-            string? why = null;
-            if ((add || any) && (NetLinks.Enabled || NetLinks.Override is not null))
+            string? why = one ? "this download was told to use one network" : null;
+            if (!one && (add || any) && (NetLinks.Enabled || NetLinks.Override is not null))
             {
                 IPAddress? server = null;
                 if (NetLinks.Override is null)

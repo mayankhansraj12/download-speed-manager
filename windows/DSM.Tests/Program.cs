@@ -2086,9 +2086,13 @@ static async Task StressStops()
             await Task.Delay(Random.Shared.Next(0, 400));
             var cancel = i % 2 == 1;
             var watch = Stopwatch.StartNew();
-            await (cancel ? d.CancelAsync() : d.PauseAsync());
-            await run.WaitAsync(TimeSpan.FromSeconds(5));
-            Check(watch.Elapsed.TotalSeconds < 1, $"round {i}: stopping took {watch.Elapsed.TotalSeconds:F2} s");
+            var stopping = cancel ? d.CancelAsync() : d.PauseAsync();
+            string? slow = null; // what the download was doing when it didn't stop in time
+            if (await Task.WhenAny(stopping, Task.Delay(1000)) != stopping)
+                slow = $"{d.Status}, {d.Waiting}, connections: " + string.Join("; ", d.SnapshotConnections().Select(c => $"{c.Number} {c.State} {c.Received}"));
+            await stopping;
+            await run.WaitAsync(TimeSpan.FromSeconds(30));
+            Check(watch.Elapsed.TotalSeconds < 1, $"round {i}: stopping took {watch.Elapsed.TotalSeconds:F2} s ({slow})");
             var expected = cancel ? DownloadStatus.Cancelled : DownloadStatus.Paused;
             Check(d.Status == expected && d.Waiting == WaitReason.None && !d.IsRunning, $"round {i}: {d.Status}, {d.Waiting}");
             if (cancel) Check(Names(dir).Length == 0, $"round {i}: files " + string.Join(", ", Names(dir)));

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Command-line downloads with the same engine. Re-running the same command resumes.
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { Download } from "./engine/download.js";
+import { Download, parseLink } from "./engine/download.js";
 import { probe, sanitizeFileName } from "./engine/http-client.js";
 import { isMain } from "./is-main.js";
 import { formatBytes } from "../public/format.js";
@@ -15,6 +15,8 @@ Options:
   -o, --out <dir>        output directory (default: current directory)
   -n, --name <file>      file name (default: from the server)
   -l, --limit <rate>     speed limit per second, e.g. 500k, 2m (default: unlimited)
+      --continue         continue the unfinished download of this name with this (new) link, if it gives the same file
+      --restart          download from the beginning, discarding what is on disk
   -h, --help             show this help`;
 
 export function parseSize(text) {
@@ -29,6 +31,34 @@ export { formatBytes };
 const formatEta = (seconds) =>
   seconds === null ? "--:--" : `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 
+const SIDECAR = ".part.dsm";
+// Refusals that mean the new link gives another file: starting over is the way on.
+const ANOTHER_FILE = new Set(["different-size", "different-version", "different-content", "not-resumable", "web-page"]);
+
+/** The progress file of an unfinished download of `name` in `dir`, whatever link it was started with; null if none. */
+async function readSidecar(dir, name) {
+  try {
+    return JSON.parse(await readFile(join(dir, `${name}${SIDECAR}`), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** The name of an unfinished download in `dir` that was started from `url`, or null. */
+async function unfinishedFrom(dir, url) {
+  let files;
+  try {
+    files = await readdir(dir);
+  } catch {
+    return null;
+  }
+  for (const file of files.filter((f) => f.endsWith(SIDECAR))) {
+    const name = file.slice(0, -SIDECAR.length);
+    if ((await readSidecar(dir, name))?.url === url) return name;
+  }
+  return null;
+}
+
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -37,6 +67,8 @@ async function main() {
       out: { type: "string", short: "o", default: "." },
       name: { type: "string", short: "n" },
       limit: { type: "string", short: "l", default: "0" },
+      continue: { type: "boolean", default: false },
+      restart: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
   });
@@ -45,35 +77,61 @@ async function main() {
     process.exit(values.help ? 0 : 1);
   }
 
-  const url = positionals[0];
-  const dir = resolve(values.out);
-  const info = await probe(url);
-  const name = values.name ? sanitizeFileName(values.name) : info.fileName;
-
-  // Resume when an unfinished download of the same URL left its progress file behind.
-  let resumeName;
-  try {
-    const saved = JSON.parse(await readFile(join(dir, `${name}.part.dsm`), "utf8"));
-    if (saved.url === url) resumeName = name;
-  } catch {
-    resumeName = undefined;
+  if (values.continue && values.restart) {
+    console.error("Use --continue or --restart, not both.");
+    process.exit(1);
   }
 
+  const url = positionals[0];
+  parseLink(url); // an http or https link, or a message that says what is wrong with it
+  const dir = resolve(values.out);
+  let name = values.name ? sanitizeFileName(values.name) : null;
+  if (!name) {
+    try {
+      name = (await probe(url)).fileName;
+    } catch (err) {
+      // A link that stopped working may still be the one an unfinished download was started with: let the engine say so.
+      name = await unfinishedFrom(dir, url);
+      if (!name) throw err;
+    }
+  }
+
+  // Resume when an unfinished download of the same link left its progress file behind; with --continue or --restart,
+  // whatever link it was started with.
+  const saved = await readSidecar(dir, name);
+  const resumeName = saved && (saved.url === url || values.continue || values.restart) ? name : undefined;
+  const newLink = values.continue && saved && saved.url !== url;
+
   const download = new Download({
-    url,
+    url: newLink ? saved.url : url,
     dir,
     fileName: resumeName,
     suggestedName: name,
     connections: Number(values.connections),
     speedLimit: parseSize(values.limit),
   });
+  if (values.restart && resumeName) download.startOver();
+  if (newLink) {
+    try {
+      const check = await download.rebind({ url });
+      console.log(
+        check.progress
+          ? `Same file (${check.samples} samples compared). Continuing with the new link.`
+          : "Nothing on disk to compare. Starting with the new link.",
+      );
+    } catch (err) {
+      console.error(err.message);
+      if (ANOTHER_FILE.has(err.reason)) console.error("Run again with --restart to download it from the beginning.");
+      process.exit(1);
+    }
+  }
 
   const started = Date.now();
   download.on("status", (status) => {
     if (status === "downloading") {
       const n = download.connections;
       const mode = download.resumable ? `${n} connection${n === 1 ? "" : "s"}` : "single connection (no range support)";
-      console.log(`${resumeName ? "Resuming" : "Downloading"} ${download.fileName} (${formatBytes(download.size)}), ${mode}`);
+      console.log(`${resumeName && !values.restart ? "Resuming" : "Downloading"} ${download.fileName} (${formatBytes(download.size)}), ${mode}`);
     }
   });
   download.on("progress", (d) => {
@@ -101,6 +159,7 @@ async function main() {
     process.exit(130);
   } else {
     console.error(`Download failed: ${download.error}`);
+    if (download.linkExpired) console.error("Run again with a new link and --continue, or with --restart to download from the beginning.");
     process.exit(1);
   }
 }

@@ -20,6 +20,11 @@ public static class AppPaths
     /// Such a copy never writes the browser registration or the start-with-Windows entry.</summary>
     public static bool Isolated { get; set; }
 
+    /// <summary>False in a copy with a test data folder: such a copy never sleeps, hibernates or shuts down the PC and never
+    /// arms a timer that wakes it. It says where it would have. DSM_REAL_POWER=1 is for the one person who wants to see the
+    /// real thing from a test copy.</summary>
+    public static bool RealPower => !Isolated || Environment.GetEnvironmentVariable("DSM_REAL_POWER") == "1";
+
     /// <summary>The folders a DSM_DATA_DIR value asks for, or null when it is unset.</summary>
     public static (string DataDir, string LocalDir)? IsolatedFolders(string? dataDir) =>
         string.IsNullOrEmpty(dataDir) ? null : (dataDir, Path.Combine(dataDir, "local"));

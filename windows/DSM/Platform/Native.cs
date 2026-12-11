@@ -78,6 +78,42 @@ internal static partial class Native
     internal static partial uint CallNtPowerInformation(int informationLevel, nint inputBuffer, uint inputBufferLength,
         out uint outputBuffer, uint outputBufferLength);
 
+    // Sleep, hibernate and shut down (PowerActions).
+    internal const uint ShutdownPowerOff = 0x8;          // SHUTDOWN_POWEROFF
+    internal const uint ShutdownHybrid = 0x200;          // SHUTDOWN_HYBRID: as Start > Shut down does it (fast startup, when it is on)
+    internal const uint ReasonPlannedByApp = 0x80040001; // SHTDN_REASON_MAJOR_APPLICATION | MINOR_MAINTENANCE | FLAG_PLANNED
+
+    /// <summary>Returns when the PC is awake again. bForce has no effect; wake events stay on.</summary>
+    [LibraryImport("powrprof.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool SetSuspendState([MarshalAs(UnmanagedType.U1)] bool hibernate, [MarshalAs(UnmanagedType.U1)] bool force,
+        [MarshalAs(UnmanagedType.U1)] bool wakeupEventsDisabled);
+
+    /// <summary>Without SHUTDOWN_FORCE_OTHERS it fails with ERROR_SHUTDOWN_USERS_LOGGED_ON when someone else is signed in.</summary>
+    [LibraryImport("advapi32.dll", EntryPoint = "InitiateShutdownW", StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial uint InitiateShutdown(string? machineName, string? message, uint gracePeriod, uint flags, uint reason);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool OpenProcessToken(nint process, uint access, out SafeFileHandle token);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "LookupPrivilegeValueW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool LookupPrivilegeValue(string? systemName, string name, out long luid);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    internal struct TOKEN_PRIVILEGES
+    {
+        public uint PrivilegeCount;
+        public long Luid;
+        public uint Attributes;
+    }
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool AdjustTokenPrivileges(SafeFileHandle token, [MarshalAs(UnmanagedType.Bool)] bool disableAll,
+        in TOKEN_PRIVILEGES newState, uint bufferLength, nint previousState, nint returnLength);
+
     // Free space and volumes (DiskSpace). GetVolumeInformation here returns the file system name; the declaration above answers stream support.
     [LibraryImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]

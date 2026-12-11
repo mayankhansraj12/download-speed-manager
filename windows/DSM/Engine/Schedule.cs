@@ -1,5 +1,8 @@
 namespace Dsm.Engine;
 
+/// <summary>What to do when the downloads have finished.</summary>
+public enum WhenDone { Nothing, ExitApp, Sleep, Hibernate, ShutDown }
+
 /// <summary>
 /// The arithmetic of the schedule. Every time here is local time as the wall clock shows it (no offset, no zone), so a
 /// daylight-saving change needs no rule of its own: a time the clock skips is due as soon as the clock is past it, and a

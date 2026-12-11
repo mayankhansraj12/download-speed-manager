@@ -265,6 +265,15 @@ public sealed class DownloadQueue
         }
     }
 
+    /// <summary>Keep a download to the network Windows chooses, or let it use the others again. Saved with the download.</summary>
+    public void SetOneNetwork(DownloadItem item, bool only)
+    {
+        if (item.OneNetwork == only) return;
+        item.SetOneNetwork(only);
+        ScheduleSave();
+        ItemDetailsChanged?.Invoke(item); // not a status change: the scheduler has nothing to decide
+    }
+
     /// <summary>Download a finished file once more, from its address, with what it should hash to. With
     /// <paramref name="replace"/> the old file and its entry go first, so the new one takes the same name.</summary>
     public async Task<DownloadItem> DownloadAgainAsync(DownloadItem item, bool replace)

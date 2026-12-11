@@ -162,6 +162,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the progress window shows each network, and why one isn't used", ProgressNetworks),
     ("the status bar shows each network's speed, and only while two are used", StatusBarNetworks),
     ("a screen reader is told once when a download starts or stops using a network", NetworkChangesSaidOnce),
+    ("Use one network only is a ticked command, saved with the download and shown in Properties", OneNetworkCommand),
     ("a download from the browser fits a waiting one by path, size or name, and nothing else", RefreshMatchRules),
     ("the host passes the size on, and only a sensible one", HostPassesSize),
     ("the Refresh address window takes a download that fits, and says where it comes from", RefreshWindowOffer),
@@ -4133,6 +4134,36 @@ static Task NetworkChangesSaidOnce() => OnUi(async (shell, queue, dir) =>
     {
         Announcer.Heard = heard;
     }
+}, SampleList());
+
+static Task OneNetworkCommand() => OnUi(async (shell, queue, _) =>
+{
+    var main = shell.MainWindow;
+    ShowOffScreen(main);
+    await Task.Delay(700); // the window fills its list from a 500 ms timer
+    var downloads = Only<MenuStrip>(main).Items.Cast<ToolStripMenuItem>().Single(i => i.Text == "&Downloads");
+    var letters = downloads.DropDownItems.OfType<ToolStripMenuItem>().Select(i => i.Text!).Where(t => t.Contains('&'))
+        .Select(t => char.ToLowerInvariant(t[t.IndexOf('&') + 1])).ToList();
+    Check(letters.Count(l => l == 'n') == 1, "Alt+N is not the command's alone: " + string.Join("", letters));
+    var command = downloads.DropDownItems.OfType<ToolStripMenuItem>().Single(i => i.Text == "Use one &network only");
+    var row = Only<ListView>(main).Items.Cast<ListViewItem>().Single(r => r.Text == "holiday.mp4");
+    row.Selected = true;
+    Application.DoEvents();
+    Check(command.Enabled && !command.Checked, "the command is unavailable, or ticked, for a download that may use every network");
+    command.PerformClick();
+    var item = (DownloadItem)row.Tag!;
+    Check(item.OneNetwork && command.Checked, "the command didn't keep the download to one network");
+    Check(queue.Items.Single(d => d.Id == item.Id).ToRecord().OneNetwork, "the choice is not in the saved list");
+    var properties = new PropertiesForm(shell, item);
+    ShowOffScreen(properties);
+    Check(AllControls(properties).OfType<TextBox>().Any(t => t.Visible && t.Text == "One network only, chosen for this download"), "Properties doesn't say so");
+    properties.Close();
+    command.PerformClick();
+    Check(!item.OneNetwork && !command.Checked, "the command didn't let the download use the other networks again");
+    var again = new PropertiesForm(shell, item);
+    ShowOffScreen(again);
+    Check(!AllControls(again).OfType<Label>().Any(l => l.Visible && l.Text == "Networks"), "Properties shows the row for a download on every network");
+    again.Close();
 }, SampleList());
 
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>

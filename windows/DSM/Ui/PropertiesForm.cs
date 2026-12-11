@@ -25,7 +25,7 @@ internal sealed class PropertiesForm : Form
         foreach (var caption in new[]
         {
             "File name", "Status", "Address", "First address", "Page", "Saved to", "Size", "Downloaded", "Can resume", "Version tag",
-            "Changed on the server", "Connections", "Speed limit", "Starts", "Sign-in", "Checksum", "Expected checksum", "SHA-256", "Added", "Last started", "Address refreshed", "Finished",
+            "Changed on the server", "Connections", "Speed limit", "Networks", "Starts", "Sign-in", "Checksum", "Expected checksum", "SHA-256", "Added", "Last started", "Address refreshed", "Finished",
         }) Row(caption);
 
         _refresh = UiKit.Button("&Refresh address…", (_, _) => _shell.ShowRefresh(_item));
@@ -104,6 +104,7 @@ internal sealed class PropertiesForm : Form
         Set("Changed on the server", DateTimeOffset.TryParse(modified, out var when) ? when.LocalDateTime.ToString("g") : modified ?? none);
         Set("Connections", d.IsRunning ? $"{d.Connections}, {d.ActiveConnections} in use" : d.Connections.ToString());
         Set("Speed limit", d.SpeedLimit > 0 ? Format.Limit(d.SpeedLimit) : "None");
+        Set("Networks", d.OneNetwork ? "One network only, chosen for this download" : null); // hidden otherwise
         Set("Starts", d.StartAt is { } at ? $"{at:f}" : null); // the row exists only while a start time is set
         Set("Sign-in", d.SecretsUnreadable ? "Saved, but it can't be read on this PC or Windows account"
             : d.Headers.Keys.Any(Dsm.Platform.Secrets.IsSecret) ? "Saved with this download, encrypted for your Windows account" : "None");

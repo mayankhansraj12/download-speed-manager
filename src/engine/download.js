@@ -169,6 +169,8 @@ export class Download extends EventEmitter {
   #poke = null; // ends the current sleep of a wait
   #poked = false; // a nudge arrived while no wait was sleeping
   #finishing = false; // the transfer is done: no more resume saves
+  #check = null; // a check of the finished file, asked for later
+  #checkStop = null;
   #verifyDone = 0;
   #verifyTotal = 0;
   #epoch = 0; // counts start(), cancel() and startOver(): a check of a new address applies only if none came since
@@ -327,6 +329,48 @@ export class Download extends EventEmitter {
     if (!current) this.hashes = {};
     this.verify = this.#compare();
     this.emit("details", this);
+  }
+
+  /**
+   * Hash the finished file (again) and compare it with what is expected; with nothing expected it works out the SHA-256.
+   * One pass at a time: a second call joins the first. Resolves with the state afterwards.
+   */
+  checkNow() {
+    if (this.status !== "completed") return Promise.resolve(this.verify);
+    if (this.#check) return this.#check;
+    this.#checkStop = new AbortController();
+    const { signal } = this.#checkStop;
+    this.#check = (async () => {
+      this.#phase(true);
+      try {
+        const before = await fileStamp(this.targetPath);
+        if (!before) throw new Error("The file is no longer where it was saved.");
+        const hashes = await this.#hash(this.targetPath, signal);
+        const after = await fileStamp(this.targetPath);
+        if (!after || after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw new Error("The file changed while it was being checked.");
+        this.hashes = hashes;
+        this.checked = before;
+        this.verifyNote = null;
+        this.verify = this.#compare();
+      } catch (err) {
+        if (!signal.aborted) { // stopped by the user: the result from before stands
+          this.hashes = {};
+          this.checked = null;
+          this.verify = this.expected ? "unknown" : null;
+          this.verifyNote = this.expected ? `The file couldn't be read. ${sentence(err.message)}` : null;
+        }
+      } finally {
+        this.#check = null;
+        this.#phase(false);
+      }
+      return this.verify;
+    })();
+    return this.#check;
+  }
+
+  /** End a check that was asked for with checkNow(). The file and the last result stay. */
+  stopChecking() {
+    this.#checkStop?.abort();
   }
 
   #hash(path, signal) {

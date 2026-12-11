@@ -40,6 +40,7 @@ internal sealed partial class MainForm
             NeedsSelection(Item("&Open", Glyphs.OpenFile, (_, _) => OpenSelected(), keyText: "Enter")),
             NeedsSelection(Item("Open f&older", Glyphs.Folder, (_, _) => OpenFolder())),
             NeedsSelection(Item("&Copy link", Glyphs.Copy, (_, _) => CopyLink(), keyText: "Ctrl+C")),
+            NeedsUnfinished(Item("&Start at…", Glyphs.Clock, (_, _) => StartSelectedAt())),
             NeedsUnfinished(Item("Refresh &address…", Glyphs.Link, (_, _) => RefreshSelected())),
             NeedsUnfinished(Item("Restart from the &beginning…", Glyphs.Download, (_, _) => RestartSelected())),
             new ToolStripSeparator(),
@@ -192,6 +193,7 @@ internal sealed partial class MainForm
             Item("Copy link", Glyphs.Copy, (_, _) => CopyLink()),
             Item("Delete…", Glyphs.Delete, (_, _) => DeleteSelected(), tint: Theme.Danger),
             new ToolStripSeparator(),
+            NeedsUnfinished(Item("Start at…", Glyphs.Clock, (_, _) => StartSelectedAt())),
             NeedsUnfinished(Item("Refresh address…", Glyphs.Link, (_, _) => RefreshSelected())),
             NeedsUnfinished(Item("Restart from the beginning…", Glyphs.Download, (_, _) => RestartSelected())),
             Item("Show progress", Glyphs.Speed, (_, _) => ShowSelectedProgress()),
@@ -252,6 +254,8 @@ internal sealed partial class MainForm
         items.Add(new ToolStripSeparator());
         items.Add(new ToolStripMenuItem("Custom…", null, (_, _) => shell.ShowOptions(OptionsTab.Connection)));
     }
+
+    private void StartSelectedAt() => _shell.ShowStartAt([.. Selected().Where(d => d.Status != DownloadStatus.Completed)]);
 
     private List<DownloadItem> Selected() =>
         [.. _list.SelectedItems.Cast<ListViewItem>().Select(row => (DownloadItem)row.Tag!)];

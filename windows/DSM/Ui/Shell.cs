@@ -407,6 +407,26 @@ internal sealed class Shell : ApplicationContext
         }
     }
 
+    /// <summary>"Start at…" for the selected downloads.</summary>
+    public async void ShowStartAt(IReadOnlyList<DownloadItem> items)
+    {
+        if (items.Count == 0) return;
+        try
+        {
+            using var form = new StartAtForm(this, items);
+            if (form.ShowDialog(_main.Visible ? _main : null) != DialogResult.OK) return;
+            var at = form.Result;
+            foreach (var item in items) await Queue.SetStartAtAsync(item, at);
+            Announcer.Say(at is { } time
+                ? $"{(items.Count == 1 ? items[0].DisplayName : $"{items.Count} downloads")}: starts {Schedule.Describe(time, Queue.Now)}"
+                : "Start time removed");
+        }
+        catch (Exception ex)
+        {
+            ErrorLog.Write(ex, "Start at");
+        }
+    }
+
     /// <summary>Tests: the main window, which is otherwise only reached through commands.</summary>
     internal MainForm MainWindow => _main;
 

@@ -72,6 +72,7 @@
 ### Safe and up to date
 - **One-click, signed updates** for the app and the browser extension, checked automatically and verified with ECDSA P-256 and SHA-256
 - **Per-user installer**: no administrator rights, clean uninstall
+- **Checksums**: give a download the SHA-256 its website shows and the finished file is compared with it; checksums that servers publish next to a file are found and checked by themselves
 - **No telemetry**: it only contacts the servers you download from, and GitHub for updates
 
 </td>
@@ -215,6 +216,14 @@ sequenceDiagram
     App->>App: install silently, restart, resume downloads
 ```
 
+## Checksums
+
+A download can be told what its file should hash to: in **New download → Checksum**, in **Downloads → Checksum…** at any time, or with `--checksum`. SHA-256, SHA-384 and SHA-512 are read in every form they are usually copied in (plain, `sha256:…`, a line of `SHA256SUMS`, the output of `certutil` or `Get-FileHash`, base64); MD5 and SHA-1 are accepted with a note that a match only shows the file arrived undamaged. When nobody gives one, the app uses what the server says: the `Repr-Digest`, `Digest` and `x-goog-hash` headers, `Content-Digest` and `Content-MD5` on a reply with the whole file, and, for programs, archives and disc images, a checksum file next to the address (`name.sha256`, `SHA256SUMS`, `checksums.txt`, `SHA256SUMS.txt`, `name.sha512`). The finished file is read once, while it still has its `.part` name, before it gets the mark from the internet and its name; about a second per gigabyte on a fast drive, longer on a hard disk. A download with one connection is hashed while it is written.
+
+The list then says **Complete, verified** (a checksum you gave, or the link's own site named), **Complete, intact** (what the server that sent it says, or any MD5 and SHA-1), **Checksum doesn't match** in red, or **Complete, not verified** when the check was stopped or the file couldn't be read.
+
+A file that doesn't match is kept under its name: nothing is deleted or downloaded again unless you choose **Download again…** or **Delete file…**, and opening it asks first. **Downloads → Checksum…** shows the SHA-256 of any finished file (**Check now**, then **Copy**), takes a value given later, and notices a file changed since it was checked. The search for checksum files sends neither the sign-in, nor the page, nor the link's query, and **Options → Save to** turns it off.
+
 ## Performance
 
 The same 100 MB file on the same machine and connection, downloaded back to back with 16 connections. Measured with the cross-platform engine, which shares its segmentation algorithm with the Windows app:
@@ -230,13 +239,13 @@ Every run produced a file with the same SHA-256. Results depend on the server an
 ## Command line
 
 ```text
-DownloadSpeedManager.exe /d <url> [/p <folder>] [/f <file name>] [/n] [/a]
+DownloadSpeedManager.exe /d <url> [/p <folder>] [/f <file name>] [/n] [/a] [--checksum <value>]
 DownloadSpeedManager.exe /s        start everything waiting in the queue, except downloads with a start time still ahead
 DownloadSpeedManager.exe --tray    start hidden in the notification area
 DownloadSpeedManager.exe --update  check for a new version now and install it
 ```
 
-`/n` adds without asking and `/a` adds without starting. If the app is already running, the command is passed to it.
+`/n` adds without asking and `/a` adds without starting. `--checksum` takes the value as a website shows it, SHA-256 or another kind. If the app is already running, the command is passed to it.
 
 <details>
 <summary><b>Cross-platform engine (Node.js) with web UI and CLI</b></summary>
@@ -247,8 +256,10 @@ The same download engine also runs on Windows, macOS and Linux with Node.js 20 o
 
 ```bash
 npm start                                                   # web UI at http://127.0.0.1:9614
-node src/cli.js <url> [-c 16] [-o ~/Downloads] [-n name.zip] [-l 2m] [--continue | --restart]
+node src/cli.js <url> [-c 16] [-o ~/Downloads] [-n name.zip] [-l 2m] [--continue | --restart] [--checksum <value>]
 ```
+
+`--checksum` compares the finished file with the value before it gets its name; the command ends with exit code 3 when it doesn't match, and keeps the file. The API takes `checksum` when a download is added or changed, and `POST /api/downloads/<id>/verify` checks a finished file. The Node.js engine reads digest headers; it does not look for checksum files.
 
 `--continue` gives an unfinished download of the same name a new link, if it gives the same file; `--restart` downloads from the beginning, discarding what is on disk. The API takes a new address with `POST /api/downloads/<id>/address` (`{ "url": "…" }`) and restarts a download with `POST /api/downloads/<id>/restart`.
 
@@ -293,7 +304,7 @@ Copies you build yourself have no update source, so they never replace themselve
 ```text
 windows/
   DSM/                  the Windows app
-    Engine/             HTTP, segments and takeover, speed limits, queue, scheduler
+    Engine/             HTTP, segments and takeover, speed limits, queue, scheduler, checksums
     Platform/           folders, keep awake, sleep and shut down, wake timer, network, disk space, Mark of the Web
     Ui/                 main window, dialogs, progress window, notification-area icon
     Integration/        native-messaging host, browser registration, clipboard, command line
@@ -311,7 +322,8 @@ src/, public/, test/    cross-platform Node.js engine, web UI and tests
 
 ## Privacy and security
 
-- **No telemetry, no accounts.** The app talks only to the servers you download from and, for update checks, to GitHub.
+- **No telemetry, no accounts.** The app talks only to the servers you download from and, for update checks, to GitHub. The search for published checksums asks the server a download came from, nobody else.
+- **Checksums you can trust as far as their source.** A file is called verified only against a checksum you gave or the download's own site named. The search for published checksums sends no sign-in.
 - **Signed updates.** An update is installed only if its release information carries the project's signature and the installer matches the published SHA-256.
 - **Marked like browser downloads.** Finished files carry the mark Windows uses for files from the internet, so SmartScreen and Office's Protected View apply.
 - **Sign-ins stay private.** Cookies saved for unfinished downloads are encrypted with your Windows account and removed when the download finishes.

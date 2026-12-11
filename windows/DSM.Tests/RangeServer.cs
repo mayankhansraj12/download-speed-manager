@@ -80,8 +80,7 @@ internal sealed class RangeServer : IDisposable
     public void Drop(string remote)
     {
         _dropped[remote] = 0;
-        foreach (var client in _open.Keys)
-            if (RemoteOf(client) == remote) Reset(client);
+        foreach (var client in _open.Keys.Where(c => RemoteOf(c) == remote)) Reset(client);
     }
 
     public void Restore(string remote) => _dropped.TryRemove(remote, out _);

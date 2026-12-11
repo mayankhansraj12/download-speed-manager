@@ -20,6 +20,9 @@ const TONE = {
   cancelled: "danger",
 };
 
+// After the error of a download whose link stopped working (d.linkExpired), unless the error says so already.
+const EXPIRED_ADVICE = "The link may have expired. Give the download a new address to carry on.";
+
 // What the engine found in a file name (d.risk): the type runs code, or the name poses as another type.
 const RISK_TEXT = {
   program: "program",
@@ -168,6 +171,9 @@ list.addEventListener("click", async (event) => {
     } else if (action === "cancel") {
       if (!confirm(`Cancel this download and delete the partial file?\n\n${name}`)) return;
       await api("POST", `/api/downloads/${id}/cancel`);
+    } else if (action === "restart") {
+      if (!confirm(`Download this file again from the beginning? What is already downloaded will be discarded.\n\n${name}`)) return;
+      await api("POST", `/api/downloads/${id}/restart`);
     } else {
       await api("POST", `/api/downloads/${id}/${action}`);
     }
@@ -184,7 +190,8 @@ list.addEventListener("click", async (event) => {
 function showRowError(row, d) {
   const stale = row.actionError && row.actionError.status !== d.status;
   if (stale) row.actionError = null;
-  const message = d.error ?? row.actionError?.message ?? "";
+  const advice = d.error && d.linkExpired && !/expired/i.test(d.error) ? ` ${EXPIRED_ADVICE}` : "";
+  const message = d.error ? d.error + advice : row.actionError?.message ?? "";
   const el = row.querySelector(".row-error");
   setText(el, message);
   el.hidden = !message;
@@ -258,6 +265,7 @@ function renderRow(d) {
   show("pause", ["queued", "connecting", "downloading"].includes(d.status));
   show("resume", ["paused", "error", "cancelled"].includes(d.status));
   show("cancel", !["completed", "cancelled"].includes(d.status));
+  show("restart", d.status === "error" && d.linkExpired);
   if (focused?.hidden) row.querySelector(".actions button:not([hidden])")?.focus();
 
   showRowError(row, d);

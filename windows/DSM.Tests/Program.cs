@@ -80,11 +80,27 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the download folder's drive is asked whether it can keep the mark", MarkDrive),
     ("network errors in plain words", ErrorsInPlainWords),
     ("network state rules", NetworkStateRules),
+    ("a download waits while the network is away and continues when it is back", NetworkDropWaits),
+    ("a drop Windows doesn't notice waits for the server", DropWindowsDoesNotNotice),
+    ("waiting for a server is bounded", ServerWaitIsBounded),
+    ("waiting for the network is bounded", NetworkWaitIsBounded),
+    ("a silent drop parks the download within seconds", SilentDropWaits),
+    ("a wake replaces every connection at once", WakeReplacesConnections),
+    ("a network change leaves healthy connections alone", ChangeLeavesHealthyConnectionsAlone),
+    ("a sign-in page never costs the progress", SignInPageKeepsProgress),
+    ("a download without ranges waits too", NoRangesWaits),
+    ("pause while waiting ends the run at once", PauseWhileWaiting),
+    ("cancel while waiting ends the run at once", CancelWhileWaiting),
+    ("a download started offline waits for the network", StartsOffline),
+    ("the first request rides out hiccups; a dead name or a refusal fails", StartHiccups),
+    // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
+    ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
+    ("STRESS-stops: pauses and cancels right after a drop", StressStops),
 };
 
 var only = args.Length > 0 ? args[0] : null;
 var failed = 0;
-foreach (var (name, run) in tests.Where(t => only is null || t.Name.Contains(only, StringComparison.OrdinalIgnoreCase)))
+foreach (var (name, run) in tests.Where(t => only is null ? !t.Name.StartsWith("STRESS", StringComparison.Ordinal) : t.Name.Contains(only, StringComparison.OrdinalIgnoreCase)))
 {
     var watch = Stopwatch.StartNew();
     try
@@ -1532,6 +1548,523 @@ static async Task NetworkStateRules()
     }
 }
 
+/// <summary>Take the network away the way a pulled cable looks: Windows reports Offline, connections are reset, new ones can't route.</summary>
+static void NetworkGone(RangeServer server, Action<NetState> set)
+{
+    set(NetState.Offline);
+    Http.ConnectFault = _ => SocketError.NetworkUnreachable;
+    server.Down = true;
+}
+
+static void NetworkBack(RangeServer server, Action<NetState> set)
+{
+    set(NetState.Online);
+    server.Down = false;
+    server.Frozen = false;
+    Http.ConnectFault = null;
+    NetworkWatch.RaiseChanged();
+}
+
+static async Task NetworkDropWaits()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(set => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+        NetworkGone(server, set);
+        await WaitUntil(() => d.Waiting == WaitReason.Network && d.ActiveConnections == 0, "waiting for the network", seconds: 3);
+        Check(d.Status == DownloadStatus.Downloading, $"status {d.Status}");
+        var accepted = server.Accepted;
+        await Task.Delay(2000); // many times the tuned retry budget
+        Check(d.Waiting == WaitReason.Network && d.Status == DownloadStatus.Downloading, $"after 2 s: {d.Status}, {d.Waiting}: {d.Error}");
+        Check(server.Accepted == accepted, $"{server.Accepted - accepted} connections reached the server while it waited");
+
+        NetworkBack(server, set);
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(d.Waiting == WaitReason.None, $"still {d.Waiting}");
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.BytesServed < body.Length + 2 * MB, $"{server.BytesServed} bytes served for a {body.Length}-byte file");
+        Check(Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
+        NeverFailed(statuses, "network drop");
+    }));
+}
+
+static async Task DropWindowsDoesNotNotice()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(_ => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+        server.Down = true; // Windows keeps reporting a working network
+        await WaitUntil(() => d.Waiting == WaitReason.Server, "waiting for the server", seconds: 10);
+        await Task.Delay(1000);
+        Check(d.Waiting == WaitReason.Server, $"after 1 s: {d.Status}, {d.Waiting}: {d.Error}");
+        server.Down = false; // no event: the download has to find the server by its own looks
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        NeverFailed(statuses, "server drop");
+    }));
+}
+
+static async Task ServerWaitIsBounded()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(_ => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        d.ServerWaitLimitMs = 400;
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+        server.Down = true;
+        await run.WaitAsync(TimeSpan.FromSeconds(6));
+        Check(d.Status == DownloadStatus.Error && d.Error?.StartsWith("The server can't be reached") == true, $"{d.Status}: {d.Error}");
+        Check(d.Error!.EndsWith("Resume to try again."), d.Error);
+        Check(File.Exists(Path.Combine(dir, "test file.bin.part")) && File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the partial files are kept");
+
+        server.Down = false;
+        var servedBefore = server.BytesServed;
+        var again = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName));
+        await again.StartAsync();
+        Check(again.Status == DownloadStatus.Completed, again.Error);
+        Check(server.BytesServed - servedBefore < body.Length, "resume downloaded everything again");
+        Check(Same(body, again.TargetPath!), "content differs");
+    }));
+}
+
+static async Task NetworkWaitIsBounded()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(set => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        d.NetworkWaitLimitMs = 400;
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+        NetworkGone(server, set);
+        await run.WaitAsync(TimeSpan.FromSeconds(6));
+        Check(d.Status == DownloadStatus.Error && d.Error?.Contains("network") == true, $"{d.Status}: {d.Error}");
+        Check(File.Exists(Path.Combine(dir, "test file.bin.part")) && File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the partial files are kept");
+    }));
+}
+
+static async Task SilentDropWaits()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(set => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4)); // StallMs stays 6 s
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+        server.Frozen = true; // no resets, no connect error: the sockets just go quiet
+        set(NetState.Offline);
+        await WaitUntil(() => d.Waiting == WaitReason.Network, "waiting for the network", seconds: 8);
+        NetworkBack(server, set);
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        NeverFailed(statuses, "silent drop");
+    }));
+}
+
+static async Task WakeReplacesConnections()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(_ => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+        server.Strand(); // what sockets look like after sleep: open, and silent for good
+        var quiet = Stopwatch.StartNew();
+        var seen = d.Received;
+        await WaitUntil(() =>
+        {
+            if (d.Received != seen) { seen = d.Received; quiet.Restart(); }
+            return quiet.ElapsedMilliseconds >= 200;
+        }, "the connections to go silent");
+        var watch = Stopwatch.StartNew();
+        d.OnWake();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(d.Status == DownloadStatus.Completed && watch.Elapsed.TotalSeconds < 10, $"{d.Status} after {watch.Elapsed.TotalSeconds:F1} s: {d.Error}");
+        Check(Same(body, d.TargetPath!), "content differs");
+        NeverFailed(statuses, "wake");
+    }));
+}
+
+static async Task ChangeLeavesHealthyConnectionsAlone()
+{
+    var body = RandomNumberGenerator.GetBytes(32 * MB); // each connection still has seconds to go after the change
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(_ => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var ticks = 0;
+        d.Progress += _ => Interlocked.Increment(ref ticks);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+        var requests = server.Requests;
+        var ticksBefore = Volatile.Read(ref ticks);
+        NetworkWatch.RaiseChanged();
+        await Task.Delay(1500);
+        Check(Volatile.Read(ref ticks) > ticksBefore, "no tick ran");
+        Check(d.IsRunning && d.Status == DownloadStatus.Downloading, $"status {d.Status}");
+        Check(server.Requests == requests, $"{server.Requests - requests} connections were replaced although they kept receiving");
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+    }));
+}
+
+static async Task SignInPageKeepsProgress()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+
+    // (a) The page appears while downloading and Windows reports no internet: wait, keep every byte, continue after sign-in.
+    using (var server = new RangeServer(body) { DelayFor = _ => 25 })
+    {
+        await WithNetwork(set => WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+            var statuses = Record(d);
+            var run = d.StartAsync();
+            await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+            set(NetState.NoInternet);
+            server.Portal = true;
+            await WaitUntil(() => d.Waiting == WaitReason.Network && d.ActiveConnections == 0, "(a) waiting for the network", seconds: 10);
+            CheckPart(body, Path.Combine(dir, "test file.bin.part"), d.SnapshotSegments(), "(a)");
+            NeverFailed(statuses, "(a)");
+            server.Portal = false;
+            set(NetState.Online);
+            NetworkWatch.RaiseChanged();
+            await run.WaitAsync(TimeSpan.FromSeconds(30));
+            Check(d.Status == DownloadStatus.Completed, "(a) " + d.Error);
+            Check(Same(body, d.TargetPath!), "(a) content differs");
+            NeverFailed(statuses, "(a)");
+        }));
+    }
+
+    // (b) The same while Windows reports a working internet: the 1.2.1 "file changed" error stands.
+    using (var server = new RangeServer(body) { DelayFor = _ => 25 })
+    {
+        await WithNetwork(_ => WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+            var run = d.StartAsync();
+            await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+            server.Portal = true;
+            await run.WaitAsync(TimeSpan.FromSeconds(15));
+            Check(d.Status == DownloadStatus.Error && d.Error == DownloadItem.FileChanged, $"(b) {d.Status}: {d.Error}");
+        }));
+    }
+
+    // (c) and (d): a paused download is resumed while every request gets the sign-in page.
+    foreach (var online in new[] { false, true })
+    {
+        var part = online ? "(d)" : "(c)";
+        using var server = new RangeServer(body) { DelayFor = _ => 25 };
+        await WithNetwork(set => WithTemp(async dir =>
+        {
+            var first = Tuned(New(server.BaseUrl + "/file", dir, 4));
+            var run = first.StartAsync();
+            await WaitUntil(() => first.Received >= 4 * MB, "about half");
+            await first.PauseAsync();
+            await run;
+            var partPath = Path.Combine(dir, "test file.bin.part");
+            var metaPath = partPath + ".dsm";
+            var segments = first.SnapshotSegments();
+            var (partHash, metaHash) = (SHA256.HashData(File.ReadAllBytes(partPath)), SHA256.HashData(File.ReadAllBytes(metaPath)));
+
+            server.Portal = true;
+            set(online ? NetState.Online : NetState.NoInternet);
+            var servedBefore = server.BytesServed;
+            var resumed = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: first.FileName));
+            var again = resumed.StartAsync();
+            if (online)
+            {
+                await again.WaitAsync(TimeSpan.FromSeconds(10));
+                Check(resumed.Status == DownloadStatus.Error && resumed.Error == DownloadItem.WebPageInstead, $"{part} {resumed.Status}: {resumed.Error}");
+                Check(SHA256.HashData(File.ReadAllBytes(partPath)).SequenceEqual(partHash), part + " the partial file changed");
+                Check(SHA256.HashData(File.ReadAllBytes(metaPath)).SequenceEqual(metaHash), part + " the progress file changed");
+                Check(!File.Exists(Path.Combine(dir, "test file.bin")), part + " a finished file was made from the page");
+                return;
+            }
+            await WaitUntil(() => resumed.Waiting == WaitReason.Network, part + " waiting for the network", seconds: 5);
+            await Task.Delay(500);
+            Check(resumed.Status == DownloadStatus.Connecting && resumed.Waiting == WaitReason.Network, $"{part} {resumed.Status}, {resumed.Waiting}: {resumed.Error}");
+            Check(new FileInfo(partPath).Length == body.Length, part + " the partial file was cut");
+            CheckPart(body, partPath, segments, part);
+            Check(!File.Exists(Path.Combine(dir, "test file.bin")), part + " a finished file was made from the page");
+            server.Portal = false;
+            set(NetState.Online);
+            NetworkWatch.RaiseChanged();
+            await again.WaitAsync(TimeSpan.FromSeconds(30));
+            Check(resumed.Status == DownloadStatus.Completed, part + " " + resumed.Error);
+            Check(Same(body, resumed.TargetPath!), part + " content differs");
+            Check(server.BytesServed - servedBefore < body.Length, part + " the whole file was downloaded again");
+        }));
+    }
+}
+
+/// <summary>Every byte the segments say they received matches the file, and nothing else was written.</summary>
+static void CheckPart(byte[] body, string partPath, SegmentState[] segments, string what)
+{
+    byte[] part;
+    using (var stream = new FileStream(partPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+    {
+        part = new byte[stream.Length];
+        stream.ReadExactly(part);
+    }
+    foreach (var seg in segments)
+    {
+        var written = (int)seg.Received;
+        Check(part.AsSpan((int)seg.Start, written).SequenceEqual(body.AsSpan((int)seg.Start, written)), $"{what} bytes at {seg.Start} differ from the file");
+        var rest = (int)(seg.End - seg.Start + 1) - written;
+        Check(!part.AsSpan((int)seg.Start + written, rest).ContainsAnyExcept((byte)0), $"{what} something was written after {seg.Start + written}");
+    }
+}
+
+static async Task NoRangesWaits()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(set => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/norange", dir, 4));
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 1 * MB, "first 1 MB");
+        NetworkGone(server, set);
+        await WaitUntil(() => d.Waiting == WaitReason.Network, "waiting for the network", seconds: 5);
+        NetworkBack(server, set);
+        await run.WaitAsync(TimeSpan.FromSeconds(30));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(!d.Resumable && Same(body, d.TargetPath!), "content differs");
+        NeverFailed(statuses, "no ranges");
+    }));
+}
+
+/// <summary>A download parked by a network drop, for the pause and cancel tests.</summary>
+static async Task<(DownloadItem Item, Task Run)> ParkedDownload(RangeServer server, string dir, Action<NetState> set)
+{
+    var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+    var run = d.StartAsync();
+    await WaitUntil(() => d.Received >= 2 * MB, "first 2 MB");
+    NetworkGone(server, set);
+    await WaitUntil(() => d.Waiting == WaitReason.Network, "waiting for the network", seconds: 3);
+    return (d, run);
+}
+
+static async Task PauseWhileWaiting()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(set => WithTemp(async dir =>
+    {
+        var (d, run) = await ParkedDownload(server, dir, set);
+        var watch = Stopwatch.StartNew();
+        await d.PauseAsync();
+        await run;
+        Check(watch.Elapsed.TotalSeconds < 1, $"pause took {watch.Elapsed.TotalSeconds:F2} s");
+        Check(d.Status == DownloadStatus.Paused && d.Waiting == WaitReason.None, $"{d.Status}, {d.Waiting}");
+        Check(File.Exists(Path.Combine(dir, "test file.bin.part.dsm")), "the progress file is missing");
+
+        NetworkBack(server, set);
+        var again = Tuned(New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName));
+        await again.StartAsync();
+        Check(again.Status == DownloadStatus.Completed, again.Error);
+        Check(Same(body, again.TargetPath!), "content differs");
+    }));
+
+    // Exit while a queued download waits at its first request. A server of its own: a pooled connection would skip the connect fault.
+    using var unreachable = new RangeServer(body);
+    await WithNetwork(set => WithDataDir(async dir =>
+    {
+        set(NetState.Offline);
+        Http.ConnectFault = _ => SocketError.HostNotFound;
+        var queue = new DownloadQueue(new AppSettings { DownloadFolder = dir, SortByCategory = false, MaxConcurrent = 1 });
+        var item = queue.Add(new AddRequest(unreachable.BaseUrl + "/file", FileName: "q.bin"));
+        await WaitUntil(() => item.Waiting == WaitReason.Network, "the queued download to wait", seconds: 5);
+        var watch = Stopwatch.StartNew();
+        await queue.ShutdownAsync();
+        Check(watch.Elapsed.TotalSeconds < 1, $"shutdown took {watch.Elapsed.TotalSeconds:F2} s");
+        Check(item.Status == DownloadStatus.Paused && !item.IsRunning, $"{item.Status}");
+    }));
+}
+
+static async Task CancelWhileWaiting()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(set => WithTemp(async dir =>
+    {
+        var (d, run) = await ParkedDownload(server, dir, set);
+        var watch = Stopwatch.StartNew();
+        await d.CancelAsync();
+        await run;
+        Check(watch.Elapsed.TotalSeconds < 1, $"cancel took {watch.Elapsed.TotalSeconds:F2} s");
+        Check(d.Status == DownloadStatus.Cancelled && d.Received == 0 && d.Waiting == WaitReason.None, $"{d.Status}, {d.Received} bytes, {d.Waiting}");
+        Check(Names(dir).Length == 0, "leftover files: " + string.Join(", ", Names(dir)));
+    }));
+}
+
+static async Task StartsOffline()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(body);
+    await WithNetwork(set => WithTemp(async dir =>
+    {
+        set(NetState.Offline);
+        Http.ConnectFault = _ => SocketError.HostNotFound;
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        var statuses = Record(d);
+        var run = d.StartAsync();
+        await Task.Delay(1000);
+        Check(d.Status == DownloadStatus.Connecting && d.Waiting == WaitReason.Network, $"{d.Status}, {d.Waiting}: {d.Error}");
+        Check(Names(dir).Length == 0, "files: " + string.Join(", ", Names(dir)));
+        Check(server.Requests == 0, $"{server.Requests} requests");
+        set(NetState.Online);
+        Http.ConnectFault = null;
+        NetworkWatch.RaiseChanged();
+        await run.WaitAsync(TimeSpan.FromSeconds(15));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        NeverFailed(statuses, "started offline");
+    }));
+}
+
+static async Task StartHiccups()
+{
+    var body = RandomNumberGenerator.GetBytes(1 * MB);
+
+    // (a) The name doesn't resolve twice, then it does.
+    using (var server = new RangeServer(body))
+    {
+        await WithNetwork(_ => WithTemp(async dir =>
+        {
+            var calls = 0;
+            Http.ConnectFault = _ => Interlocked.Increment(ref calls) <= 2 ? SocketError.HostNotFound : null;
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 2));
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, "(a) " + d.Error);
+        }));
+    }
+
+    // (b) and (c): a 503 or a 500 on the first request only.
+    foreach (var fault in new[] { RangeServer.Fault.Unavailable, RangeServer.Fault.ServerError })
+    {
+        using var server = new RangeServer(body) { FaultFor = r => r.Number == 1 ? fault : RangeServer.Fault.None };
+        await WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 2));
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed, $"({fault}) {d.Error}");
+            Check(server.Requests >= 2, $"({fault}) {server.Requests} requests");
+        });
+    }
+
+    // (d) A name that never resolves, on a working network: an error after a few quick tries.
+    using (var server = new RangeServer(body))
+    {
+        await WithNetwork(_ => WithTemp(async dir =>
+        {
+            var calls = 0;
+            Http.ConnectFault = _ => { Interlocked.Increment(ref calls); return SocketError.HostNotFound; };
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 2));
+            var watch = Stopwatch.StartNew();
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Error && watch.Elapsed.TotalSeconds < 3, $"(d) {d.Status} after {watch.Elapsed.TotalSeconds:F1} s");
+            Check(d.Error?.Contains("name couldn't be found") == true, "(d) " + d.Error);
+            Check(calls == d.StartRetries + 1, $"(d) {calls} tries");
+        }));
+    }
+
+    // (e) A refusal fails at once.
+    using (var server = new RangeServer(body) { FaultFor = r => r.Probe ? RangeServer.Fault.Forbidden : RangeServer.Fault.None })
+    {
+        await WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 2));
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Error && d.Error?.Contains("403") == true, $"(e) {d.Status}: {d.Error}");
+            Check(server.Requests == 1, $"(e) {server.Requests} requests");
+        });
+    }
+}
+
+static async Task StressDrops()
+{
+    var body = RandomNumberGenerator.GetBytes(32 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 10 };
+    await WithNetwork(set => WithTemp(async dir =>
+    {
+        var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+        d.StallMs = 1000; // so the silent kind parks in about a second
+        var statuses = Record(d);
+        var watch = Stopwatch.StartNew();
+        var run = d.StartAsync();
+        for (var i = 0; i < 12 && !run.IsCompleted; i++)
+        {
+            var mark = d.Received;
+            await WaitUntil(() => d.Received >= Math.Min(body.Length, mark + MB) || run.IsCompleted, $"drop {i}: data flows again", seconds: 30);
+            switch (i % 3)
+            {
+                case 0: NetworkGone(server, set); break;          // the cable
+                case 1: server.Down = true; break;                // the server, Windows doesn't notice
+                default: server.Frozen = true; set(NetState.Offline); break; // the sockets go quiet
+            }
+            await Task.Delay(i % 3 == 1 ? 600 : 1500);
+            NetworkBack(server, set);
+        }
+        await run.WaitAsync(TimeSpan.FromSeconds(60));
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(watch.Elapsed.TotalSeconds < 60, $"took {watch.Elapsed.TotalSeconds:F0} s");
+        NeverFailed(statuses, "drops");
+    }));
+}
+
+static async Task StressStops()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 10 };
+    for (var i = 0; i < 20; i++)
+    {
+        await WithNetwork(set => WithTemp(async dir =>
+        {
+            var d = Tuned(New(server.BaseUrl + "/file", dir, 4));
+            var run = d.StartAsync();
+            await WaitUntil(() => d.Received >= 1 * MB, $"round {i}: first 1 MB");
+            NetworkGone(server, set);
+            await Task.Delay(Random.Shared.Next(0, 400));
+            var cancel = i % 2 == 1;
+            var watch = Stopwatch.StartNew();
+            await (cancel ? d.CancelAsync() : d.PauseAsync());
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+            Check(watch.Elapsed.TotalSeconds < 1, $"round {i}: stopping took {watch.Elapsed.TotalSeconds:F2} s");
+            var expected = cancel ? DownloadStatus.Cancelled : DownloadStatus.Paused;
+            Check(d.Status == expected && d.Waiting == WaitReason.None && !d.IsRunning, $"round {i}: {d.Status}, {d.Waiting}");
+            if (cancel) Check(Names(dir).Length == 0, $"round {i}: files " + string.Join(", ", Names(dir)));
+            NetworkBack(server, set);
+        }));
+    }
+}
+
 /// <summary>Run with a fake "what Windows reports" (starts Online). The previous Override and Http.ConnectFault are restored afterwards.</summary>
 static async Task WithNetwork(Func<Action<NetState>, Task> run)
 {
@@ -1560,7 +2093,25 @@ static DownloadItem Tuned(DownloadItem d)
     d.RetryBase = TimeSpan.FromMilliseconds(5);
     d.RetryCap = TimeSpan.FromMilliseconds(40);
     d.RecoverMs = 100;
+    d.WaitProbeBase = TimeSpan.FromMilliseconds(30);
+    d.WaitProbeCap = TimeSpan.FromMilliseconds(100);
+    d.WaitStep = TimeSpan.FromMilliseconds(20);
+    d.NetQuietMs = 150;
+    d.ChangeStallMs = 300;
     return d;
+}
+
+/// <summary>Every status the download goes through from now on.</summary>
+static List<DownloadStatus> Record(DownloadItem d)
+{
+    var statuses = new List<DownloadStatus>();
+    d.StatusChanged += item => { lock (statuses) statuses.Add(item.Status); };
+    return statuses;
+}
+
+static void NeverFailed(List<DownloadStatus> statuses, string what)
+{
+    lock (statuses) Check(!statuses.Contains(DownloadStatus.Error), what + ": the download went through Error");
 }
 
 static DownloadItem New(string url, string dir, int connections, long speedLimit = 0, string? fileName = null) =>

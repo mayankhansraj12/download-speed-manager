@@ -10,16 +10,35 @@ public sealed partial class DownloadItem
     private async Task RunAsync(CancellationToken ct)
     {
         _lastTick = Environment.TickCount64;
+        _lastTickUtc = default;
         _windowBytes = 0;
         _fatal = null;
-        lock (_sync) _finishing = false;
+        lock (_sync)
+        {
+            _finishing = false;
+            _netChangedAt = 0;
+        }
         Mark = null;
         LastTryAt = DateTime.Now;
         using var timer = new System.Threading.Timer(_ => Tick(), null, 1000, 1000);
+        NetworkWatch.Changed += OnNetworkChanged;
+        try
+        {
+            await TransferAsync(ct);
+        }
+        finally
+        {
+            NetworkWatch.Changed -= OnNetworkChanged;
+        }
+    }
+
+    private async Task TransferAsync(CancellationToken ct)
+    {
         try
         {
             SetStatus(DownloadStatus.Connecting);
-            var info = await Http.ProbeAsync(new Uri(Url), Headers, ct);
+            var saved = FileName is null ? null : ReadSaved();
+            var info = await ProbeWithPatienceAsync(saved, ct);
             FinalUrl = info.FinalUri;
             Size = info.Size;
             Resumable = info.Resumable && info.Size is not null;
@@ -135,7 +154,7 @@ public sealed partial class DownloadItem
             bool idle;
             lock (_sync)
             {
-                if (!workers.IsCancellationRequested)
+                if (!workers.IsCancellationRequested && _gate is null) // nothing starts while the download waits
                 {
                     foreach (var seg in _segments)
                     {
@@ -159,7 +178,7 @@ public sealed partial class DownloadItem
                         }
                     }
                 }
-                idle = _active.Count == 0;
+                idle = _active.Count == 0 && _gate is null; // a waiting download has not finished
             }
             foreach (var cts in release) TryCancel(cts);
             foreach (var seg in launch) _ = Task.Run(() => RunWorker(seg));
@@ -188,7 +207,57 @@ public sealed partial class DownloadItem
             }
         }
 
-        lock (_sync) _reschedule = Schedule;
+        // Stop every connection and wait for the network or the server, without spending anyone's retry budget.
+        void ParkAll(WaitReason reason, Exception cause)
+        {
+            var release = new List<CancellationTokenSource>();
+            lock (_sync)
+            {
+                // Already waiting, the run is ending, or nothing is left running to stop.
+                if (_gate is not null || workers.IsCancellationRequested || _active.Count == 0) return;
+                _gate = new object();
+                foreach (var seg in _active)
+                {
+                    if (seg.Attempt is { } attempt) release.Add(attempt);
+                    if (seg.Wake is { } wake) release.Add(wake);
+                }
+            }
+            foreach (var cts in release) TryCancel(cts);
+            var token = workers.Token; // read here: the run can't end while the gate is set
+            _ = Task.Run(() => GateAsync(reason, cause, token));
+        }
+
+        async Task GateAsync(WaitReason reason, Exception cause, CancellationToken token)
+        {
+            try
+            {
+                var info = await WaitUntilReachableAsync(reason, cause, new Expected(Size!.Value, ETag, LastModified), token);
+                lock (_sync)
+                {
+                    if (info is not null) FinalUrl = info.FinalUri; // a redirect target may have expired while waiting
+                    foreach (var seg in _segments) seg.Failures = 0; // a network that is back is a new start
+                    var now = Environment.TickCount64;
+                    _limit = Connections;
+                    _lastCappedAt = now;
+                    _lastProgressAt = now;
+                    _changeCheck = null;
+                    _gate = null;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!token.IsCancellationRequested) Interlocked.CompareExchange(ref _fatal, ex, null);
+                TryCancel(workers); // first: a Schedule() between these two lines must not start workers
+                lock (_sync) _gate = null;
+            }
+            Schedule();
+        }
+
+        lock (_sync)
+        {
+            _reschedule = Schedule;
+            _park = ParkAll;
+        }
         try
         {
             Schedule();
@@ -196,7 +265,11 @@ public sealed partial class DownloadItem
         }
         finally
         {
-            lock (_sync) _reschedule = null;
+            lock (_sync)
+            {
+                _reschedule = null;
+                _park = null;
+            }
         }
 
         if (_fatal is { } fatal) ExceptionDispatchInfo.Throw(fatal);
@@ -219,7 +292,7 @@ public sealed partial class DownloadItem
             long before;
             lock (_sync)
             {
-                if (seg.IsDone) return;
+                if (seg.IsDone || _gate is not null) return; // done, or the download waits: the range goes back to the pool
                 before = seg.Received;
             }
             try
@@ -233,14 +306,19 @@ public sealed partial class DownloadItem
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                bool done, stalled;
+                bool done, stalled, recycled, parked;
                 lock (_sync)
                 {
                     done = seg.IsDone;
                     stalled = seg.Stalled;
                     seg.Stalled = false;
+                    recycled = seg.Recycled;
+                    seg.Recycled = false;
+                    parked = _gate is not null;
                 }
-                if (done) return; // another connection took over the rest of this segment
+                if (done) return;       // another connection took over the rest of this segment
+                if (parked) return;     // the download is waiting: this range goes back to the pool and nothing is counted
+                if (recycled) continue; // replaced after a network change or a wake: reconnect at once, nothing is counted
 
                 if (stalled)
                 {
@@ -255,11 +333,30 @@ public sealed partial class DownloadItem
                 }
 
                 var range = ex is RangeReplyError;
-                if (range && await RemoteChangedAsync(ct)) throw new DownloadError(FileChanged);
+                if (range && await RemoteChangedAsync(ct))
+                {
+                    // Behind a sign-in page every reply looks like another file. Don't believe it while Windows says there is no internet.
+                    if (NetworkWatch.State is NetState.Offline or NetState.NoInternet)
+                    {
+                        Park(WaitReason.Network, new DownloadError(SignInPage));
+                        return;
+                    }
+                    throw new DownloadError(FileChanged);
+                }
 
                 if (ex is HttpStatusError { Status: 429 or 503 } && ActiveConnections > 1)
                 {
                     HandBack(); // the server caps connections per client; not a failure of this range
+                    return;
+                }
+
+                var transport = Http.IsTransport(ex);
+                var reason = !transport ? WaitReason.None
+                    : NetworkWatch.State is NetState.Offline or NetState.NoInternet || Http.IsNoRoute(ex) ? WaitReason.Network
+                    : WaitReason.Server;
+                if (reason == WaitReason.Network && QuietFor(NetQuietMs))
+                {
+                    Park(reason, ex); // no network: stop every connection and wait, without spending the retry budget
                     return;
                 }
 
@@ -272,12 +369,21 @@ public sealed partial class DownloadItem
                     HandBack(); // the others carry on; this range is tried again when a connection is free
                     return;
                 }
+                if (spent && transport)
+                {
+                    Park(reason, ex); // where 1.2.1 failed the download: wait, for a bounded time, and continue by itself
+                    return;
+                }
                 if (refused || spent) throw; // alone, or nothing written for QuietLimitMs: the download fails
 
-                using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct); // a takeover can end the wait early
-                lock (_sync) seg.Wake = wake;
+                using var wake = CancellationTokenSource.CreateLinkedTokenSource(ct); // a takeover or a network event can end the wait early
+                lock (_sync)
+                {
+                    if (_gate is not null) return; // parked while this connection was deciding: nothing would wake it
+                    seg.Wake = wake;
+                }
                 try { await Task.Delay(Backoff(failures), wake.Token); }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { /* woken by a takeover */ }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { /* woken by a takeover or a network event */ }
                 finally { lock (_sync) seg.Wake = null; }
             }
         }
@@ -287,13 +393,16 @@ public sealed partial class DownloadItem
     {
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(ct); // stall detector / takeover cancel this
         long from, to;
+        bool parked;
         lock (_sync)
         {
             seg.Attempt = attempt;
             seg.AttemptStart = Environment.TickCount64;
             from = seg.Start + seg.Received;
             to = seg.End;
+            parked = _gate is not null;
         }
+        if (parked) attempt.Cancel(); // parked after the worker looked: the wait couldn't see this attempt yet
         var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
         try
         {
@@ -408,7 +517,22 @@ public sealed partial class DownloadItem
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
-                    if (!Http.IsRetryable(ex) || ++failures > MaxRetries) throw;
+                    if (!Http.IsRetryable(ex)) throw;
+                    var transport = Http.IsTransport(ex);
+                    var offline = transport && (NetworkWatch.State is NetState.Offline or NetState.NoInternet || Http.IsNoRoute(ex));
+                    if (offline || (transport && failures + 1 > MaxRetries))
+                    {
+                        // Wait for the network or the server, then start again from zero. Null: the server answers
+                        // with an HTTP error, which the next attempt reports.
+                        lock (_sync)
+                        {
+                            if (seg.Attempt == attempt) seg.Attempt = null; // no connection is open while waiting
+                        }
+                        await WaitUntilReachableAsync(offline ? WaitReason.Network : WaitReason.Server, ex, null, ct);
+                        failures = 0;
+                        continue;
+                    }
+                    if (++failures > MaxRetries) throw;
                     await Task.Delay(Backoff(failures), ct);
                 }
                 finally

@@ -56,11 +56,15 @@ internal sealed class OptionsForm : Form
             WrapContents = false,
             BackColor = Theme.Sidebar,
             Padding = new Padding(8, 12, 8, 8),
+            AccessibleName = "Sections",
+            AccessibleRole = AccessibleRole.PageTabList,
         };
         _theme.Items.AddRange(Themes);
         _folder.Width = LogicalToDeviceUnits(330);
         _folder.Margin = new Padding(0, 4, 0, 0); // centred on the taller button
-        var folderRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 4) };
+        var folderRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 4), AccessibleName = "" };
+        _folder.AccessibleName = "Download folder";
+        _browserStatus.AccessibleName = "Browsers";
         folderRow.Controls.AddRange([_folder, UiKit.Button("Browse…", (_, _) => Browse())]);
 
         AddSection(nav, "General", Glyphs.Settings, Page([_startup, _clipboard, _progress, _completed, _tray, _keepAwake,
@@ -133,8 +137,14 @@ internal sealed class OptionsForm : Form
         // Docking runs from the last control added: the navigation pane takes the full height,
         // and the buttons sit under the page.
         Controls.Add(_pages);
-        Controls.Add(UiKit.ButtonRow(cancel, ok));
+        var buttons = UiKit.ButtonRow(cancel, ok);
+        Controls.Add(buttons);
         Controls.Add(nav);
+        // Tab goes sections, page, buttons: the order they are read in, not the order docking needs.
+        nav.TabIndex = 0;
+        _pages.TabIndex = 1;
+        buttons.TabIndex = 2;
+        _pages.AccessibleName = "";
         AcceptButton = ok;
         CancelButton = cancel;
     }
@@ -181,9 +191,10 @@ internal sealed class OptionsForm : Form
         for (var i = 0; i < lines.Count; i++)
         {
             if (i == _browserStatus.Controls.Count)
-                _browserStatus.Controls.Add(new Label { AutoSize = true, Margin = new Padding(0, 3, 18, 3) });
+                _browserStatus.Controls.Add(new Label { AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 3, 18, 3) });
             var label = _browserStatus.Controls[i];
             if (label.Text != lines[i].Text) label.Text = lines[i].Text;
+            label.AccessibleName = lines[i].Text.TrimStart('●', ' '); // the dot is decoration
             label.ForeColor = lines[i].Color;
         }
         _browserStatus.ResumeLayout();
@@ -205,7 +216,10 @@ internal sealed class OptionsForm : Form
             Padding = new Padding(8, 0, 0, 0),
             ForeColor = Theme.Text,
             BackColor = Theme.Sidebar,
+            AccessibleRole = AccessibleRole.PageTab, // read as "General, tab, selected, 1 of 5"
         };
+        page.AccessibleName = title;
+        page.AccessibleRole = AccessibleRole.PropertyPage;
         button.FlatAppearance.BorderSize = 0;
         button.FlatAppearance.CheckedBackColor = Theme.Selected;
         button.FlatAppearance.MouseOverBackColor = Theme.NavHover;
@@ -247,6 +261,7 @@ internal sealed class OptionsForm : Form
     private static Label Note(string text) => new()
     {
         Text = text,
+        UseMnemonic = false, // notes can carry an error or a path
         AutoSize = true,
         MaximumSize = new Size(470, 0),
         ForeColor = Theme.Muted,
@@ -260,7 +275,7 @@ internal sealed class OptionsForm : Form
 
     private static FlowLayoutPanel Row(string caption, Control field)
     {
-        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 2) };
+        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 2), AccessibleName = "" };
         var label = UiKit.Caption(caption);
         label.MinimumSize = new Size(260, 0);
         row.Controls.AddRange([label, field]);

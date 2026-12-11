@@ -3,7 +3,7 @@ namespace Dsm.Ui;
 /// <summary>Bar under the toolbar: "Version X is available" with Install update / What's new / Later.</summary>
 internal sealed class UpdateBar : Panel
 {
-    private readonly Label _text = new() { AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(8, 7, 0, 0) };
+    private readonly Label _text = new() { AutoSize = true, UseMnemonic = false, Anchor = AnchorStyles.Left, Margin = new Padding(8, 7, 0, 0) }; // an error text can contain "&"
     private readonly PictureBox _icon = new() { SizeMode = PictureBoxSizeMode.CenterImage, Margin = new Padding(0, 3, 0, 0) };
     private readonly Button _install;
     private readonly Button _notes;
@@ -32,11 +32,27 @@ internal sealed class UpdateBar : Panel
             BackColor = Theme.Chrome,
         };
         buttons.Controls.AddRange([_later, _notes, _install]);
-        var message = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, BackColor = Theme.Chrome };
+        // The row is filled from the right; Tab still goes the way the buttons are read, left to right.
+        _install.TabIndex = 0;
+        _notes.TabIndex = 1;
+        _later.TabIndex = 2;
+        // Focus doesn't stay on a button that has just been hidden: it moves on to the next part of the window.
+        _later.Click += (_, _) => Parent?.SelectNextControl(this, forward: true, tabStopOnly: true, nested: true, wrap: true);
+        var message = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, BackColor = Theme.Chrome, TabStop = false };
         message.Controls.AddRange([_icon, _text]);
+        message.Called("");
+        buttons.Called("");
+        _icon.Picture("Update");
+        AccessibleRole = AccessibleRole.Grouping;
+        AccessibleName = "Update";
         Controls.Add(message);
         Controls.Add(buttons);
+        message.TabIndex = 1;
+        buttons.TabIndex = 0;
     }
+
+    /// <summary>F6 lands on the first button that can be used.</summary>
+    public void FocusFirst() => (_install.Enabled ? _install : _notes).Focus();
 
     public event EventHandler? InstallClicked;
     public event EventHandler? NotesClicked;
@@ -53,6 +69,7 @@ internal sealed class UpdateBar : Panel
         _install.Enabled = _notes.Enabled = _later.Enabled = true;
         _later.Visible = true;
         Visible = true;
+        _icon.AccessibleName = required ? "Important update" : "Update available";
     }
 
     public void ShowProgress(string text)
@@ -63,6 +80,7 @@ internal sealed class UpdateBar : Panel
         _text.Text = text;
         _install.Enabled = _later.Enabled = false;
         Visible = true;
+        _icon.AccessibleName = "Updating";
     }
 
     public void ShowError(string text)
@@ -74,6 +92,7 @@ internal sealed class UpdateBar : Panel
         _install.Text = "Try again";
         _install.Enabled = _later.Enabled = true;
         Visible = true;
+        _icon.AccessibleName = "Update failed";
     }
 
     private void SetStripe(Color color)

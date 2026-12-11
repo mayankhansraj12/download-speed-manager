@@ -27,6 +27,7 @@ internal sealed partial class MainForm : Form
     private readonly UpdateBar _updateBar = new();
     private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 500 };
     private readonly Dictionary<string, ListViewItem> _rows = [];
+    private readonly Dictionary<string, string> _navLabels = []; // what each sidebar row shows; its Text is what a screen reader reads
     private readonly List<ToolStripItem> _needsSelection = [];
     private string _filter = "All";
     private bool _listDirty = true;
@@ -68,6 +69,18 @@ internal sealed partial class MainForm : Form
         Controls.Add(_updateBar);
         Controls.Add(_toolbar);
         Controls.Add(_menu);
+        // Tab follows the window from top to bottom, not the order docking needs.
+        _updateBar.TabIndex = 1;
+        _split.TabIndex = 2;     // categories, then downloads
+        _split.TabStop = false;  // the 1-pixel splitter itself: focus would be invisible there
+        _split.Called("");
+        _split.Panel1.Called("");
+        _split.Panel2.Called("");
+        _status.TabIndex = 3;
+        _menu.AccessibleName = "Menu bar";
+        _toolbar.AccessibleName = "Toolbar";
+        _status.AccessibleName = "Status bar";
+        Announcer.Home(this);
         _updateBar.InstallClicked += async (_, _) => await _shell.InstallUpdateAsync();
         _updateBar.NotesClicked += (_, _) => _shell.OpenReleaseNotes();
         MainMenuStrip = _menu;
@@ -121,6 +134,7 @@ internal sealed partial class MainForm : Form
         foreach (var category in Categories.All) images.Images.Add(category, Glyphs.Render(Glyphs.ForCategory(category), 16));
 
         _tree.Dock = DockStyle.Fill;
+        _tree.AccessibleName = "Categories";
         _tree.BorderStyle = BorderStyle.None;
         _tree.BackColor = Theme.Sidebar;
         _tree.ForeColor = Theme.Text;
@@ -194,7 +208,7 @@ internal sealed partial class MainForm : Form
         var icon = Glyphs.Render(TreeGlyph((string)node.Tag!), LogicalToDeviceUnits(16), tint);
         g.DrawImage(icon, x, row.Y + (row.Height - icon.Height) / 2);
         x += icon.Width + LogicalToDeviceUnits(10);
-        TextRenderer.DrawText(g, node.Text, _tree.Font, new Rectangle(x, row.Y, Math.Max(0, row.Width - x), row.Height), Theme.Text,
+        TextRenderer.DrawText(g, _navLabels.GetValueOrDefault((string)node.Tag!, node.Text), _tree.Font, new Rectangle(x, row.Y, Math.Max(0, row.Width - x), row.Height), Theme.Text,
             TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
@@ -212,6 +226,7 @@ internal sealed partial class MainForm : Form
     private void BuildList()
     {
         _list.Dock = DockStyle.Fill;
+        _list.AccessibleName = "Downloads";
         _list.View = View.Details;
         _list.FullRowSelect = true;
         _list.HideSelection = false;
@@ -243,7 +258,12 @@ internal sealed partial class MainForm : Form
         };
         _list.SelectedIndexChanged += (_, _) => UpdateCommands();
         // Selection is tinted with the accent while the list has focus and grey otherwise.
-        _list.GotFocus += (_, _) => _list.Invalidate();
+        _list.GotFocus += (_, _) =>
+        {
+            // Arriving by Tab or F6 with no current row: make the first one current, so there is a row to see and to read.
+            if (_list.FocusedItem is null && _list.Items.Count > 0) _list.Items[0].Focused = true;
+            _list.Invalidate();
+        };
         _list.LostFocus += (_, _) => _list.Invalidate();
         _list.MouseMove += (_, e) => SetHoverRow(_list.GetItemAt(e.X, e.Y)?.Index ?? -1);
         _list.MouseLeave += (_, _) => SetHoverRow(-1);
@@ -459,6 +479,9 @@ internal sealed partial class MainForm : Form
                 _ => (TreeGlyph(_filter), $"No downloads in {_filter}", "Choose All downloads to see everything."),
             };
         _list.SetEmptyMessage(glyph, title, hint);
+        // The message is only painted; say it to screen readers as the list's description while there are no rows.
+        var description = _list.Items.Count == 0 ? $"{title}. {hint.Replace('\n', ' ')}" : null;
+        if (_list.AccessibleDescription != description) _list.AccessibleDescription = description;
     }
 
     private static void UpdateRow(ListViewItem row, DownloadItem d)
@@ -487,8 +510,15 @@ internal sealed partial class MainForm : Form
     {
         void Label(TreeNode node, string text, int count)
         {
+            var key = (string)node.Tag!;
             var label = count > 0 ? $"{text}  ({count})" : text;
-            if (node.Text != label) node.Text = label;
+            if (_navLabels.GetValueOrDefault(key) != label)
+            {
+                _navLabels[key] = label;
+                InvalidateNode(node);
+            }
+            var spoken = $"{text}, {Accessible.Count(count)}"; // "Video, 3 downloads": the drawn "(3)" reads badly
+            if (node.Text != spoken) node.Text = spoken;
         }
         var all = _tree.Nodes["All"]!;
         Label(all, "All downloads", items.Count);
@@ -506,6 +536,8 @@ internal sealed partial class MainForm : Form
             ? $"{items.Count} downloads, {active} active, {waiting} waiting for the network or server"
             : $"{items.Count} downloads, {active} active";
         _speedLabel.Text = Format.Speed(speed, "0 B/s");
+        var speedName = $"Download speed {_speedLabel.Text}";
+        if (_speedLabel.AccessibleName != speedName) _speedLabel.AccessibleName = speedName;
         Tint(_speedLabel, Glyphs.Download, speed > 0 ? Theme.Success : null, speed > 0 ? Theme.SuccessText : null);
         var limit = _shell.Settings.GlobalSpeedLimit;
         _limitLabel.Text = limit > 0 ? $"Limit {Format.Limit(limit)}" : "No speed limit";

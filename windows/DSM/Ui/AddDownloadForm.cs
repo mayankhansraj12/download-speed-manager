@@ -13,9 +13,9 @@ internal sealed class AddDownloadForm : Form
     private readonly TextBox _folder = new();
     private readonly ComboBox _category = new() { DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly NumericUpDown _connections = new() { Minimum = 1, Maximum = 32, Width = 60 };
-    private readonly Label _info = UiKit.Caption("", muted: true);
-    private readonly Label _space = UiKit.Caption("", muted: true);    // "Not enough free space" under the link's details
-    private readonly Label _nameNote = UiKit.Caption("", muted: true); // "This file is a program" under the name
+    private readonly Label _info = UiKit.Caption("", muted: true, data: true);
+    private readonly Label _space = UiKit.Caption("", muted: true, data: true);    // "Not enough free space" under the link's details
+    private readonly Label _nameNote = UiKit.Caption("", muted: true, data: true); // "This file is a program" under the name
     private readonly PictureBox _icon = new() { SizeMode = PictureBoxSizeMode.CenterImage };
     private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 600 };
     private readonly System.Windows.Forms.Timer _folderDebounce = new() { Interval = 600 };
@@ -47,13 +47,15 @@ internal sealed class AddDownloadForm : Form
         _connections.Value = Math.Clamp(prefill.Connections ?? settings.DefaultConnections, 1, 32);
         _icon.Size = new Size(LogicalToDeviceUnits(40), LogicalToDeviceUnits(40));
         _icon.Image = Glyphs.Render(Glyphs.Download, LogicalToDeviceUnits(32), Glyphs.Accent);
+        _icon.Picture("New download");
+        _url.AccessibleName = "Link to download"; // it has no caption of its own
 
         var grid = UiKit.Grid(0, 100, 0);
         grid.Controls.Add(_icon, 0, 0);
         grid.SetRowSpan(_icon, 2);
         grid.Controls.Add(_url, 1, 0);
         grid.SetColumnSpan(_url, 2);
-        var details = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty };
+        var details = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty, AccessibleName = "" };
         details.Controls.AddRange([_info, _space]);
         grid.Controls.Add(details, 1, 1);
         grid.SetColumnSpan(details, 2);
@@ -66,8 +68,11 @@ internal sealed class AddDownloadForm : Form
         grid.Controls.Add(_folder, 1, 4);
         grid.Controls.Add(UiKit.Button("Browse…", (_, _) => BrowseFolder()), 2, 4);
         grid.Controls.Add(UiKit.Caption("Category"), 0, 5);
-        var options = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, WrapContents = false };
-        options.Controls.AddRange([_category, UiKit.Caption("   Connections"), _connections]);
+        var options = new FlowLayoutPanel { AutoSize = true, Margin = Padding.Empty, WrapContents = false, AccessibleName = "" };
+        var connectionsCaption = UiKit.Caption("Connections");
+        connectionsCaption.Margin = new Padding(16, 7, 12, 7); // the gap that three spaces in the text used to make
+        _category.AccessibleName = "Category"; // its caption is in the grid, outside this row, so Windows Forms doesn't find it
+        options.Controls.AddRange([_category, connectionsCaption, _connections]);
         grid.Controls.Add(options, 1, 5);
         grid.SetColumnSpan(options, 2);
 
@@ -177,6 +182,7 @@ internal sealed class AddDownloadForm : Form
         var tooBig = found.Size is long size && size > free;
         _space.Text = tooBig ? $"Not enough free space on {answer.Volume} for this file." : "";
         _space.Visible = tooBig;
+        Describe();
     }
 
     /// <summary>Status line under the address: green fine, yellow limitation, red problem, grey neutral.</summary>
@@ -184,7 +190,12 @@ internal sealed class AddDownloadForm : Form
     {
         _info.Text = text;
         _info.ForeColor = color;
+        Describe();
     }
+
+    /// <summary>What a screen reader reads with the address field: the lines under it.</summary>
+    private void Describe() =>
+        _url.AccessibleDescription = _space.Visible ? $"{_info.Text}. {_space.Text}" : _info.Text;
 
     /// <summary>Say plainly when the file is a program, and warn when its name poses as another type.</summary>
     private void ShowNameNote()
@@ -194,6 +205,7 @@ internal sealed class AddDownloadForm : Form
         _nameNote.Text = risk == NameRisk.None ? "" : Http.DescribeRisk(name) ?? "";
         _nameNote.ForeColor = risk == NameRisk.Disguised ? Theme.DangerText : Theme.WarningText;
         _nameNote.Visible = risk != NameRisk.None;
+        _name.AccessibleDescription = _nameNote.Visible ? _nameNote.Text : null; // read with the name field
     }
 
     private void SetName(string name)

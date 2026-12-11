@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +14,7 @@ using Dsm.Engine;
 using Dsm.Integration;
 using Dsm.Platform;
 using Dsm.Tests;
+using Dsm.Ui;
 using Dsm.Updates;
 
 const int MB = 1024 * 1024;
@@ -33,6 +35,8 @@ Func<string, long?> unknownSpace = _ => null;
 DiskSpace.FreeOverride = unknownSpace;
 // No test takes a real power request by accident; KeepAwakeWithWindows asks Windows on purpose and puts this back.
 KeepAwake.Apply = _ => true;
+// A test that breaks inside a window must fail, not open Windows Forms' "unhandled exception" dialog and wait for a click.
+Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -108,6 +112,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("keep-awake rules", KeepAwakeRules),
     ("keep-awake follows the downloads", KeepAwakeFollowsDownloads),
     ("keep-awake with the real Windows request", KeepAwakeWithWindows),
+    ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
+    ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
+    ("a name with an ampersand is shown whole", AmpersandNames),
+    ("a waiting download says so in its window's title", WaitingTitle),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -2549,4 +2557,231 @@ static async Task WithTemp(Func<string, Task> run)
     {
         try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
     }
+}
+
+// ---- Windows of the app -------------------------------------------------------------------------
+
+/// <summary>
+/// Run with the app's shell on a thread that may own windows (single-threaded apartment), on a private data folder,
+/// without a notification-area icon or a clipboard listener. The thread pumps messages until <paramref name="run"/> ends.
+/// </summary>
+static Task OnUi(Func<Shell, DownloadQueue, string, Task> run, params DownloadRecord[] seed) => WithTemp(dir =>
+{
+    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var thread = new Thread(() =>
+    {
+        var (data, headless) = (AppPaths.DataDir, Shell.Headless);
+        try
+        {
+            AppPaths.DataDir = Path.Combine(dir, "data");
+            Json.WriteAtomic(Path.Combine(AppPaths.DataDir, "downloads.json"), seed.ToList());
+            Shell.Headless = true;
+            Theme.Use(false);
+            var settings = new AppSettings
+            {
+                DownloadFolder = dir, SortByCategory = false, DefaultConnections = 2, ShowCompletionDialog = false, ShowProgressWindow = false,
+                MonitorClipboard = false, CheckForUpdates = false, BrowserIntegration = false, KeepAwake = false, MarkDownloads = false,
+            };
+            var queue = new DownloadQueue(settings);
+            queue.Load();
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext()); // awaits in the test come back to this thread
+            using var shell = new Shell(settings, queue, startHidden: true);
+            var work = run(shell, queue, dir);
+            var closing = work.ContinueWith(_ => queue.ShutdownAsync(), TaskScheduler.Default).Unwrap(); // stops the save timer before the folder goes
+            while (!closing.IsCompleted)
+            {
+                Application.DoEvents();
+                Thread.Sleep(2);
+            }
+            work.GetAwaiter().GetResult();
+            done.SetResult();
+        }
+        catch (Exception ex)
+        {
+            done.SetException(ex);
+        }
+        finally
+        {
+            (AppPaths.DataDir, Shell.Headless) = (data, headless);
+        }
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.IsBackground = true;
+    thread.Start();
+    return done.Task;
+});
+
+/// <summary>
+/// Show a window far off screen without giving it the keyboard: its controls then exist, are laid out and can be asked
+/// what Tab would do. Form.Load and Form.Shown are not raised this way (so no window pushes itself to the front).
+/// </summary>
+static void ShowOffScreen(Form form)
+{
+    form.StartPosition = FormStartPosition.Manual;
+    form.Location = new Point(-20000, -20000);
+    form.ShowInTaskbar = false;
+    ShowWindow(form.Handle, 4); // SW_SHOWNOACTIVATE
+    Application.DoEvents();
+
+    [DllImport("user32.dll")]
+    static extern bool ShowWindow(nint hwnd, int command);
+}
+
+static IEnumerable<Control> AllControls(Control parent) => parent.Controls.Cast<Control>().SelectMany(c => AllControls(c).Prepend(c));
+
+static T Only<T>(Control parent) where T : Control => AllControls(parent).OfType<T>().First();
+
+/// <summary>Four downloads in states that stay put (finished, paused, failed): nothing is ever sent anywhere.</summary>
+static DownloadRecord[] SampleList(string folder = @"C:\Downloads") =>
+[
+    new() { Id = "a1", Url = "http://example.com/files/setup.iso", FileName = "setup.iso", Folder = folder, Category = "Software", Status = DownloadStatus.Completed, Size = 4 * MB, Received = 4 * MB, Resumable = true, CreatedAt = new DateTime(2026, 12, 10, 9, 15, 0) },
+    new() { Id = "a2", Url = "http://example.com/files/holiday.mp4", FileName = "holiday.mp4", Folder = folder, Category = "Video", Status = DownloadStatus.Paused, Size = 1000 * MB, Received = 450 * MB, Resumable = true, CreatedAt = new DateTime(2026, 12, 11, 5, 0, 0) },
+    new() { Id = "a3", Url = "http://example.com/files/report.pdf", FileName = "report.pdf", Folder = folder, Category = "Documents", Status = DownloadStatus.Error, Size = 2 * MB, Received = MB / 2, Error = "The server answered 404 (Not Found).", CreatedAt = new DateTime(2026, 12, 11, 5, 10, 0) },
+    new() { Id = "a4", Url = "http://example.com/files/invoice.pdf.exe", FileName = "invoice.pdf.exe", Folder = folder, Category = "Software", Status = DownloadStatus.Completed, Size = 700 * KB, Received = 700 * KB, CreatedAt = new DateTime(2026, 12, 9, 18, 0, 0) },
+];
+
+/// <summary>Every window the app has, built for the sample list.</summary>
+static List<Form> AppWindows(Shell shell, DownloadQueue queue)
+{
+    var paused = queue.Find("a2")!;
+    var done = queue.Find("a1")!;
+    var windows = new List<Form>
+    {
+        shell.MainWindow, new ProgressForm(shell, paused), new ProgressForm(shell, queue.Find("a3")!), new ProgressForm(shell, done),
+        new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon),
+        new CompletedForm(shell, done), new CompletedForm(shell, queue.Find("a4")!),
+    };
+    windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
+    return windows;
+}
+
+// ---- Accessibility -----------------------------------------------------------------------------
+
+static Task AccessibleNames() => OnUi((shell, queue, _) =>
+{
+    foreach (var form in AppWindows(shell, queue))
+    {
+        ShowOffScreen(form);
+        foreach (var control in AllControls(form))
+        {
+            var where = $"{form.GetType().Name}: {control.GetType().Name} \"{control.Text}\"";
+            var name = control.AccessibilityObject.Name;
+            if (control is ButtonBase or TextBoxBase or ComboBox or NumericUpDown or ListView or TreeView or PictureBox or ToolStrip or Meter or SegmentBar)
+                Check(!string.IsNullOrWhiteSpace(name), $"no name: {where}");
+            // A panel has no text of its own; left alone it is named after the label before it.
+            else if (control is Panel or SplitContainer or SearchBox)
+                Check(control.AccessibleName is not null, $"a panel that borrows a name (\"{name}\"): {where}");
+        }
+        if (form != shell.MainWindow) form.Close(); // Close, not Dispose: the windows stop their timers when they close
+    }
+    return Task.CompletedTask;
+}, SampleList());
+
+static Task AccessibleValues() => OnUi(async (shell, queue, _) =>
+{
+    var main = shell.MainWindow;
+    ShowOffScreen(main);
+    await Task.Delay(700); // the window fills its list from a 500 ms timer
+    var tree = Only<TreeView>(main);
+    var list = Only<ListView>(main);
+
+    Check(tree.AccessibleName == "Categories" && list.AccessibleName == "Downloads", $"'{tree.AccessibleName}', '{list.AccessibleName}'");
+    Check(tree.Nodes["All"]!.Text == "All downloads, 4 downloads", tree.Nodes["All"]!.Text);
+    Check(tree.Nodes["All"]!.Nodes["Video"]!.Text == "Video, 1 download", tree.Nodes["All"]!.Nodes["Video"]!.Text);
+    Check(tree.Nodes["All"]!.Nodes["Images"]!.Text == "Images, no downloads", tree.Nodes["All"]!.Nodes["Images"]!.Text);
+    Check(tree.Nodes["Unfinished"]!.Text == "Unfinished, 2 downloads", tree.Nodes["Unfinished"]!.Text);
+
+    // A row is read as its cells: the file name is the row's own name, and every other column is real text.
+    var row = list.Items.Cast<ListViewItem>().Single(r => r.Text == "holiday.mp4");
+    var cells = row.SubItems.Cast<ListViewItem.ListViewSubItem>().Select(c => c.Text).ToArray();
+    Check(cells[2] == "45.0%" && cells[5] == "Paused" && cells[1].EndsWith("MB", StringComparison.Ordinal), string.Join(" | ", cells));
+    var failed = list.Items.Cast<ListViewItem>().Single(r => r.Text == "report.pdf");
+    Check(failed.SubItems[5].Text == "Error: The server answered 404 (Not Found).", failed.SubItems[5].Text);
+    var read = list.AccessibilityObject.GetChild(row.Index);
+    Check(read?.Name == "holiday.mp4" && read.GetChildCount() == list.Columns.Count, $"row: '{read?.Name}', {read?.GetChildCount()} cells");
+    Check(read!.GetChild(2)?.Name == "45.0%" && read.GetChild(5)?.Name == "Paused", $"cells: '{read.GetChild(2)?.Name}', '{read.GetChild(5)?.Name}'");
+
+    // The message of an empty list is only painted; the list says it as its description.
+    var search = Only<SearchBox>(main);
+    search.Text = "no such file";
+    await Task.Delay(700);
+    Check(list.Items.Count == 0 && list.AccessibleDescription?.StartsWith("No downloads match \"no such file\".", StringComparison.Ordinal) == true, $"'{list.AccessibleDescription}'");
+    search.Text = "";
+    await Task.Delay(700);
+    Check(list.Items.Count == 4 && list.AccessibleDescription is null, $"{list.Items.Count} rows, '{list.AccessibleDescription}'");
+    Check(Only<StatusStrip>(main).Items.Cast<ToolStripItem>().Any(i => i.AccessibleName == "Download speed 0 B/s"), "the speed in the status bar has no name");
+
+    var progress = new ProgressForm(shell, queue.Find("a2")!);
+    ShowOffScreen(progress);
+    var meter = Only<Meter>(progress);
+    var bar = meter.AccessibilityObject;
+    Check(bar.Role == AccessibleRole.ProgressBar && bar.Name == "Progress" && bar.Value == "45.0%", $"{bar.Role} '{bar.Name}' '{bar.Value}'");
+    var map = Only<SegmentBar>(progress);
+    Check(map.AccessibilityObject.Role == AccessibleRole.Graphic && map.AccessibilityObject.Name!.StartsWith("Parts of the file. ", StringComparison.Ordinal), map.AccessibilityObject.Name);
+    Check(!meter.TabStop && !map.TabStop, "the progress bar and the map are stops for Tab");
+    Check(progress.Text == "Paused – 45.0% holiday.mp4", progress.Text);
+    progress.Close();
+
+    var done = new ProgressForm(shell, queue.Find("a1")!);
+    ShowOffScreen(done);
+    Check(done.Text == "100.0% setup.iso", done.Text); // simply finished: no state word
+    Check(Only<Meter>(done).AccessibilityObject.Value == "100.0%" && Only<SegmentBar>(done).AccessibilityObject.Name == "Parts of the file. The whole file is downloaded.",
+        $"{Only<Meter>(done).AccessibilityObject.Value}, {Only<SegmentBar>(done).AccessibilityObject.Name}");
+    done.Close();
+
+    var options = new OptionsForm(shell, OptionsTab.Browser);
+    ShowOffScreen(options);
+    var sections = AllControls(options).OfType<RadioButton>().ToList();
+    Check(sections.Count == 5 && sections.All(s => s.AccessibleRole == AccessibleRole.PageTab), "the sections of Options aren't tabs");
+    Check(sections.Single(s => s.Checked).Text == "Browser", "the wrong section is selected");
+    options.Close();
+
+    Check(Accessible.Parts([], 100, 0, DownloadStatus.Completed) == "The whole file is downloaded.", "parts: complete");
+    var parts = Accessible.Parts([new(0, 49, 50), new(50, 99, 10), new(100, 149, 0)], 150, 60, DownloadStatus.Downloading);
+    Check(parts == "3 parts: 1 finished, 1 in progress, 1 not started.", parts);
+    Check(Accessible.Parts([], null, 0, DownloadStatus.Queued) == "The size of the file isn't known yet.", "parts: unknown size");
+}, SampleList());
+
+static Task AmpersandNames()
+{
+    var records = SampleList();
+    records[1] = new DownloadRecord
+    {
+        Id = "a2", Url = "http://example.com/files/rd.pdf", FileName = "R&D report.pdf", Folder = records[1].Folder, Category = "Documents",
+        Status = DownloadStatus.Paused, Size = 2 * MB, Received = MB, Resumable = true, CreatedAt = new DateTime(2026, 12, 11, 5, 0, 0),
+    };
+    records[0].FileName = "R&D notes.iso";
+    return OnUi((shell, queue, _) =>
+    {
+        // A label and a window take "&" as the mark of an Alt shortcut: "R&D" would show and read as "RD".
+        var progress = new ProgressForm(shell, queue.Find("a2")!);
+        ShowOffScreen(progress);
+        var heading = AllControls(progress).OfType<Label>().Single(l => l.Text == "R&D report.pdf");
+        Check(!heading.UseMnemonic && heading.AccessibilityObject.Name == "R&D report.pdf", $"progress heading: '{heading.AccessibilityObject.Name}'");
+        Check(progress.AccessibilityObject.Name?.Contains("R&D report.pdf", StringComparison.Ordinal) == true, $"progress window: '{progress.AccessibilityObject.Name}'");
+        progress.Close();
+
+        var completed = new CompletedForm(shell, queue.Find("a1")!);
+        ShowOffScreen(completed);
+        var title = AllControls(completed).OfType<Label>().Single(l => l.Text == "R&D notes.iso");
+        Check(!title.UseMnemonic && title.AccessibilityObject.Name == "R&D notes.iso", $"completion heading: '{title.AccessibilityObject.Name}'");
+        completed.Close();
+        return Task.CompletedTask;
+    }, records);
+}
+
+static async Task WaitingTitle()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(set => OnUi(async (shell, _, dir) =>
+    {
+        var (d, run) = await ParkedDownload(server, dir, set);
+        var progress = new ProgressForm(shell, d);
+        ShowOffScreen(progress);
+        Check(progress.Text.StartsWith("Waiting for the network – ", StringComparison.Ordinal), progress.Text);
+        progress.Close();
+        await d.PauseAsync();
+        await run;
+    }));
 }

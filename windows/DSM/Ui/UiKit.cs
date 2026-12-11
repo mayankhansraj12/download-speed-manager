@@ -12,15 +12,21 @@ internal static class UiKit
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             ColumnCount = columnPercents.Length,
             Padding = new Padding(16, 14, 16, 6),
+            AccessibleName = "", // a layout grid: without this it is named after the label before it
         };
         foreach (var percent in columnPercents)
             grid.ColumnStyles.Add(percent > 0 ? new ColumnStyle(SizeType.Percent, percent) : new ColumnStyle(SizeType.AutoSize));
         return grid;
     }
 
-    public static Label Caption(string text, bool muted = false) => new()
+    /// <summary>
+    /// A label. <paramref name="data"/>: the text is a name, an address, a size or an error, so an "&amp;" in it is shown as
+    /// it is instead of marking an Alt shortcut.
+    /// </summary>
+    public static Label Caption(string text, bool muted = false, bool data = false) => new()
     {
         Text = text,
+        UseMnemonic = !data,
         AutoSize = true,
         Anchor = AnchorStyles.Left,
         Margin = new Padding(0, 7, 12, 7),
@@ -55,7 +61,9 @@ internal static class UiKit
             Padding = new Padding(12, 6, 16, 14),
         };
         row.Controls.AddRange(buttons);
-        return row;
+        // The row is filled from the right, so the buttons arrive last-first; Tab goes the way they are read, left to right.
+        for (var i = 0; i < buttons.Length; i++) buttons[i].TabIndex = buttons.Length - 1 - i;
+        return row.Called("");
     }
 
     /// <summary>Common settings for a fixed-size, self-sizing dialog.</summary>

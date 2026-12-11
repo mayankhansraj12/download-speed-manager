@@ -17,15 +17,16 @@ internal sealed class CompletedForm : Form
             SizeMode = PictureBoxSizeMode.CenterImage,
             Size = new Size(LogicalToDeviceUnits(48), LogicalToDeviceUnits(48)),
             Margin = new Padding(0, 0, 12, 0),
-        };
+        }.Picture("Done");
         var heading = new Label
         {
             Text = item.DisplayName,
+            UseMnemonic = false, // a file name: an "&" in it is shown, not taken as an Alt shortcut
             AutoSize = true,
             Font = new Font(Font.FontFamily, 11f, FontStyle.Bold),
             MaximumSize = new Size(LogicalToDeviceUnits(420), 0),
         };
-        var details = UiKit.Caption($"{Format.Bytes(item.Size ?? item.Received)} saved to {item.Folder}", muted: true);
+        var details = UiKit.Caption($"{Format.Bytes(item.Size ?? item.Received)} saved to {item.Folder}", muted: true, data: true);
         details.MaximumSize = new Size(LogicalToDeviceUnits(420), 0);
         var dontShow = new CheckBox { Text = "Don't show this again", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
         var risk = Http.RiskOf(item.DisplayName);
@@ -36,7 +37,7 @@ internal sealed class CompletedForm : Form
         if (Http.DescribeRisk(item.DisplayName) is { } warning)
         {
             // Say what the file really is where the choice to open it is made.
-            var note = UiKit.Caption(warning);
+            var note = UiKit.Caption(warning, data: true);
             note.MaximumSize = new Size(LogicalToDeviceUnits(420), 0);
             note.ForeColor = risk == NameRisk.Disguised ? Theme.DangerText : Theme.WarningText;
             grid.Controls.Add(note, 1, 2);

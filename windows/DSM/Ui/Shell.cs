@@ -11,7 +11,7 @@ internal sealed class Shell : ApplicationContext
 {
     private readonly MainForm _main;
     private readonly NotifyIcon _tray = new();
-    private readonly ClipboardWatcher _clipboard = new();
+    private readonly ClipboardWatcher? _clipboard = Headless ? null : new();
     private readonly Dictionary<string, ProgressForm> _progress = [];
     private readonly HashSet<string> _quiet = [];
     private readonly System.Windows.Forms.Timer _trayTimer = new() { Interval = 1000 };
@@ -23,6 +23,12 @@ internal sealed class Shell : ApplicationContext
     private bool _installingUpdate;
     private string? _notifiedVersion;
 
+    /// <summary>Tests: no notification-area icon and no clipboard listener.</summary>
+    internal static bool Headless;
+
+    /// <summary>Tests: every notice the shell gives outside a window of its own (title, text).</summary>
+    internal static Action<string, string>? Noticed;
+
     public Shell(AppSettings settings, DownloadQueue queue, bool startHidden)
     {
         Settings = settings;
@@ -31,10 +37,13 @@ internal sealed class Shell : ApplicationContext
         _main = new MainForm(this);
         _ = _main.Handle; // lets background events reach the UI thread while the window is hidden
         BuildTray();
-        _clipboard.Enabled = settings.MonitorClipboard;
-        _clipboard.Filter.AlreadyInList = url =>
-            Queue.Items.Any(d => d.Url == url && d.Status != DownloadStatus.Cancelled);
-        _clipboard.LinkCopied += url => ShowAddDialog(new AddRequest(url));
+        if (_clipboard is not null)
+        {
+            _clipboard.Enabled = settings.MonitorClipboard;
+            _clipboard.Filter.AlreadyInList = url =>
+                Queue.Items.Any(d => d.Url == url && d.Status != DownloadStatus.Cancelled);
+            _clipboard.LinkCopied += url => ShowAddDialog(new AddRequest(url));
+        }
         queue.ItemChanged += item => Post(() => OnItemChanged(item));
         queue.ItemCompleted += item => Post(() => OnItemCompleted(item));
         _trayTimer.Tick += (_, _) => UpdateTray();
@@ -218,6 +227,10 @@ internal sealed class Shell : ApplicationContext
         });
 
     public AppSettings Settings { get; }
+
+    /// <summary>Tests: the main window, which is otherwise only reached through commands.</summary>
+    internal MainForm MainWindow => _main;
+
     public DownloadQueue Queue { get; }
     public Icon AppIcon { get; }
     public bool IsExiting { get; private set; }
@@ -322,7 +335,7 @@ internal sealed class Shell : ApplicationContext
         try { Settings.Save(); }
         catch (Exception ex) { ShowError("Couldn't save settings", ex.Message); }
         Queue.ApplySettings();
-        _clipboard.Enabled = Settings.MonitorClipboard;
+        if (_clipboard is not null) _clipboard.Enabled = Settings.MonitorClipboard;
         if (_firstCheckDone && _updateTimer.Interval != CheckIntervalMs) _updateTimer.Interval = CheckIntervalMs;
         if (Settings.CheckForUpdates) _updateTimer.Start();
         else _updateTimer.Stop();
@@ -346,7 +359,7 @@ internal sealed class Shell : ApplicationContext
 
     public void CopyToClipboard(string text)
     {
-        _clipboard.Ignore(text);
+        _clipboard?.Ignore(text);
         Clipboard.SetText(text);
     }
 
@@ -461,7 +474,7 @@ internal sealed class Shell : ApplicationContext
         _tray.Icon = new Icon(AppIcon, SystemInformation.SmallIconSize);
         _tray.Text = AppPaths.AppName;
         _tray.ContextMenuStrip = menu;
-        _tray.Visible = true;
+        _tray.Visible = !Headless;
         _tray.MouseClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left) ShowMain();
@@ -488,7 +501,7 @@ internal sealed class Shell : ApplicationContext
             _tray.Dispose();
             _trayTimer.Dispose();
             _updateTimer.Dispose();
-            _clipboard.Dispose();
+            _clipboard?.Dispose();
         }
         base.Dispose(disposing);
     }

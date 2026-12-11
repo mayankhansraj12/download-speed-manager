@@ -3674,8 +3674,8 @@ static Task TabOrders() => OnUi((shell, queue, _) =>
         "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Download later", "Start download", "Cancel");
     Expect(new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe", StartAt: DateTime.Today.AddDays(1).AddHours(1)), shell.AppIcon),
         "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Start at", "Start time", "Download later", "Schedule download", "Cancel");
-    Expect(new ChecksumForm(shell, queue.Find("a1")!), "Expected checksum", "SHA-256 of the file", "Check now", "Close");
-    Expect(new ChecksumForm(shell, queue.Find("a2")!), "Expected checksum", "SHA-256 of the file", "Save", "Close");
+    Expect(new ChecksumForm(shell, queue.Find("a1")!), "Expected checksum", "Paste", "SHA-256 of the file", "Check now", "Close");
+    Expect(new ChecksumForm(shell, queue.Find("a2")!), "Expected checksum", "Paste", "SHA-256 of the file", "Save", "Close");
     Expect(new ProgressForm(shell, queue.Find("a2")!),
         "Limit this download to", "Close this window when the download finishes", "Show connections", "Resume", "Stop");
     Expect(new ProgressForm(shell, queue.Find("a1")!),
@@ -6255,8 +6255,11 @@ static Task ChecksumWindow() => WithTemp(async folder =>
     var body = RandomNumberGenerator.GetBytes(3 * MB);
     var sha = Sha(body);
     foreach (var name in new[] { "plain.zip", "mismatch.zip" }) File.WriteAllBytes(Path.Combine(folder, name), body);
-    var heard = new List<string>();
+    var (heard, copied) = (new List<string>(), new List<string>());
+    string? clipboard = null;
     Announcer.Heard = (text, _) => heard.Add(text);
+    Shell.ClipboardOverride = () => clipboard;
+    Shell.CopyOverride = copied.Add;
     try
     {
         await OnUi(async (shell, queue, _) =>
@@ -6269,7 +6272,7 @@ static Task ChecksumWindow() => WithTemp(async folder =>
             Button Press(string text) => AllControls(form).OfType<Button>().Single(b => b.Text == text);
             Label Line(Color color) => AllControls(form).OfType<Label>().Where(l => l.Visible && l.ForeColor == color).Last();
             var (expected, actual) = (Box("Expected checksum"), Box("SHA-256 of the file"));
-            Check(actual.Text == "Not worked out yet" && actual.ReadOnly, actual.Text);
+            Check(actual.Text == "Not worked out yet" && actual.ReadOnly && !Press("&Copy").Enabled, actual.Text);
 
             expected.Text = "hello";
             Check(expected.AccessibleDescription!.Contains("isn't a checksum") && Line(Theme.DangerText).Text == expected.AccessibleDescription, "what is wrong with the text is under the field, and read with it");
@@ -6282,11 +6285,31 @@ static Task ChecksumWindow() => WithTemp(async folder =>
             await WaitUntil(() => !plain.Verifying && plain.Sha256 is not null, "the hash");
             form.ShowState();
             Check(actual.Text == sha && heard.Last() == "The SHA-256 is worked out.", $"{actual.Text} / {heard.Last()}");
+            Press("&Copy").PerformClick();
+            Check(copied.SequenceEqual([sha]) && heard.Last() == "SHA-256 copied", "Copy");
+
+            // Paste reads what people copy, and a known hash answers at once.
+            clipboard = "a picture of a cat";
+            Press("&Paste").PerformClick();
+            Check(expected.Text == "" && heard.Last() == "The clipboard doesn't hold a checksum.", heard.Last());
+            clipboard = $"{sha.ToUpperInvariant()} *plain.zip\r\n";
+            Press("&Paste").PerformClick();
+            Check(expected.Text == sha && expected.AccessibleDescription == "Read as SHA-256.", $"{expected.Text} / {expected.AccessibleDescription}");
+            var passes = 0;
+            FileHasher.AfterBlock = (_, _) => Interlocked.Increment(ref passes);
+            Press("Check &now").PerformClick();
+            Check(plain.Verify == VerifyState.Verified && passes == 0, "a known hash is compared without reading the file again");
+            Check(Line(Theme.SuccessText).Text == "Verified: the file matches the SHA-256 you gave." && heard.Last() == Line(Theme.SuccessText).Text, heard.Last());
+            FileHasher.AfterBlock = null;
+
+            // An old kind of checksum says what it can and can't show.
+            expected.Text = new string('a', 32);
+            Check(Line(Theme.WarningText).Text.StartsWith("Read as MD5. MD5 is an old kind of checksum", StringComparison.Ordinal), "MD5 without a word of caution");
         }, ChecksumList(folder, sha));
     }
     finally
     {
-        Announcer.Heard = null;
+        (Announcer.Heard, Shell.ClipboardOverride, Shell.CopyOverride, FileHasher.AfterBlock) = (null, null, null, null);
     }
 });
 

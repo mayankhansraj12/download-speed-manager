@@ -62,6 +62,7 @@
 - **Browser extension** for Chrome, Edge, Brave and Firefox, with cookies and referrer carried over
 - **Clipboard catching** that ignores links restored by dictation tools
 - Notification-area icon, taskbar progress, and familiar command-line switches
+- **Works with a screen reader and without a mouse.** Narrator and NVDA read the list, the progress windows and the dialogs; every command has a key; Windows contrast themes and the Text size setting are followed
 
 </td>
 <td width="50%" valign="top">

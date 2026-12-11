@@ -27,6 +27,36 @@ taskbar buttons and File Explorer copy dialogs show:
 The app's taskbar button and every progress window's taskbar button show progress in the same colours:
 green while downloading, yellow when paused or when every running download waits for the network, and red after an error.
 
+Colour never carries a state alone: the Status column, the window titles and the icons' shapes say it in words too.
+In a Windows contrast theme the app uses that theme's colours everywhere (whatever theme Options says), selected
+rows use the theme's selection colours, and states are told by their words. Switching a contrast theme while the
+app runs rebuilds the main window and the open progress windows in the new colours.
+
+## Keyboard and screen readers
+
+Every command works from the keyboard, and Tab goes through each window in the order it is read. Narrator and
+NVDA get a name for every control, read each download with its size, progress and status, and read the progress
+window's bar as a progress bar. The app says a short sentence when a download finishes or fails, when an update is
+available, and after a command such as Pause; never while a download is simply running. Windows' **Text size**
+setting is followed: columns, rows, menus and dialogs grow with the text.
+
+| Key | Where | Does |
+|---|---|---|
+| F6, Shift+F6 | Main window | Next or previous part: search box, update bar (when shown), categories, downloads |
+| Ctrl+F | Main window | Search box |
+| Tab, Shift+Tab | Main window | Update bar buttons (when shown), categories, downloads |
+| Shift+F10, Menu key | Download list | The download's menu, at the focused row |
+| Enter | Download list | Open the file, or the progress window |
+| Alt+Enter | Download list | Properties (the progress window) |
+| Space | Download list | Pause what runs in the selection; if nothing runs, resume |
+| Delete | Download list | Delete… |
+| Ctrl+C | Download list | Copy the link |
+| Ctrl+A | Download list | Select all |
+| Esc | Search box | Clear, then back to the list |
+| Esc | Progress window | Close the window; the download carries on |
+| Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+Page Down, Ctrl+Page Up | Options | Next or previous section |
+| Alt+letter | Every dialog, the update bar | The underlined letter of a button, check box or field |
+
 ## Install
 
 1. Download **`DownloadSpeedManager-Setup-<version>.exe`** from the repository's **Releases** page and run it.
@@ -155,6 +185,7 @@ windows/
   DSM.Setup/              the installer: wizard, per-user install, Settings > Apps entry, uninstaller
   tools/make-icon.ps1     renders Assets/app.ico
   tools/ReleaseTool/      makes and signs latest.json for releases (keygen, manifest, sign, verify)
+  tools/UiaDump/          prints what a screen reader is given by a running copy (development only)
   tools/test-update.ps1   acts out a whole update on this computer, end to end
   build.ps1               icon → tests → publish app → embed it in Setup.exe → zips and checksums in dist\
 ```
@@ -165,6 +196,14 @@ The published build was checked with a binary analysis tool:
 
 - Hardening: ASLR (with high-entropy VA), DEP/NX and Control Flow Guard are all enabled. The executable has no Authenticode signature yet, so SmartScreen may warn on first install. (Updates are protected separately, by the release signature.)
 - Release exposure: no credential markers, debug companions or source maps were found. The only embedded PDB path is Microsoft's own `apphost.pdb` build path from the .NET launcher stub. As with every .NET single-file app, the bundled assembly can be extracted, so treat it as public.
+
+## Settings without a box
+
+`settings.json` in the data folder has one setting that Options doesn't show:
+
+| Setting | Values | Does |
+|---|---|---|
+| `dpiMode` | `SystemAware` (default), `PerMonitorV2` | `PerMonitorV2` draws text sharply on a second screen with another scale. It is still being tried: the windows are built for one scale, so a window moved to the other screen may have rows, columns or icons of the wrong size. Takes effect at the next start. |
 
 ## Data locations
 

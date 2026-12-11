@@ -20,6 +20,9 @@ dotnet run --project windows/DSM                         # run the app from sour
 powershell -ExecutionPolicy Bypass -File windows\build.ps1   # build the installer into dist\
 ```
 
+`npm test` skips the accessibility check of the extension's pages and the web page unless its two packages are
+installed: `npm ci --prefix test/a11y` (it also needs Edge or Chrome).
+
 When you run the app from source, give it its own data folder so it can't touch an installed copy:
 
 ```powershell
@@ -40,6 +43,7 @@ it then registers itself for your browsers in place of an installed copy.
 | `windows/DSM.Setup` | the installer and uninstaller |
 | `windows/DSM.Tests` | tests for the engine, updater and clipboard filter (a console app; run it as above) |
 | `windows/tools/ReleaseTool` | makes and signs `latest.json` during releases |
+| `windows/tools/UiaDump` | prints what a screen reader is given by the app's windows (development only) |
 | `extension/` | the browser extension (Manifest V3) |
 | `src/`, `public/`, `test/` | the Node.js engine, web interface and its tests |
 | `.github/workflows` | CI (`ci.yml`) and releases (`release.yml`) |
@@ -60,6 +64,23 @@ Guidelines:
   to GitHub.
 - New network or file-handling code needs tests. The test servers in `windows/DSM.Tests` simulate
   slow, stalled and connection-capped servers.
+
+## Accessibility
+
+The Windows app is used with screen readers, the keyboard alone, contrast themes and large text. The tests
+check most of this; keep to it when you change a window:
+
+- A new control needs a name: a label just before it, or `AccessibleName`. A new layout panel gets
+  `.Called("")`, or Windows Forms names it after the label before it.
+- No colour outside `Theme.cs`. Every palette entry has a system colour for contrast themes.
+- A new button, check box or field caption in a dialog gets an Alt letter that the window doesn't use yet
+  (Cancel, Close and OK have none). Text that is data (names, addresses, errors) sets `UseMnemonic = false`.
+- Sizes that hold text use `Em(n)`, so they follow Windows' Text size; icons and lines keep
+  `LogicalToDeviceUnits(n)`.
+- Nothing is spoken for progress. `Announcer.Say` is for outcomes the user would otherwise miss.
+
+To see what a screen reader is given, start a copy with `DSM_DATA_DIR` and run
+`dotnet run --project windows/tools/UiaDump -c Release -- check --pid <id>` (or `tree`, or `watch --seconds 60`).
 
 ## Releases
 

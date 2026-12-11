@@ -4,12 +4,12 @@ namespace Dsm.Engine;
 
 /// <summary>
 /// Carries out the schedule: starts and pauses the queue at its times, starts single downloads at theirs, and applies the
-/// speed limit of the hour.
+/// speed limit of the hour, and says when the action after the last download is due.
 /// It has no timer of its own. Call <see cref="Tick"/> about once a second, always from the same thread (the app: the UI
 /// thread, which also owns the settings). Each call reads the clock and compares it with what was already dealt with, so
 /// a PC that slept, a clock that was changed and a tick that came late are all the same case: "what is due now?".
 /// </summary>
-public sealed class Scheduler
+public sealed class Scheduler : IDisposable
 {
     /// <summary>A clock that went back by more than this was wrong, or the PC travelled: what was dealt with "later than now" is forgotten.
     /// Less than this is a daylight-saving hour or a correction, and nothing runs twice because of it (cron's rule).</summary>
@@ -21,6 +21,8 @@ public sealed class Scheduler
     private bool _ticked;        // false until the first tick
     private Run? _run;           // set while downloads the schedule started are under way
     private long? _limitTold;    // the scheduled limit that was last announced (-1: none)
+    private int _endedLast;      // 1 when the latest change of any download was "finished" or "failed" by itself
+    private WhenDone _armed;
 
     private sealed record Run(DateTime? Until);
 
@@ -29,10 +31,25 @@ public sealed class Scheduler
     {
         _queue = queue;
         _save = save ?? (() => { });
+        _queue.ItemChanged += OnItemChanged;
     }
 
     /// <summary>What the schedule did, in a sentence. <c>notice</c>: worth a notification when no window of the app is in front.</summary>
     public event Action<string, bool>? Said;
+
+    /// <summary>The action after the downloads is due, and why. The listener checks whether it may happen, and counts down.</summary>
+    public event Action<WhenDone, string>? ActionDue;
+
+    /// <summary>"When downloads finish", chosen for this once in the menu. Not saved; back to Nothing once it was due.</summary>
+    public WhenDone Armed
+    {
+        get => _armed;
+        set
+        {
+            _armed = value;
+            Volatile.Write(ref _endedLast, 0); // downloads that ended before the choice was made don't count
+        }
+    }
 
     /// <summary>True while downloads the schedule started are under way.</summary>
     public bool Running => _run is not null;
@@ -78,6 +95,7 @@ public sealed class Scheduler
             starting = until is { } end ? now < end : s.OnceOn is not null || now - due <= TimeSpan.FromMinutes(Math.Max(1, s.LateStartMinutes));
             if (starting)
             {
+                Volatile.Write(ref _endedLast, 0);
                 var count = _queue.ResumeAll();
                 // Downloads that were running already are the schedule's from here on, like the ones it started.
                 var busy = count > 0 || Busy();
@@ -99,8 +117,10 @@ public sealed class Scheduler
             var moot = first || (starting && start > over);
             if (!moot && Busy())
             {
+                var action = Following();
+                _armed = WhenDone.Nothing;
                 Say("Scheduled stop: the downloads are paused.", true);
-                _ = StopAsync();
+                _ = StopAsync(action);
             }
             if (!moot) _run = null;
         }
@@ -112,6 +132,16 @@ public sealed class Scheduler
         if (_limitTold is { } before && before != told)
             Say(rule is null ? "The scheduled speed limit has ended." : rule.BytesPerSecond == 0 ? "Scheduled: no speed limit now." : $"Scheduled speed limit: {Dsm.Ui.Format.Limit(rule.BytesPerSecond)}.", false);
         _limitTold = told;
+
+        // The last download ended by itself and nothing is left running or waiting for a slot.
+        if (Volatile.Read(ref _endedLast) == 1 && !Busy())
+        {
+            Volatile.Write(ref _endedLast, 0);
+            var action = Following();
+            _armed = WhenDone.Nothing;
+            _run = null;
+            if (action != WhenDone.Nothing) Due(action, "All downloads have finished.");
+        }
 
         // A one-time schedule that is over unchecks itself.
         if (s.OnceOn is { } day)
@@ -133,7 +163,11 @@ public sealed class Scheduler
     /// <summary>Something is running or waits for a slot.</summary>
     private bool Busy() => _queue.Items.Any(i => i.IsRunning || i.Status == DownloadStatus.Queued);
 
-    private async Task StopAsync()
+    /// <summary>What follows the downloads now: the choice in the menu, else the schedule's own for a run it started.</summary>
+    private WhenDone Following() =>
+        _armed != WhenDone.Nothing ? _armed : _run is not null ? _queue.Settings.Schedule.WhenDone : WhenDone.Nothing;
+
+    private async Task StopAsync(WhenDone action)
     {
         try
         {
@@ -143,6 +177,7 @@ public sealed class Scheduler
         {
             ErrorLog.Write(ex, "Scheduled stop");
         }
+        if (action != WhenDone.Nothing) Due(action, "The scheduled time is over and the downloads are paused.");
     }
 
     /// <summary>A listener's problem must not stop the schedule in the middle of a tick, before its notes are saved.</summary>
@@ -152,14 +187,40 @@ public sealed class Scheduler
         catch (Exception ex) { ErrorLog.Write(ex, "Schedule notice"); }
     }
 
-    /// <summary>What the schedule will do next, for the status bar: "Next start tomorrow 01:00", "Scheduled downloads run until 07:00", "".</summary>
+    private void Due(WhenDone action, string why)
+    {
+        try { ActionDue?.Invoke(action, why); }
+        catch (Exception ex) { ErrorLog.Write(ex, "After the downloads"); }
+    }
+
+    /// <summary>Raised on background threads. Only the kind of the latest change is kept: a pause, a start or a new download
+    /// overwrites "ended", so the action never follows a pause by hand, and "ended" waits until the queue is idle.</summary>
+    private void OnItemChanged(DownloadItem item) =>
+        Volatile.Write(ref _endedLast, item.Status is DownloadStatus.Completed or DownloadStatus.Error ? 1 : 0);
+
+    /// <summary>What the schedule will do next, for the status bar: "Next start tomorrow 01:00", "Scheduled downloads run until
+    /// 07:00, then hibernate", "".</summary>
     public string Status()
     {
         var s = _queue.Settings.Schedule;
         var now = Now;
-        if (_run is { } run) return run.Until is { } until ? $"Scheduled downloads run until {Schedule.Describe(until, now)}" : "Scheduled downloads are running";
-        if (Schedule.NextStart(s, now) is { } next) return $"Next start {Schedule.Describe(next, now)}";
-        if (Schedule.NextStop(s, now) is { } stop) return $"Pauses at {Schedule.Describe(stop, now)}";
-        return "";
+        var parts = new List<string>();
+        if (_run is { } run) parts.Add(run.Until is { } until ? $"Scheduled downloads run until {Schedule.Describe(until, now)}" : "Scheduled downloads are running");
+        else if (Schedule.NextStart(s, now) is { } next) parts.Add($"Next start {Schedule.Describe(next, now)}");
+        else if (Schedule.NextStop(s, now) is { } stop) parts.Add($"Pauses at {Schedule.Describe(stop, now)}");
+        if (Following() is var action && action != WhenDone.Nothing) parts.Add($"then {Name(action)}");
+        return string.Join(", ", parts);
     }
+
+    /// <summary>"shut down", "hibernate", "sleep", "exit the app".</summary>
+    public static string Name(WhenDone action) => action switch
+    {
+        WhenDone.ExitApp => "exit the app",
+        WhenDone.Sleep => "sleep",
+        WhenDone.Hibernate => "hibernate",
+        WhenDone.ShutDown => "shut down",
+        _ => "do nothing",
+    };
+
+    public void Dispose() => _queue.ItemChanged -= OnItemChanged;
 }

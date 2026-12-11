@@ -164,6 +164,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a download starts at its own time", StartAtPerDownload),
     ("the speed limit follows the time of day", ScheduledLimit),
     ("the action after the last download: when it is due and when not", WhenDoneRules),
+    ("a run cut short by a restart of Windows continues; one ended by Exit does not", SchedulerRunSurvivesRestart),
     ("sizes that hold text follow the font", TextSizes),
     ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
@@ -4732,6 +4733,87 @@ static async Task WhenDoneRules()
         await Ticks(scheduler);
     });
     Check(due.SequenceEqual(["ExitApp: All downloads have finished."]), "menu before schedule: " + string.Join(" / ", due));
+}
+
+static async Task SchedulerRunSurvivesRestart()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 20 };
+    var n = 0;
+    DownloadItem Add(DownloadQueue queue) => queue.Add(new AddRequest(server.BaseUrl + $"/file?r={++n}", FileName: $"r{n}.bin", StartNow: false));
+    static bool Ended(DownloadItem d) => d.Status is DownloadStatus.Completed or DownloadStatus.Error && !d.IsRunning;
+    // As settings.json has it after Windows restarted in the middle of a night's run.
+    ScheduleSettings CutShort(bool stop = true) => new() { StartEnabled = true, StartTime = new(1, 0), StopEnabled = stop, StopTime = new(7, 0), LastStart = At(14, 1), LastStop = At(13, 7), RunOpen = true, WhenDone = WhenDone.Hibernate };
+
+    // The flag follows the run: set when the schedule starts one, gone when its last download has ended.
+    var fresh = CutShort();
+    (fresh.LastStart, fresh.RunOpen) = (At(13, 1), false);
+    await WithScheduler(fresh, At(14, 1), async (queue, scheduler, _, _, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(scheduler.Running && fresh.RunOpen, "a run is noted in the settings");
+        while (!Ended(item)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+        Check(!scheduler.Running && !fresh.RunOpen, "and the note is gone when it is over");
+    });
+
+    // The app is back at 03:00, inside the window: what the restart paused goes on, and the run is the schedule's again.
+    await WithScheduler(CutShort(), At(14, 3), async (queue, scheduler, _, said, _) =>
+    {
+        var due = new List<WhenDone>();
+        scheduler.ActionDue += (action, _) => { lock (due) due.Add(action); };
+        var item = Add(queue); // as the list loads an interrupted download: paused
+        scheduler.Tick();
+        Check(item.Status != DownloadStatus.Paused && scheduler.Running, "not continued");
+        Check(said.SequenceEqual([$"The scheduled downloads continue, until {At(14, 7):t}."]), string.Join(" / ", said));
+        while (!Ended(item)) await Ticks(scheduler, 100);
+        await Ticks(scheduler);
+        lock (due) Check(due.SequenceEqual([WhenDone.Hibernate]), "the action after the run was lost with the restart");
+    });
+    // Back after the window: nothing continues, and the note is cleared.
+    var late = CutShort();
+    await WithScheduler(late, At(14, 8), (queue, scheduler, _, said, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status == DownloadStatus.Paused && !scheduler.Running && !late.RunOpen && said.Count == 0, "continued after its time: " + string.Join(" / ", said));
+        return Task.CompletedTask;
+    });
+    // No stop time: within a day of its start.
+    await WithScheduler(CutShort(stop: false), At(14, 20), (queue, scheduler, _, said, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status != DownloadStatus.Paused && said.SequenceEqual(["The scheduled downloads continue."]), string.Join(" / ", said));
+        return Task.CompletedTask;
+    });
+    var stale = CutShort(stop: false);
+    stale.LastStart = At(12, 1);
+    stale.LateStartMinutes = 1;
+    await WithScheduler(stale, At(14, 0, 30), (queue, scheduler, _, _, _) =>
+    {
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(item.Status == DownloadStatus.Paused && !stale.RunOpen, "a run from two days ago was continued");
+        return Task.CompletedTask;
+    });
+    // Exit ends a run: the next start of the app continues nothing.
+    var exited = CutShort();
+    (exited.LastStart, exited.RunOpen) = (At(13, 1), false);
+    await WithScheduler(exited, At(14, 1), (queue, _, clock, _, _) =>
+    {
+        var saves = 0;
+        using var scheduler = new Scheduler(queue, () => saves++);
+        var item = Add(queue);
+        scheduler.Tick();
+        Check(exited.RunOpen && saves == 1, "the run");
+        scheduler.EndRun();
+        Check(!exited.RunOpen && !scheduler.Running && saves == 2, "Exit must end the run, and save that");
+        scheduler.EndRun();
+        Check(saves == 2, "nothing to save twice");
+        return Task.CompletedTask;
+    });
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

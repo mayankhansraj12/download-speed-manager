@@ -109,6 +109,11 @@ internal static partial class Native
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static partial bool SetForegroundWindow(nint hwnd);
 
+    /// <summary>False while a modal dialog (one of the app's, or a task dialog) is open on the window.</summary>
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static partial bool IsWindowEnabled(nint hwnd);
+
     /// <summary>
     /// Mark a file sparse so out-of-order segment writes don't make NTFS zero-fill
     /// everything before them. Needs a synchronous handle; failures (FAT, exFAT) are harmless.

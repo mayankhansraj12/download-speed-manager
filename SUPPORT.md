@@ -39,6 +39,20 @@ The file doesn't fit on the drive of the download folder. Free up space and pres
 the download and add it again with a folder on another drive. The app keeps 200 MB free on the drive
 Windows runs from.
 
+**The app doesn't talk to my screen reader the way I expect.**
+It was checked with Narrator and NVDA. The app speaks only for a finished or failed download, an update, and
+the result of a key you pressed, never for progress. When a window of the app is in front, the sentence is
+spoken; otherwise Windows shows a notification, which your screen reader reads if its notifications are on.
+To report a problem, say which screen reader and version you use, and paste what it said: in NVDA,
+**Tools → Speech viewer** shows it as text.
+
+**Text looks soft on my second screen.**
+The app draws for the scale of the main screen, and Windows stretches it on a screen with another scale. Two
+ways to get sharp text: in the app's **Properties → Compatibility → Change high DPI settings**, tick
+**Override high DPI scaling behavior** and choose **Application**; or add `"dpiMode": "PerMonitorV2"` to
+`settings.json` in the app's data folder and restart the app. Both are being tried: if a window then looks
+wrong (rows, columns or icons of the wrong size), please report it with a picture.
+
 **I installed an update but still see the old version.**
 Only one copy of the app runs at a time. If an older copy is still running from another folder, exit it
 from its notification-area icon, then start the app from the Start menu.

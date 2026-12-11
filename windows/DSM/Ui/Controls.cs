@@ -18,6 +18,8 @@ internal sealed class SegmentBar : Control
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false); // a picture: Tab doesn't stop on it
+        TabStop = false;
         Height = 18;
     }
 
@@ -29,6 +31,16 @@ internal sealed class SegmentBar : Control
         _complete = d.Status == DownloadStatus.Completed;
         _status = d.Status;
         Invalidate();
+    }
+
+    protected override AccessibleObject CreateAccessibilityInstance() => new MapAccessibleObject(this);
+
+    /// <summary>A graphic whose name says what the map shows. Asked for when read; no event is raised as it changes.</summary>
+    private sealed class MapAccessibleObject(SegmentBar owner) : ControlAccessibleObject(owner)
+    {
+        public override AccessibleRole Role => AccessibleRole.Graphic;
+
+        public override string Name => "Parts of the file. " + Accessible.Parts(owner._segments, owner._size, owner._received, owner._status);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -61,26 +73,52 @@ internal sealed class SegmentBar : Control
     }
 }
 
-/// <summary>Overall progress in theme colours (the native progress bar stays light in dark mode).</summary>
+/// <summary>
+/// Overall progress in theme colours (the native progress bar stays light in dark mode). Screen readers read it as a
+/// progress bar with its value ("45.0%"); it is not a stop for Tab.
+/// </summary>
 internal sealed class Meter : Control
 {
     private double _value;
     private Color _color = Color.Empty;
+    private string _text = "";
+    private int _told = -1;
 
     public Meter()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false); // read by screen readers, not a stop for Tab
+        TabStop = false;
         Height = 8;
+        AccessibleName = "Progress";
     }
 
-    public void SetValue(double fraction, Color color)
+    /// <summary><paramref name="text"/> is what a screen reader reads as the value ("45.0%"); empty for an unknown size.</summary>
+    public void SetValue(double fraction, Color color, string text = "")
     {
         fraction = Math.Clamp(fraction, 0, 1);
+        _text = text;
         if (Math.Abs(fraction - _value) < 0.0005 && color == _color) return;
         _value = fraction;
         _color = color;
         Invalidate();
+        // Screen readers follow a progress bar by its value-change events (NVDA beeps, Narrator speaks). One per whole percent is plenty.
+        var percent = (int)Math.Floor(fraction * 100);
+        if (percent == _told || !IsHandleCreated) return;
+        _told = percent;
+        AccessibilityNotifyClients(AccessibleEvents.ValueChange, -1);
+    }
+
+    protected override AccessibleObject CreateAccessibilityInstance() => new MeterAccessibleObject(this);
+
+    private sealed class MeterAccessibleObject(Meter owner) : ControlAccessibleObject(owner)
+    {
+        public override AccessibleRole Role => AccessibleRole.ProgressBar;
+
+        public override string Value => owner._text.Length > 0 ? owner._text : $"{Math.Floor(owner._value * 100):0}%";
+
+        public override AccessibleStates State => base.State | AccessibleStates.ReadOnly;
     }
 
     protected override void OnPaint(PaintEventArgs e) =>
@@ -90,7 +128,23 @@ internal sealed class Meter : Control
 /// <summary>The sidebar tree: repaints without flicker and tells its owner when to draw keyboard focus.</summary>
 internal sealed class NavTree : TreeView
 {
+    private const int TvsNoHScroll = 0x8000;
+
     public NavTree() => DoubleBuffered = true;
+
+    /// <summary>
+    /// No horizontal scroll bar: the rows are drawn by the owner and shortened with an ellipsis, and a node's text
+    /// (what a screen reader reads, "Video, 3 downloads") is longer than what is drawn ("Video  (3)").
+    /// </summary>
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.Style |= TvsNoHScroll;
+            return cp;
+        }
+    }
 
     /// <summary>True when keyboard focus cues should be drawn (the user has used the keyboard).</summary>
     public bool FocusCuesVisible => ShowFocusCues;
@@ -100,6 +154,7 @@ internal sealed class NavTree : TreeView
 internal sealed partial class SmoothListView : ListView
 {
     private const int WmPaint = 0x000F;
+    private const int WmContextMenu = 0x007B;
     private const int LvmGetHeader = 0x101F;
     private (char Glyph, string Title, string Hint)? _empty;
     private Font? _titleFont;
@@ -119,6 +174,19 @@ internal sealed partial class SmoothListView : ListView
 
     protected override void WndProc(ref Message m)
     {
+        // Shift+F10 or the Menu key (no mouse position): open the menu at the current row, not in the middle of the list,
+        // and select that row first if it isn't, so the menu acts on what has the focus.
+        if (m.Msg == WmContextMenu && m.LParam == -1 && ContextMenuStrip is { } menu && FocusedItem is { } row)
+        {
+            if (!row.Selected)
+            {
+                SelectedItems.Clear();
+                row.Selected = true;
+            }
+            row.EnsureVisible();
+            menu.Show(this, new Point(row.Bounds.Left + LogicalToDeviceUnits(24), row.Bounds.Bottom));
+            return;
+        }
         base.WndProc(ref m);
         if (m.Msg == WmPaint && View == View.Details) PaintBelowRows();
     }
@@ -144,9 +212,9 @@ internal sealed partial class SmoothListView : ListView
         var area = new Rectangle(0, top, ClientSize.Width, ClientSize.Height - top);
         var textWidth = Math.Min(area.Width - LogicalToDeviceUnits(32), LogicalToDeviceUnits(400));
         if (textWidth <= 0 || area.Height <= 0) return;
-        _titleFont ??= new Font(Font.FontFamily, 11f, FontStyle.Bold);
+        _titleFont ??= new Font(Font.FontFamily, 11f * UiKit.TextScale, FontStyle.Bold);
         const TextFormatFlags Flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
-        var icon = Glyphs.Render(empty.Glyph, LogicalToDeviceUnits(40), Theme.Blend(Theme.Window, Theme.Muted, 0.75f));
+        var icon = Glyphs.Render(empty.Glyph, LogicalToDeviceUnits(40), Theme.HighContrast ? Theme.Text : Theme.Blend(Theme.Window, Theme.Muted, 0.75f));
         var gap = LogicalToDeviceUnits(10);
         var titleSize = TextRenderer.MeasureText(g, empty.Title, _titleFont, new Size(textWidth, 0), Flags);
         var hintSize = TextRenderer.MeasureText(g, empty.Hint, Font, new Size(textWidth, 0), Flags);
@@ -208,12 +276,14 @@ internal sealed class SearchBox : Control
                  ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         SetStyle(ControlStyles.Selectable, false); // keyboard focus goes to the text box inside
         TabStop = false;
+        AccessibleName = ""; // otherwise the frame is named after what is typed in it
         BackColor = Theme.Chrome;
         Cursor = Cursors.IBeam;
         _box.BackColor = Theme.Input;
         _box.ForeColor = Theme.Text;
         _box.PlaceholderText = placeholder;
         _box.AccessibleName = $"{placeholder} ({shortcut})";
+        _box.AccessibleDescription = "Escape clears the search. Enter moves to the list."; // the clear button's job, from the keyboard
         _box.TextChanged += (_, _) =>
         {
             Invalidate();

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.Win32;
 using Dsm.Engine;
 using Dsm.Integration;
 using Dsm.Platform;
@@ -9,11 +10,14 @@ namespace Dsm.Ui;
 /// <summary>Runs the app: main window, notification-area icon, dialogs, clipboard and incoming commands.</summary>
 internal sealed class Shell : ApplicationContext
 {
-    private readonly MainForm _main;
+    private MainForm _main; // built again when Windows switches a contrast theme or the text size while the app runs
     private readonly NotifyIcon _tray = new();
-    private readonly ClipboardWatcher _clipboard = new();
+    private readonly ClipboardWatcher? _clipboard = Headless ? null : new();
     private readonly Dictionary<string, ProgressForm> _progress = [];
     private readonly HashSet<string> _quiet = [];
+    private readonly HashSet<string> _failedTold = [];
+    private readonly Digest _finished;
+    private readonly Digest _failed;
     private readonly System.Windows.Forms.Timer _trayTimer = new() { Interval = 1000 };
     private readonly System.Windows.Forms.Timer _updateTimer = new() { Interval = 20_000 }; // first check 20 s after start
     private readonly ToolStripMenuItem _trayInstall = new() { Visible = false };
@@ -22,6 +26,14 @@ internal sealed class Shell : ApplicationContext
     private UpdateCheck? _update;
     private bool _installingUpdate;
     private string? _notifiedVersion;
+    private bool _rebuildPending;
+    private float _textSize = Control.DefaultFont.SizeInPoints;
+
+    /// <summary>Tests: no notification-area icon and no clipboard listener.</summary>
+    internal static bool Headless;
+
+    /// <summary>Tests: every notice the shell gives outside a window of its own (title, text).</summary>
+    internal static Action<string, string>? Noticed;
 
     public Shell(AppSettings settings, DownloadQueue queue, bool startHidden)
     {
@@ -30,18 +42,93 @@ internal sealed class Shell : ApplicationContext
         AppIcon = LoadIcon();
         _main = new MainForm(this);
         _ = _main.Handle; // lets background events reach the UI thread while the window is hidden
+        // Downloads that end within a moment of each other make one notice ("3 downloads complete: …"), not one each.
+        _finished = new Digest(items => Notice(Digest.Summary("Download complete", "downloads complete", items), ToolTipIcon.Info));
+        _failed = new Digest(items => Notice(Digest.Summary("Download failed", "downloads failed", items), ToolTipIcon.Error));
         BuildTray();
-        _clipboard.Enabled = settings.MonitorClipboard;
-        _clipboard.Filter.AlreadyInList = url =>
-            Queue.Items.Any(d => d.Url == url && d.Status != DownloadStatus.Cancelled);
-        _clipboard.LinkCopied += url => ShowAddDialog(new AddRequest(url));
+        if (_clipboard is not null)
+        {
+            _clipboard.Enabled = settings.MonitorClipboard;
+            _clipboard.Filter.AlreadyInList = url =>
+                Queue.Items.Any(d => d.Url == url && d.Status != DownloadStatus.Cancelled);
+            _clipboard.LinkCopied += url => ShowAddDialog(new AddRequest(url));
+        }
         queue.ItemChanged += item => Post(() => OnItemChanged(item));
         queue.ItemCompleted += item => Post(() => OnItemCompleted(item));
         _trayTimer.Tick += (_, _) => UpdateTray();
         _trayTimer.Start();
         _updateTimer.Tick += async (_, _) => await AutoCheckForUpdatesAsync();
         if (settings.CheckForUpdates) _updateTimer.Start();
+        Attach(_main);
+        if (!Headless) SystemEvents.UserPreferenceChanged += OnPreferenceChanged; // a static event: removed again in Dispose
         if (!startHidden) ShowMain();
+    }
+
+    // ---- Contrast themes and text size ------------------------------------------------------------
+
+    private void Attach(MainForm main)
+    {
+        Announcer.Home(main);
+        main.Activated += (_, _) =>
+        {
+            if (_rebuildPending) Post(RebuildWhenFree); // a dialog that held the rebuild back has closed
+        };
+    }
+
+    /// <summary>
+    /// Windows switched a contrast theme on or off, or changed the text size, while the app runs. Colours and sizes are
+    /// given to controls when they are built, so repainting isn't enough: the windows are built again.
+    /// </summary>
+    private void OnPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e) => Post(() =>
+    {
+        var contrast = Theme.HighContrastOverride ?? SystemInformation.HighContrast;
+        var textSize = Control.DefaultFont.SizeInPoints;
+        if (contrast == Theme.HighContrast && textSize == _textSize) return; // this event comes for many other settings too
+        _textSize = textSize;
+        Program.ApplyTheme(Settings.Theme);
+        RebuildWhenFree();
+    });
+
+    private void RebuildWhenFree()
+    {
+        if (IsExiting || _installingUpdate) return;
+        // A dialog open on the main window (Options, a question) would go with it: wait until it closes.
+        if (_main.Visible && !Native.IsWindowEnabled(_main.Handle))
+        {
+            _rebuildPending = true;
+            return;
+        }
+        _rebuildPending = false;
+        RebuildWindows();
+    }
+
+    /// <summary>
+    /// Build the main window and the open progress windows again, in the colours and sizes that apply now. The list loses
+    /// its selection, search text and scroll position; open dialogs keep their old colours until they are closed.
+    /// </summary>
+    internal void RebuildWindows()
+    {
+        var (visible, bounds, state) = (_main.Visible, _main.Bounds, _main.WindowState);
+        var open = _progress.Values.Where(f => !f.IsDisposed).Select(f => (f.Item, f.Bounds, f.Visible)).ToList();
+        foreach (var form in _progress.Values.ToList()) form.Close();
+        var old = _main;
+        _main = new MainForm(this);
+        _ = _main.Handle;
+        Attach(_main);
+        if (_update is { } check) _main.ShowUpdate(check, UpdateService.InstalledFolder() is null);
+        if (visible)
+        {
+            _main.StartPosition = FormStartPosition.Manual;
+            _main.Bounds = bounds;
+            _main.WindowState = state;
+            _main.Show();
+        }
+        old.Dispose(); // takes its queue handlers and timers with it
+        foreach (var (item, place, shown) in open)
+        {
+            if (!shown) continue;
+            ShowProgress(item, activate: false).Location = place.Location;
+        }
     }
 
     // ---- Updates ------------------------------------------------------------------------------
@@ -92,7 +179,9 @@ internal sealed class Shell : ApplicationContext
         _main.ShowUpdate(check, portable);
         if (_notifiedVersion == check.Manifest!.Version) return;
         _notifiedVersion = check.Manifest.Version;
-        _tray.ShowBalloonTip(5000, "Update available", $"Download Speed Manager {check.Manifest.Version} is ready to install.", ToolTipIcon.Info);
+        // With a window of the app active, the bar's own sentence is the notice; a balloon would say it twice.
+        if (Form.ActiveForm is null && !Headless)
+            _tray.ShowBalloonTip(5000, "Update available", $"Download Speed Manager {check.Manifest.Version} is ready to install.", ToolTipIcon.Info);
     }
 
     /// <summary>"Update" from the browser extension or --update: check now and install if there is something newer.</summary>
@@ -218,6 +307,10 @@ internal sealed class Shell : ApplicationContext
         });
 
     public AppSettings Settings { get; }
+
+    /// <summary>Tests: the main window, which is otherwise only reached through commands.</summary>
+    internal MainForm MainWindow => _main;
+
     public DownloadQueue Queue { get; }
     public Icon AppIcon { get; }
     public bool IsExiting { get; private set; }
@@ -290,7 +383,7 @@ internal sealed class Shell : ApplicationContext
         }
     }
 
-    public void ShowProgress(DownloadItem item)
+    public ProgressForm ShowProgress(DownloadItem item, bool activate = true)
     {
         if (!_progress.TryGetValue(item.Id, out var form) || form.IsDisposed)
         {
@@ -303,7 +396,8 @@ internal sealed class Shell : ApplicationContext
         }
         form.Show();
         if (form.WindowState == FormWindowState.Minimized) form.WindowState = FormWindowState.Normal;
-        form.Activate();
+        if (activate) form.Activate();
+        return form;
     }
 
     public void CloseProgress(DownloadItem item)
@@ -322,7 +416,7 @@ internal sealed class Shell : ApplicationContext
         try { Settings.Save(); }
         catch (Exception ex) { ShowError("Couldn't save settings", ex.Message); }
         Queue.ApplySettings();
-        _clipboard.Enabled = Settings.MonitorClipboard;
+        if (_clipboard is not null) _clipboard.Enabled = Settings.MonitorClipboard;
         if (_firstCheckDone && _updateTimer.Interval != CheckIntervalMs) _updateTimer.Interval = CheckIntervalMs;
         if (Settings.CheckForUpdates) _updateTimer.Start();
         else _updateTimer.Stop();
@@ -346,7 +440,7 @@ internal sealed class Shell : ApplicationContext
 
     public void CopyToClipboard(string text)
     {
-        _clipboard.Ignore(text);
+        _clipboard?.Ignore(text);
         Clipboard.SetText(text);
     }
 
@@ -424,14 +518,29 @@ internal sealed class Shell : ApplicationContext
         {
             ShowProgress(item);
         }
+        // A failure changes one word in the list and opens no window. Say it, once, unless the download was added to be quiet.
+        // These calls arrive late: two changes in a row can both find the download already failed. Tell each failure once.
+        if (item.Status != DownloadStatus.Error) _failedTold.Remove(item.Id);
+        else if (_failedTold.Add(item.Id) && !_quiet.Contains(item.Id)) _failed.Add(item.DisplayName, item.Error ?? "");
     }
 
     private void OnItemCompleted(DownloadItem item)
     {
         if (_progress.TryGetValue(item.Id, out var form) && form.CloseWhenDone) CloseProgress(item);
         if (_quiet.Remove(item.Id)) return;
-        if (Settings.ShowCompletionDialog) new CompletedForm(this, item).Show();
-        else _tray.ShowBalloonTip(4000, "Download complete", item.DisplayName, ToolTipIcon.Info);
+        if (Settings.ShowCompletionDialog) new CompletedForm(this, item).Show(); // the dialog says it
+        else _finished.Add(item.DisplayName);
+    }
+
+    /// <summary>
+    /// One notice, by one route. While a window of the app is active the screen reader is told directly and nothing pops up:
+    /// the list already shows it. Otherwise Windows shows a notification, which screen readers read by themselves.
+    /// </summary>
+    private void Notice((string Title, string Text) notice, ToolTipIcon icon)
+    {
+        Noticed?.Invoke(notice.Title, notice.Text);
+        if (Form.ActiveForm is not null) Announcer.Say($"{notice.Title}: {notice.Text}", important: true);
+        else if (!Headless) _tray.ShowBalloonTip(4000, notice.Title, notice.Text, icon);
     }
 
     private void BuildTray()
@@ -461,7 +570,7 @@ internal sealed class Shell : ApplicationContext
         _tray.Icon = new Icon(AppIcon, SystemInformation.SmallIconSize);
         _tray.Text = AppPaths.AppName;
         _tray.ContextMenuStrip = menu;
-        _tray.Visible = true;
+        _tray.Visible = !Headless;
         _tray.MouseClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left) ShowMain();
@@ -485,10 +594,13 @@ internal sealed class Shell : ApplicationContext
     {
         if (disposing)
         {
+            if (!Headless) SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
             _tray.Dispose();
             _trayTimer.Dispose();
             _updateTimer.Dispose();
-            _clipboard.Dispose();
+            _clipboard?.Dispose();
+            _finished.Dispose();
+            _failed.Dispose();
         }
         base.Dispose(disposing);
     }

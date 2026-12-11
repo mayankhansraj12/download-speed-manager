@@ -33,6 +33,9 @@ jobs:
       - name: Check the release tool builds
         run: dotnet build windows/tools/ReleaseTool/ReleaseTool.csproj -c Release -nologo
 
+      - name: Check the accessibility reading tool builds
+        run: dotnet build windows/tools/UiaDump/UiaDump.csproj -c Release -nologo
+
       - name: Build installer, portable zip and extension
         shell: pwsh
         run: ./windows/build.ps1 -Version "0.0.${{ github.run_number }}" -SkipTests
@@ -77,3 +80,28 @@ jobs:
         run: |
           for f in extension/*.js; do node --check "$f"; done
           node -e "const m = JSON.parse(require('fs').readFileSync('extension/manifest.json', 'utf8')); if (m.manifest_version !== 3) throw new Error('expected Manifest V3');"
+
+  # The browser check of the extension's pages and the web page (test/accessibility.test.js). It needs two
+  # packages and a browser, so it runs on its own: Windows, where Edge is installed. In the Node job above the
+  # same tests are skipped, as nothing is installed there. Optional while it proves itself: a failure here is
+  # shown, but does not block a merge.
+  a11y:
+    name: Accessibility check (optional)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install what the accessibility check needs
+        run: npm ci --prefix test/a11y
+
+      # Required: a missing package or browser fails the check instead of skipping it.
+      - name: Check the extension's pages and the web page
+        run: node --test test/accessibility.test.js
+        env:
+          DSM_A11Y_REQUIRED: "1"

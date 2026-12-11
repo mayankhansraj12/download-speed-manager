@@ -17,17 +17,18 @@ internal sealed class CompletedForm : Form
             SizeMode = PictureBoxSizeMode.CenterImage,
             Size = new Size(LogicalToDeviceUnits(48), LogicalToDeviceUnits(48)),
             Margin = new Padding(0, 0, 12, 0),
-        };
+        }.Picture("Done");
         var heading = new Label
         {
             Text = item.DisplayName,
+            UseMnemonic = false, // a file name: an "&" in it is shown, not taken as an Alt shortcut
             AutoSize = true,
-            Font = new Font(Font.FontFamily, 11f, FontStyle.Bold),
-            MaximumSize = new Size(LogicalToDeviceUnits(420), 0),
+            Font = new Font(Font.FontFamily, 11f * UiKit.TextScale, FontStyle.Bold),
+            MaximumSize = new Size(this.Em(420), 0),
         };
-        var details = UiKit.Caption($"{Format.Bytes(item.Size ?? item.Received)} saved to {item.Folder}", muted: true);
-        details.MaximumSize = new Size(LogicalToDeviceUnits(420), 0);
-        var dontShow = new CheckBox { Text = "Don't show this again", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
+        var details = UiKit.Caption($"{Format.Bytes(item.Size ?? item.Received)} saved to {item.Folder}", muted: true, data: true);
+        details.MaximumSize = new Size(this.Em(420), 0);
+        var dontShow = new CheckBox { Text = "&Don't show this again", AutoSize = true, Margin = new Padding(0, 10, 0, 0) };
         var risk = Http.RiskOf(item.DisplayName);
         grid.Controls.Add(icon, 0, 0);
         grid.SetRowSpan(icon, 4);
@@ -36,19 +37,19 @@ internal sealed class CompletedForm : Form
         if (Http.DescribeRisk(item.DisplayName) is { } warning)
         {
             // Say what the file really is where the choice to open it is made.
-            var note = UiKit.Caption(warning);
-            note.MaximumSize = new Size(LogicalToDeviceUnits(420), 0);
+            var note = UiKit.Caption(warning, data: true);
+            note.MaximumSize = new Size(this.Em(420), 0);
             note.ForeColor = risk == NameRisk.Disguised ? Theme.DangerText : Theme.WarningText;
             grid.Controls.Add(note, 1, 2);
         }
         grid.Controls.Add(dontShow, 1, 3);
 
-        var open = UiKit.Button("Open", (_, _) =>
+        var open = UiKit.Button("&Open", (_, _) =>
         {
             if (item.TargetPath is { } path) Shell.Open(path);
             Close();
         });
-        var folder = UiKit.Button("Open folder", (_, _) =>
+        var folder = UiKit.Button("Open &folder", (_, _) =>
         {
             Shell.Reveal(item);
             Close();
@@ -71,6 +72,9 @@ internal sealed class CompletedForm : Form
             TopMost = true;
             Activate();
             TopMost = false;
+            // A screen reader reads the title and the focused button; the name, size and any warning are plain text it would skip.
+            Announcer.Say(string.Join(" ", new[] { $"Download complete: {item.DisplayName}.", details.Text + ".", Http.DescribeRisk(item.DisplayName) }
+                .Where(s => s is not null)), important: true);
         };
         FormClosed += (_, _) =>
         {

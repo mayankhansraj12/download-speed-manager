@@ -11,26 +11,26 @@ internal sealed class OptionsForm : Form
 {
     private static readonly string[] Themes = ["Dark", "Light", "System"];
     private readonly AppSettings _settings;
-    private readonly CheckBox _startup = Check("Start Download Speed Manager when Windows starts");
-    private readonly CheckBox _clipboard = Check("Offer to download links copied to the clipboard");
-    private readonly CheckBox _progress = Check("Show a progress window for each download");
-    private readonly CheckBox _completed = Check("Show a dialog when a download finishes");
-    private readonly CheckBox _tray = Check("Keep running in the notification area when the window is closed");
-    private readonly CheckBox _keepAwake = Check("Keep the PC awake while downloads are running");
-    private readonly ComboBox _theme = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
+    private readonly CheckBox _startup = Check("&Start Download Speed Manager when Windows starts");
+    private readonly CheckBox _clipboard = Check("Offer to download links copied to the &clipboard");
+    private readonly CheckBox _progress = Check("Show a &progress window for each download");
+    private readonly CheckBox _completed = Check("Show a &dialog when a download finishes");
+    private readonly CheckBox _tray = Check("Keep &running in the notification area when the window is closed");
+    private readonly CheckBox _keepAwake = Check("Keep the PC &awake while downloads are running");
+    private readonly ComboBox _theme = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = UiKit.Em(140) };
     private readonly NumericUpDown _connections = Number(1, 32);
     private readonly NumericUpDown _concurrent = Number(1, 16);
     private readonly NumericUpDown _limit = Number(0, 1_000_000);
-    private readonly CheckBox _ipv4 = Check("Prefer IPv4 connections (falls back to IPv6 automatically)");
+    private readonly CheckBox _ipv4 = Check("Prefer &IPv4 connections (falls back to IPv6 automatically)");
     private readonly TextBox _folder = new();
-    private readonly CheckBox _byCategory = Check("Save files into category folders (Video, Audio, Documents, …)");
-    private readonly CheckBox _mark = Check("Mark downloaded files as coming from the internet (recommended)");
+    private readonly CheckBox _byCategory = Check("Save files into &category folders (Video, Audio, Documents, …)");
+    private readonly CheckBox _mark = Check("&Mark downloaded files as coming from the internet (recommended)");
     private readonly Label _markDrive = Note("");
-    private readonly CheckBox _browser = Check("Catch downloads from Chrome, Edge, Brave and Firefox");
-    private readonly CheckBox _checkUpdates = Check("Check for updates automatically");
-    private readonly CheckBox _autoInstall = Check("Install updates without asking when no downloads are running");
+    private readonly CheckBox _browser = Check("&Catch downloads from Chrome, Edge, Brave and Firefox");
+    private readonly CheckBox _checkUpdates = Check("Check for &updates automatically");
+    private readonly CheckBox _autoInstall = Check("&Install updates without asking when no downloads are running");
     private static readonly (string Text, int Hours)[] Intervals = [("Every hour", 1), ("Every 6 hours", 6), ("Every day", 24)];
-    private readonly ComboBox _interval = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 140 };
+    private readonly ComboBox _interval = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = UiKit.Em(140) };
     private readonly Label _updateStatus = Note("");
     private readonly FlowLayoutPanel _browserStatus = new()
     {
@@ -46,34 +46,40 @@ internal sealed class OptionsForm : Form
         UiKit.Dialog(this, "Options");
         Icon = shell.AppIcon;
         AutoSize = false; // the page area fills the window, so it can't size itself
-        ClientSize = new Size(LogicalToDeviceUnits(700), LogicalToDeviceUnits(400));
+        // Grows with Windows' Text size, but never past the screen: the page then scrolls.
+        var room = (Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen)?.WorkingArea.Size ?? new Size(int.MaxValue, int.MaxValue);
+        ClientSize = new Size(Math.Min(this.Em(700), room.Width - LogicalToDeviceUnits(40)), Math.Min(this.Em(400), room.Height - LogicalToDeviceUnits(80)));
 
         var nav = new FlowLayoutPanel
         {
             Dock = DockStyle.Left,
-            Width = LogicalToDeviceUnits(172),
+            Width = this.Em(172),
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
             BackColor = Theme.Sidebar,
             Padding = new Padding(8, 12, 8, 8),
+            AccessibleName = "Sections",
+            AccessibleRole = AccessibleRole.PageTabList,
         };
         _theme.Items.AddRange(Themes);
-        _folder.Width = LogicalToDeviceUnits(330);
+        _folder.Width = this.Em(330);
         _folder.Margin = new Padding(0, 4, 0, 0); // centred on the taller button
-        var folderRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 4) };
-        folderRow.Controls.AddRange([_folder, UiKit.Button("Browse…", (_, _) => Browse())]);
+        var folderRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 4), AccessibleName = "" };
+        _folder.AccessibleName = "Download folder";
+        _browserStatus.AccessibleName = "Browsers";
+        folderRow.Controls.AddRange([_folder, UiKit.Button("&Browse…", (_, _) => Browse())]);
 
         AddSection(nav, "General", Glyphs.Settings, Page([_startup, _clipboard, _progress, _completed, _tray, _keepAwake,
             Note("The screen can still turn off. Closing the lid or pressing the power button still puts the PC to sleep, " +
                  "and a laptop on battery may sleep after a few minutes anyway. Downloads continue when the PC wakes up."),
-            Row("Theme", _theme), Note("A new theme is used the next time the app starts."), .. IsolatedNote()]));
+            Row("&Theme", _theme), Note("A new theme is used the next time the app starts. A Windows contrast theme always uses its own colours."), .. IsolatedNote()]));
         AddSection(nav, "Connection", Glyphs.Speed, Page(
-            Row("Connections per download", _connections),
-            Row("Downloads at the same time", _concurrent),
-            Row("Overall speed limit (KB/s, 0 = no limit)", _limit),
+            Row("&Connections per download", _connections),
+            Row("&Downloads at the same time", _concurrent),
+            Row("Overall speed &limit (KB/s, 0 = no limit)", _limit),
             _ipv4,
             Note("More connections help on slow or distant servers. Some servers refuse extra connections; the app then uses fewer automatically.")));
-        AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download folder"), folderRow, _byCategory, _mark,
+        AddSection(nav, "Save to", Glyphs.Folder, Page(UiKit.Caption("Download &folder"), folderRow, _byCategory, _mark,
             Note("Windows then checks downloaded programs with SmartScreen and opens downloaded Office documents in Protected View, " +
                  "as it does for files saved by a browser. Drives formatted as FAT32 or exFAT can't keep this mark."),
             _markDrive));
@@ -81,14 +87,14 @@ internal sealed class OptionsForm : Form
             Note("1. Open chrome://extensions (or edge://extensions) and turn on Developer mode.\n" +
                  "2. Choose \"Load unpacked\" and select the extension folder.\n" +
                  "3. Downloads you start in the browser now open here."),
-            UiKit.Button("Open extension folder", (_, _) => OpenExtensionFolder())]));
+            UiKit.Button("Open &extension folder", (_, _) => OpenExtensionFolder())]));
         _interval.Items.AddRange([.. Intervals.Select(i => i.Text)]);
-        var checkNow = UiKit.Button("Check now", async (_, _) =>
+        var checkNow = UiKit.Button("Check &now", async (_, _) =>
         {
             await shell.CheckForUpdatesNowAsync();
             _updateStatus.Text = UpdateStatus(shell);
         });
-        var intervalRow = Row("How often to check", _interval);
+        var intervalRow = Row("&How often to check", _interval);
         AddSection(nav, "Updates", Glyphs.Download, Page(_checkUpdates, intervalRow, _autoInstall,
             _updateStatus, checkNow, Note(UpdateSource())));
         void UpdateEnabled()
@@ -133,8 +139,14 @@ internal sealed class OptionsForm : Form
         // Docking runs from the last control added: the navigation pane takes the full height,
         // and the buttons sit under the page.
         Controls.Add(_pages);
-        Controls.Add(UiKit.ButtonRow(cancel, ok));
+        var buttons = UiKit.ButtonRow(cancel, ok);
+        Controls.Add(buttons);
         Controls.Add(nav);
+        // Tab goes sections, page, buttons: the order they are read in, not the order docking needs.
+        nav.TabIndex = 0;
+        _pages.TabIndex = 1;
+        buttons.TabIndex = 2;
+        _pages.AccessibleName = "";
         AcceptButton = ok;
         CancelButton = cancel;
     }
@@ -181,9 +193,10 @@ internal sealed class OptionsForm : Form
         for (var i = 0; i < lines.Count; i++)
         {
             if (i == _browserStatus.Controls.Count)
-                _browserStatus.Controls.Add(new Label { AutoSize = true, Margin = new Padding(0, 3, 18, 3) });
+                _browserStatus.Controls.Add(new Label { AutoSize = true, UseMnemonic = false, Margin = new Padding(0, 3, 18, 3) });
             var label = _browserStatus.Controls[i];
             if (label.Text != lines[i].Text) label.Text = lines[i].Text;
+            label.AccessibleName = lines[i].Text.TrimStart('●', ' '); // the dot is decoration
             label.ForeColor = lines[i].Color;
         }
         _browserStatus.ResumeLayout();
@@ -191,7 +204,7 @@ internal sealed class OptionsForm : Form
 
     private void AddSection(FlowLayoutPanel nav, string title, char glyph, Control page)
     {
-        var button = new RadioButton
+        var button = new NavButton
         {
             Text = title,
             Appearance = Appearance.Button,
@@ -200,12 +213,15 @@ internal sealed class OptionsForm : Form
             ImageAlign = ContentAlignment.MiddleLeft,
             TextImageRelation = TextImageRelation.ImageBeforeText,
             Image = Glyphs.Render(glyph, LogicalToDeviceUnits(16)),
-            Size = new Size(LogicalToDeviceUnits(154), LogicalToDeviceUnits(34)),
+            Size = new Size(this.Em(154), this.Em(34)),
             Margin = new Padding(0, 0, 0, 2),
             Padding = new Padding(8, 0, 0, 0),
             ForeColor = Theme.Text,
             BackColor = Theme.Sidebar,
+            AccessibleRole = AccessibleRole.PageTab, // read as "General, tab, selected, 1 of 5"
         };
+        page.AccessibleName = title;
+        page.AccessibleRole = AccessibleRole.PropertyPage;
         button.FlatAppearance.BorderSize = 0;
         button.FlatAppearance.CheckedBackColor = Theme.Selected;
         button.FlatAppearance.MouseOverBackColor = Theme.NavHover;
@@ -213,15 +229,27 @@ internal sealed class OptionsForm : Form
         // The selected section looks like the main window's sidebar: accent marker and accent icon.
         button.Paint += (_, e) =>
         {
-            if (!button.Checked) return;
-            using var marker = new SolidBrush(Theme.Accent);
-            var height = button.Height / 2;
-            e.Graphics.FillRectangle(marker, 0, (button.Height - height) / 2, LogicalToDeviceUnits(3), height);
+            if (button.Checked)
+            {
+                using var marker = new SolidBrush(Theme.OnSelection(Theme.Accent));
+                var height = button.Height / 2;
+                e.Graphics.FillRectangle(marker, 0, (button.Height - height) / 2, LogicalToDeviceUnits(3), height);
+            }
+            // Keyboard focus: an accent frame, as on the main window's sidebar (the flat button's own dotted one is faint there).
+            if (button.Focused && button.FocusCuesVisible)
+            {
+                using var outline = new Pen(button.Checked ? Theme.OnSelection(Theme.Accent) : Theme.Accent);
+                e.Graphics.DrawRectangle(outline, 0, 0, button.Width - 1, button.Height - 1);
+            }
         };
+        button.GotFocus += (_, _) => button.Invalidate();
+        button.LostFocus += (_, _) => button.Invalidate();
         var index = _sections.Count;
         button.CheckedChanged += (_, _) =>
         {
-            button.Image = Glyphs.Render(glyph, LogicalToDeviceUnits(16), button.Checked ? Theme.Accent : null);
+            // The selected section's text and icon follow the selection (its own colours in a contrast theme).
+            button.Image = Glyphs.Render(glyph, LogicalToDeviceUnits(16), button.Checked ? Theme.OnSelection(Theme.Accent) : null);
+            button.ForeColor = button.Checked ? Theme.OnSelection(Theme.Text) : Theme.Text;
             if (button.Checked) Select(index);
         };
         page.Visible = false;
@@ -242,13 +270,14 @@ internal sealed class OptionsForm : Form
 
     private static CheckBox Check(string text) => new() { Text = text, AutoSize = true, Margin = new Padding(0, 4, 0, 4) };
 
-    private static NumericUpDown Number(int min, int max) => new() { Minimum = min, Maximum = max, Width = 90 };
+    private static NumericUpDown Number(int min, int max) => new() { Minimum = min, Maximum = max, Width = UiKit.Em(90) };
 
     private static Label Note(string text) => new()
     {
         Text = text,
+        UseMnemonic = false, // notes can carry an error or a path
         AutoSize = true,
-        MaximumSize = new Size(470, 0),
+        MaximumSize = new Size(UiKit.Em(470), 0),
         ForeColor = Theme.Muted,
         Margin = new Padding(0, 10, 0, 6),
     };
@@ -260,9 +289,9 @@ internal sealed class OptionsForm : Form
 
     private static FlowLayoutPanel Row(string caption, Control field)
     {
-        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 2) };
+        var row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 2, 0, 2), AccessibleName = "" };
         var label = UiKit.Caption(caption);
-        label.MinimumSize = new Size(260, 0);
+        label.MinimumSize = new Size(UiKit.Em(260), 0);
         row.Controls.AddRange([label, field]);
         return row;
     }
@@ -302,6 +331,27 @@ internal sealed class OptionsForm : Form
             ? " This copy isn't installed, so updates are offered as a download instead of installed."
             : "";
         return $"{version} Updates come from the GitHub releases of {repository} and are installed only if they carry the project's signature.{portable}";
+    }
+
+    /// <summary>Ctrl+Tab and Ctrl+Page Down go to the next section, with Shift or Page Up to the one before, as in a tabbed dialog.</summary>
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        var step = keyData is (Keys.Control | Keys.Tab) or (Keys.Control | Keys.PageDown) ? 1
+            : keyData is (Keys.Control | Keys.Shift | Keys.Tab) or (Keys.Control | Keys.PageUp) ? -1 : 0;
+        if (step == 0 || _sections.Count == 0) return base.ProcessCmdKey(ref msg, keyData);
+        var current = Math.Max(0, _sections.FindIndex(s => s.Nav.Checked));
+        var next = (current + step + _sections.Count) % _sections.Count;
+        var inNav = _sections[current].Nav.ContainsFocus;
+        _sections[next].Nav.Checked = true;
+        if (inNav) _sections[next].Nav.Focus();
+        else _sections[next].Page.SelectNextControl(null, forward: true, tabStopOnly: true, nested: true, wrap: false);
+        return true;
+    }
+
+    /// <summary>A section of the navigation pane, which tells its Paint handler when to draw keyboard focus.</summary>
+    private sealed class NavButton : RadioButton
+    {
+        public bool FocusCuesVisible => ShowFocusCues;
     }
 
     private void Browse()

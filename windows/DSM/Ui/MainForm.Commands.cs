@@ -27,8 +27,10 @@ internal sealed partial class MainForm
         var downloads = new ToolStripMenuItem("&Downloads");
         downloads.DropDownItems.AddRange(
         [
-            NeedsSelection(Item("&Resume", Glyphs.Play, (_, _) => ResumeSelected(), tint: Theme.Success)),
-            NeedsSelection(Item("&Pause", Glyphs.Pause, (_, _) => PauseSelected(), tint: Theme.Warning)),
+            // The keys of the list are shown here, which is how they are found. They stay display strings, handled in the
+            // list's KeyDown: a real shortcut for Space or Ctrl+C would also fire while typing in the search box.
+            NeedsSelection(Item("&Resume", Glyphs.Play, (_, _) => ResumeSelected(), keyText: "Space", tint: Theme.Success)),
+            NeedsSelection(Item("&Pause", Glyphs.Pause, (_, _) => PauseSelected(), keyText: "Space", tint: Theme.Warning)),
             Item("Resume a&ll", Glyphs.Play, (_, _) => _shell.Queue.ResumeAll(), tint: Theme.Success),
             Item("Pause al&l", Glyphs.Stop, async (_, _) => await _shell.Queue.PauseAllAsync(), tint: Theme.Warning),
             new ToolStripSeparator(),
@@ -37,8 +39,8 @@ internal sealed partial class MainForm
             new ToolStripSeparator(),
             NeedsSelection(Item("&Open", Glyphs.OpenFile, (_, _) => OpenSelected(), keyText: "Enter")),
             NeedsSelection(Item("Open f&older", Glyphs.Folder, (_, _) => OpenFolder())),
-            NeedsSelection(Item("&Copy link", Glyphs.Copy, (_, _) => CopyLink())),
-            NeedsSelection(Item("Proper&ties", Glyphs.Info, (_, _) => ShowSelectedProgress())),
+            NeedsSelection(Item("&Copy link", Glyphs.Copy, (_, _) => CopyLink(), keyText: "Ctrl+C")),
+            NeedsSelection(Item("Proper&ties", Glyphs.Info, (_, _) => ShowSelectedProgress(), keyText: "Alt+Enter")),
         ]);
 
         var speed = new ToolStripMenuItem("&Speed limit", Glyphs.Render(Glyphs.Speed, 16));
@@ -95,7 +97,20 @@ internal sealed partial class MainForm
             Button("Options", Glyphs.Settings, (_, _) => _shell.ShowOptions()),
         ]);
 
-        _search.TextChanged += (_, _) => MarkDirty();
+        _search.TextChanged += (_, _) =>
+        {
+            MarkDirty();
+            _searchSettled.Stop();
+            _searchSettled.Start();
+        };
+        // Once the typing stops, say how many downloads match: the list changes without the focus moving.
+        _searchSettled.Tick += (_, _) =>
+        {
+            _searchSettled.Stop();
+            if (_search.Text.Trim().Length == 0) return;
+            var count = _list.Items.Count;
+            Announcer.Say(count == 0 ? "No downloads match" : count == 1 ? "1 download matches" : $"{count} downloads match");
+        };
         _search.ResultsRequested += (_, _) =>
         {
             _list.Focus();
@@ -107,7 +122,7 @@ internal sealed partial class MainForm
         {
             Alignment = ToolStripItemAlignment.Right,
             AutoSize = false,
-            Size = new Size(LogicalToDeviceUnits(250), LogicalToDeviceUnits(30)),
+            Size = new Size(this.Em(250), this.Em(30)),
             Margin = new Padding(0, 0, LogicalToDeviceUnits(2), 0),
         };
         _toolbar.Items.Add(host);
@@ -116,7 +131,7 @@ internal sealed partial class MainForm
         {
             var buttons = _toolbar.Items.Cast<ToolStripItem>().Where(i => i != host).Sum(i => i.Width + i.Margin.Horizontal);
             var free = _toolbar.DisplayRectangle.Width - buttons - host.Margin.Horizontal - LogicalToDeviceUnits(16);
-            var width = Math.Clamp(free, LogicalToDeviceUnits(120), LogicalToDeviceUnits(250));
+            var width = Math.Clamp(free, this.Em(120), this.Em(250));
             if (host.Width == width) return;
             host.Width = width;
             _toolbar.PerformLayout(); // an item already in the overflow menu would only re-lay out that menu
@@ -130,7 +145,33 @@ internal sealed partial class MainForm
             _search.FocusText();
             return true;
         }
+        if (keyData is Keys.F6 or (Keys.F6 | Keys.Shift))
+        {
+            NextPane(forward: keyData == Keys.F6);
+            return true;
+        }
+        if (keyData == (Keys.Alt | Keys.Enter) && _list.Focused)
+        {
+            ShowSelectedProgress(); // Properties, as in Explorer
+            return true;
+        }
         return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    /// <summary>F6 and Shift+F6 move between the parts of the window: search, update bar (when shown), categories, downloads.</summary>
+    internal void NextPane(bool forward)
+    {
+        var panes = new List<(Func<bool> Has, Action Go)>
+        {
+            (() => _search.ContainsFocus, _search.FocusText),
+            (() => _updateBar.ContainsFocus, _updateBar.FocusFirst),
+            (() => _tree.Focused, () => _tree.Focus()),
+            (() => _list.Focused, () => _list.Focus()),
+        };
+        if (!_updateBar.Visible) panes.RemoveAt(1);
+        var at = panes.FindIndex(p => p.Has());
+        var next = at < 0 ? (forward ? 0 : panes.Count - 1) : (at + (forward ? 1 : panes.Count - 1)) % panes.Count;
+        panes[next].Go();
     }
 
     private void BuildRowMenu()
@@ -153,11 +194,18 @@ internal sealed partial class MainForm
         _list.KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Delete) DeleteSelected();
+            else if (e.KeyCode == Keys.Enter && e.Alt) ShowSelectedProgress();
             else if (e.KeyCode == Keys.Enter) OpenSelected();
+            // Space on a selected row pauses or resumes. Windows keeps its own meaning elsewhere: Ctrl+Space toggles the
+            // selection, and Space on a row that isn't selected selects it.
+            else if (e.KeyCode == Keys.Space && e.Modifiers == Keys.None && _list.FocusedItem is { Selected: true }) ToggleSelected();
+            else if (e.Control && e.KeyCode == Keys.C) CopyLink();
             else if (e.Control && e.KeyCode == Keys.A)
             {
                 foreach (ListViewItem row in _list.Items) row.Selected = true;
             }
+            else return;
+            e.Handled = e.SuppressKeyPress = true; // no beep, and no type-ahead search for the space
         };
         _list.AllowDrop = true;
         _list.DragEnter += (_, e) => OnDragEnter(e);
@@ -206,10 +254,29 @@ internal sealed partial class MainForm
 
     private void ResumeSelected()
     {
-        foreach (var d in Selected().Where(d => d.Status != DownloadStatus.Completed && !d.IsRunning)) _shell.Queue.Resume(d);
+        var items = Selected().Where(d => d.Status != DownloadStatus.Completed && !d.IsRunning).ToList();
+        foreach (var d in items) _shell.Queue.Resume(d);
+        if (items.Count > 0) Announcer.Say(items.Count == 1 ? $"Resumed {items[0].DisplayName}" : $"Resumed {items.Count} downloads");
     }
 
-    private async void PauseSelected() => await Task.WhenAll(Selected().Select(d => d.PauseAsync()));
+    /// <summary>"Paused holiday.mp4", "Deleted 3 downloads": what a command did, for the screen reader.</summary>
+    private static string Did(string verb, IReadOnlyList<DownloadItem> items) =>
+        items.Count == 1 ? $"{verb} {items[0].DisplayName}" : $"{verb} {items.Count} downloads";
+
+    private async void PauseSelected()
+    {
+        // Pausing a download that isn't running does nothing, so only the running ones are asked.
+        var items = Selected().Where(d => d.IsRunning || d.Status == DownloadStatus.Queued).ToList();
+        await Task.WhenAll(items.Select(d => d.PauseAsync()));
+        if (items.Count > 0) Announcer.Say(Did("Paused", items));
+    }
+
+    /// <summary>Space: pause what is running in the selection; if nothing is, resume what can be resumed.</summary>
+    private void ToggleSelected()
+    {
+        if (Selected().Any(d => d.IsRunning || d.Status == DownloadStatus.Queued)) PauseSelected();
+        else ResumeSelected();
+    }
 
     private async void DeleteSelected()
     {
@@ -227,16 +294,32 @@ internal sealed partial class MainForm
             Verification = alsoFiles,
         };
         if (TaskDialog.ShowDialog(this, page) != delete) return;
+        var at = _list.FocusedItem?.Index ?? 0;
         foreach (var d in items)
         {
             _shell.CloseProgress(d);
             await _shell.Queue.RemoveAsync(d, alsoFiles.Checked);
         }
+        KeepFocusAt(at);
+        Announcer.Say(Did("Deleted", items));
+    }
+
+    /// <summary>After rows went away: the row that took the place of the focused one gets the focus, so the list doesn't lose it.</summary>
+    private void KeepFocusAt(int index)
+    {
+        _listDirty = true;
+        RefreshView();
+        if (_list.Items.Count == 0) return;
+        var row = _list.Items[Math.Min(index, _list.Items.Count - 1)];
+        row.Focused = row.Selected = true;
+        row.EnsureVisible();
     }
 
     private void RemoveCompleted()
     {
-        foreach (var d in _shell.Queue.Items.Where(d => d.Status == DownloadStatus.Completed)) _ = _shell.Queue.RemoveAsync(d, deleteFile: false);
+        var finished = _shell.Queue.Items.Where(d => d.Status == DownloadStatus.Completed).ToList();
+        foreach (var d in finished) _ = _shell.Queue.RemoveAsync(d, deleteFile: false);
+        if (finished.Count > 0) Announcer.Say(finished.Count == 1 ? "Cleared 1 finished download" : $"Cleared {finished.Count} finished downloads");
     }
 
     private void OpenSelected()
@@ -256,7 +339,9 @@ internal sealed partial class MainForm
 
     private void CopyLink()
     {
-        if (Selected().FirstOrDefault() is { } d) _shell.CopyToClipboard(d.Url);
+        if (Selected().FirstOrDefault() is not { } d) return;
+        _shell.CopyToClipboard(d.Url);
+        Announcer.Say("Link copied");
     }
 
     private void ShowSelectedProgress()

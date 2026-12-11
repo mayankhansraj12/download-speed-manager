@@ -10,45 +10,71 @@ internal enum ButtonRole { Normal, Primary, Go, Stop }
 /// Light and dark colours (Windows 11 style), chosen once at startup. Status colours follow the
 /// convention Windows uses for progress: green = running fine or done, yellow = paused or
 /// waiting, red = failed or destructive. Blue stays for the brand and selection.
+/// In a Windows contrast theme every colour is one of the system's own, and states are told by their words.
 /// </summary>
 internal static partial class Theme
 {
     public static bool IsDark { get; private set; }
 
-    public static void Use(bool dark) => IsDark = dark;
+    /// <summary>
+    /// Windows is using a contrast theme. Every colour then comes from the system's own set, selected things are drawn in
+    /// the system's selection colours, and nothing is told by colour alone. It wins over the theme chosen in Options.
+    /// </summary>
+    public static bool HighContrast { get; private set; }
 
-    private static Color Pick(Color light, Color dark) => IsDark ? dark : light;
+    /// <summary>Tests and screenshots: act as if a contrast theme were on (true) or off (false), whatever Windows says.</summary>
+    internal static bool? HighContrastOverride;
 
-    public static Color Window => Pick(Color.White, Color.FromArgb(32, 32, 32));
-    public static Color Chrome => Pick(Color.White, Color.FromArgb(43, 43, 43));        // menu, toolbar, list headers
-    public static Color Sidebar => Pick(Color.FromArgb(248, 250, 252), Color.FromArgb(39, 39, 39));
-    public static Color Border => Pick(Color.FromArgb(226, 232, 240), Color.FromArgb(58, 58, 58));
-    public static Color Text => Pick(Color.FromArgb(15, 23, 42), Color.FromArgb(240, 240, 240));
-    public static Color Muted => Pick(Color.FromArgb(91, 107, 127), Color.FromArgb(160, 160, 160)); // 4.5:1 or more on tinted rows too
-    public static Color Icon => Pick(Color.FromArgb(55, 65, 81), Color.FromArgb(214, 214, 214));
-    public static Color Accent => Pick(Color.FromArgb(37, 99, 235), Color.FromArgb(76, 145, 255));
-    public static Color Track => Pick(Color.FromArgb(226, 232, 240), Color.FromArgb(62, 62, 62));
-    public static Color Input => Pick(Color.White, Color.FromArgb(45, 45, 45));
-    public static Color InputBorder => Pick(Color.FromArgb(203, 213, 225), Color.FromArgb(66, 66, 66));
-    public static Color InputEdge => Pick(Color.FromArgb(148, 163, 184), Color.FromArgb(118, 118, 118)); // bottom edge of a text field
-    public static Color Selected => Pick(Color.FromArgb(226, 232, 240), Color.FromArgb(55, 55, 55));
-    public static Color Hover => Pick(Color.FromArgb(224, 236, 255), Color.FromArgb(58, 58, 58));
-    public static Color HoverEdge => Pick(Color.FromArgb(147, 197, 253), Color.FromArgb(78, 78, 78));
-    public static Color Pressed => Pick(Color.FromArgb(191, 219, 254), Color.FromArgb(68, 68, 68));
+    public static void Use(bool dark)
+    {
+        HighContrast = HighContrastOverride ?? SystemInformation.HighContrast;
+        IsDark = dark && !HighContrast;
+    }
+
+    private static Color Pick(Color light, Color dark, Color system) => HighContrast ? system : IsDark ? dark : light;
+
+    /// <summary>Text of something that can't be used right now.</summary>
+    public static Color Disabled => HighContrast ? SystemColors.GrayText : Muted;
+
+    /// <summary>
+    /// Text and icons on a selected row or a highlighted menu item. Outside a contrast theme the tints are light enough to keep
+    /// <paramref name="normal"/>; in one, the selection has its own text colour.
+    /// </summary>
+    public static Color OnSelection(Color normal) => HighContrast ? SystemColors.HighlightText : normal;
+
+    public static Color Window => Pick(Color.White, Color.FromArgb(32, 32, 32), SystemColors.Window);
+    public static Color Chrome => Pick(Color.White, Color.FromArgb(43, 43, 43), SystemColors.Window);        // menu, toolbar, list headers
+    public static Color Sidebar => Pick(Color.FromArgb(248, 250, 252), Color.FromArgb(39, 39, 39), SystemColors.Window);
+    public static Color Border => Pick(Color.FromArgb(226, 232, 240), Color.FromArgb(58, 58, 58), SystemColors.WindowText);
+    public static Color Text => Pick(Color.FromArgb(15, 23, 42), Color.FromArgb(240, 240, 240), SystemColors.WindowText);
+    public static Color Muted => Pick(Color.FromArgb(91, 107, 127), Color.FromArgb(160, 160, 160), SystemColors.WindowText); // 4.5:1 or more on tinted rows too
+    public static Color Icon => Pick(Color.FromArgb(55, 65, 81), Color.FromArgb(214, 214, 214), SystemColors.WindowText);
+    public static Color Accent => Pick(Color.FromArgb(37, 99, 235), Color.FromArgb(76, 145, 255), SystemColors.Highlight);
+    public static Color Track => Pick(Color.FromArgb(226, 232, 240), Color.FromArgb(62, 62, 62), SystemColors.Window);
+    public static Color Input => Pick(Color.White, Color.FromArgb(45, 45, 45), SystemColors.Window);
+    public static Color InputBorder => Pick(Color.FromArgb(203, 213, 225), Color.FromArgb(66, 66, 66), SystemColors.WindowText);
+    // The bottom edge of a text field: 3:1 on the field, as it is what shows where the field is.
+    public static Color InputEdge => Pick(Color.FromArgb(120, 134, 156), Color.FromArgb(118, 118, 118), SystemColors.WindowText);
+    public static Color Selected => Pick(Color.FromArgb(226, 232, 240), Color.FromArgb(55, 55, 55), SystemColors.Highlight);
+    public static Color Hover => Pick(Color.FromArgb(224, 236, 255), Color.FromArgb(58, 58, 58), SystemColors.Highlight);
+    public static Color HoverEdge => Pick(Color.FromArgb(147, 197, 253), Color.FromArgb(78, 78, 78), SystemColors.Highlight);
+    public static Color ButtonText => Pick(Color.FromArgb(15, 23, 42), Color.FromArgb(240, 240, 240), SystemColors.ControlText); // text on a button Windows draws
+    public static Color Pressed => Pick(Color.FromArgb(191, 219, 254), Color.FromArgb(68, 68, 68), SystemColors.Highlight);
 
     // List rows: a light tint on hover, an accent tint for the selection while the list has focus
-    // (Selected when it doesn't). Text keeps its normal colours on all of them.
-    public static Color RowHover => Pick(Color.FromArgb(241, 245, 249), Color.FromArgb(45, 45, 45));
-    public static Color RowSelected => Pick(Color.FromArgb(219, 234, 254), Color.FromArgb(42, 58, 84));
-    public static Color NavHover => Blend(Sidebar, Selected, 0.5f); // hovered item in a navigation pane
+    // (Selected when it doesn't). Text keeps its normal colours on all of them, except in a contrast theme.
+    public static Color RowHover => Pick(Color.FromArgb(241, 245, 249), Color.FromArgb(45, 45, 45), SystemColors.Window);
+    public static Color RowSelected => Pick(Color.FromArgb(219, 234, 254), Color.FromArgb(42, 58, 84), SystemColors.Highlight);
+    public static Color NavHover => HighContrast ? SystemColors.Window : Blend(Sidebar, Selected, 0.5f); // hovered item in a navigation pane
 
-    // Status colours: fills (bars, icons) and darker text variants that stay readable on white.
-    public static Color Success => Pick(Color.FromArgb(22, 163, 74), Color.FromArgb(74, 222, 128));
-    public static Color Warning => Pick(Color.FromArgb(234, 179, 8), Color.FromArgb(250, 204, 21));
-    public static Color Danger => Pick(Color.FromArgb(220, 38, 38), Color.FromArgb(248, 113, 113));
-    public static Color SuccessText => Pick(Color.FromArgb(21, 128, 61), Color.FromArgb(74, 222, 128));
-    public static Color WarningText => Pick(Color.FromArgb(161, 98, 7), Color.FromArgb(250, 204, 21));
-    public static Color DangerText => Pick(Color.FromArgb(185, 28, 28), Color.FromArgb(248, 113, 113));
+    // Status colours: fills (bars, icons) and text variants. The text variants keep 4.5:1 on every row state,
+    // selected rows included (the ThemeContrast test measures them). In a contrast theme they are all the text colour.
+    public static Color Success => Pick(Color.FromArgb(22, 163, 74), Color.FromArgb(74, 222, 128), SystemColors.WindowText);
+    public static Color Warning => Pick(Color.FromArgb(234, 179, 8), Color.FromArgb(250, 204, 21), SystemColors.WindowText);
+    public static Color Danger => Pick(Color.FromArgb(220, 38, 38), Color.FromArgb(248, 113, 113), SystemColors.WindowText);
+    public static Color SuccessText => Pick(Color.FromArgb(22, 101, 52), Color.FromArgb(74, 222, 128), SystemColors.WindowText);
+    public static Color WarningText => Pick(Color.FromArgb(133, 77, 14), Color.FromArgb(250, 204, 21), SystemColors.WindowText);
+    public static Color DangerText => Pick(Color.FromArgb(185, 28, 28), Color.FromArgb(252, 140, 140), SystemColors.WindowText);
 
     /// <summary>Bar and icon colour for a download state.</summary>
     public static Color ForStatus(DownloadStatus status) => status switch
@@ -85,7 +111,7 @@ internal static partial class Theme
         selected ? (listFocused ? RowSelected : Selected) : hot ? RowHover : normal;
 
     /// <summary>Empty part of a progress bar drawn on <paramref name="back"/> (visible on every row state).</summary>
-    public static Color TrackOn(Color back) => Blend(back, Text, IsDark ? 0.14f : 0.12f);
+    public static Color TrackOn(Color back) => HighContrast ? back : Blend(back, Text, IsDark ? 0.14f : 0.12f);
 
     /// <summary>A pill-shaped progress bar: the track, then the filled part.</summary>
     public static void DrawBar(Graphics g, Rectangle bar, double fraction, Color fill, Color track)
@@ -105,7 +131,26 @@ internal static partial class Theme
             using var brush = new SolidBrush(fill);
             g.FillPath(brush, path);
         }
+        if (HighContrast)
+        {
+            // The track has the background's colour here, so the bar's outline is what shows how much is left.
+            using var path = Glyphs.RoundedRect(bar, radius);
+            using var pen = new Pen(fill);
+            g.DrawPath(pen, path);
+        }
         g.SmoothingMode = mode;
+    }
+
+    /// <summary>Draw a glyph bitmap in another colour (a selected row or menu item needs the selection's text colour).</summary>
+    public static void DrawTinted(Graphics g, Image image, Rectangle area, Color color)
+    {
+        using var attributes = new System.Drawing.Imaging.ImageAttributes();
+        attributes.SetColorMatrix(new System.Drawing.Imaging.ColorMatrix(
+        [
+            [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 1, 0],
+            [color.R / 255f, color.G / 255f, color.B / 255f, 0, 1],
+        ]));
+        g.DrawImage(image, area, 0, 0, image.Width, image.Height, GraphicsUnit.Pixel, attributes);
     }
 
     public static readonly ToolStripRenderer Renderer = new ThemedRenderer();
@@ -156,6 +201,7 @@ internal static partial class Theme
     {
         var role = button.Tag is ButtonRole tagged ? tagged
             : button == button.FindForm()?.AcceptButton ? ButtonRole.Primary : ButtonRole.Normal;
+        if (HighContrast) return; // Windows draws every button in the contrast theme's colours; a button's meaning is its text
         if (role == ButtonRole.Normal && !IsDark) return; // light theme keeps the native button look
         button.FlatStyle = FlatStyle.Flat;
         button.UseVisualStyleBackColor = false;
@@ -184,7 +230,7 @@ internal static partial class Theme
         };
         if (!button.Enabled)
         {
-            fill = Pick(Color.FromArgb(241, 245, 249), Color.FromArgb(45, 45, 45));
+            fill = IsDark ? Color.FromArgb(45, 45, 45) : Color.FromArgb(241, 245, 249);
             button.BackColor = fill;
             button.FlatAppearance.BorderColor = Border;
             button.FlatAppearance.MouseOverBackColor = button.FlatAppearance.MouseDownBackColor = fill;
@@ -216,8 +262,9 @@ internal static partial class Theme
             var back = RowBack(item.Selected, list.Focused, hot: false, list.BackColor);
             using (var brush = new SolidBrush(back)) e.Graphics.FillRectangle(brush, e.Bounds);
             var align = list.Columns[e.ColumnIndex].TextAlign == HorizontalAlignment.Right ? TextFormatFlags.Right : TextFormatFlags.Left;
+            var fore = cellColor?.Invoke(item, e.ColumnIndex) ?? Text;
             TextRenderer.DrawText(e.Graphics, e.SubItem?.Text, list.Font, Rectangle.Inflate(e.Bounds, -list.LogicalToDeviceUnits(6), 0),
-                cellColor?.Invoke(item, e.ColumnIndex) ?? Text,
+                item.Selected ? OnSelection(fore) : fore,
                 align | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
         };
         list.ColumnWidthChanged += (_, _) => list.Invalidate(); // owner-drawn cells depend on the column width
@@ -255,13 +302,31 @@ internal sealed class ThemedRenderer : ToolStripProfessionalRenderer
 
     protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
     {
-        e.TextColor = !e.Item.Enabled ? Theme.Muted : e.Item.Tag is Color tint ? tint : Theme.Text;
+        e.TextColor = TextOf(e.Item);
         base.OnRenderItemText(e);
+    }
+
+    private static bool Lit(ToolStripItem item) => item.Selected || item.Pressed || item is ToolStripButton { Checked: true };
+
+    private static Color TextOf(ToolStripItem item) =>
+        !item.Enabled ? Theme.Disabled
+        : Lit(item) && item is not ToolStripStatusLabel ? Theme.OnSelection(item.Tag is Color lit ? lit : Theme.Text)
+        : item.Tag is Color tint ? tint : Theme.Text;
+
+    /// <summary>In a contrast theme an icon takes the colour of its item's text, so it stays visible on the selection colour.</summary>
+    protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
+    {
+        if (!Theme.HighContrast || e.Image is null)
+        {
+            base.OnRenderItemImage(e);
+            return;
+        }
+        Theme.DrawTinted(e.Graphics, e.Image, e.ImageRectangle, TextOf(e.Item));
     }
 
     protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
     {
-        e.ArrowColor = e.Item?.Enabled == false ? Theme.Muted : Theme.Text;
+        e.ArrowColor = e.Item is null ? Theme.Text : TextOf(e.Item);
         base.OnRenderArrow(e);
     }
 
@@ -297,9 +362,15 @@ internal sealed class ThemedRenderer : ToolStripProfessionalRenderer
         var mode = g.SmoothingMode;
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         using (var path = Glyphs.RoundedRect(area, radius))
-        using (var fill = new SolidBrush(pressed && !menu ? Theme.Pressed : Theme.Hover))
         {
-            g.FillPath(fill, path);
+            using (var fill = new SolidBrush(pressed && !menu ? Theme.Pressed : Theme.Hover)) g.FillPath(fill, path);
+            // Reached by the keyboard (the mouse isn't over it): an edge, because the tint alone is too faint to follow.
+            var byKeyboard = item.Owner is { } strip && !item.Bounds.Contains(strip.PointToClient(Cursor.Position));
+            if (byKeyboard || Theme.HighContrast)
+            {
+                using var edge = new Pen(Theme.HighContrast ? Theme.OnSelection(Theme.Text) : Theme.Accent);
+                g.DrawPath(edge, path);
+            }
         }
         g.SmoothingMode = mode;
     }

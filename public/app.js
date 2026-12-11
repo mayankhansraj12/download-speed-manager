@@ -7,6 +7,7 @@ const addUrl = $("#add-url");
 const rows = new Map();
 let lastDownloads = [];
 let settingsDirty = false;
+let snapshots = 0; // live updates received
 
 // Same colours as the desktop app: green = running or done, yellow = paused or waiting, red = failed.
 const TONE = {
@@ -174,6 +175,7 @@ list.addEventListener("click", async (event) => {
     // Kept until the download's state changes, so the next live update doesn't hide it at once.
     row.actionError = { message: err.message, status: download.status };
     showRowError(row, download);
+    $("#announcer").textContent = `${name}: ${err.message}`; // the row's error text is not a live region
   } finally {
     button.removeAttribute("aria-disabled");
   }
@@ -192,11 +194,14 @@ function showRowError(row, d) {
 function createRow(d) {
   const row = $("#row-template").content.firstElementChild.cloneNode(true);
   row.dataset.id = d.id;
-  // Name the progress bar and describe each button with the file name ("Pause, ubuntu.iso").
+  // Name the progress bar, and each button with its action and the file ("Pause ubuntu.iso").
   const name = row.querySelector(".name");
   name.id = `name-${d.id}`;
   row.querySelector(".map").setAttribute("aria-labelledby", name.id);
-  for (const button of row.querySelectorAll(".actions button")) button.setAttribute("aria-describedby", name.id);
+  for (const button of row.querySelectorAll(".actions button")) {
+    button.id = `${button.dataset.action}-${d.id}`;
+    button.setAttribute("aria-labelledby", `${button.id} ${name.id}`);
+  }
   return row;
 }
 
@@ -288,11 +293,19 @@ function render(downloads) {
   lastDownloads = downloads;
   const sorted = [...downloads].sort((a, b) => b.createdAt - a.createdAt);
   const seen = new Set();
+  const news = [];
   sorted.forEach((d, index) => {
+    // Say when a download finishes or fails, and nothing else. The first snapshot is the list as it was: not news.
+    const before = rows.get(d.id)?.downloadData?.status ?? (snapshots ? "new" : null);
+    if (before && before !== d.status && (d.status === "completed" || d.status === "error")) {
+      const name = displayName(d);
+      news.push(d.status === "completed" ? `${name} finished downloading.` : d.error ? `${name} failed: ${d.error}` : `${name} failed.`);
+    }
     const row = renderRow(d);
     seen.add(d.id);
     if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
   });
+  if (news.length) $("#announcer").textContent = news.join(" ");
   let refocus = null;
   for (const [id, row] of rows) {
     if (!seen.has(id)) {
@@ -330,6 +343,7 @@ source.onopen = () => setConnection("live", "Live");
 source.onmessage = (event) => {
   const data = JSON.parse(event.data);
   render(data.downloads);
+  snapshots++;
   applySettings(data.settings);
 };
 source.onerror = () => setConnection("offline", "Reconnecting… is the app still running?");

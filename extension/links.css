@@ -10,8 +10,13 @@ body { display: flex; flex-direction: column; height: 100vh; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chips button { padding: 4px 11px; border-radius: 999px; font-size: 12px; }
 .chips button[aria-pressed="true"] { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; }
-.chips .n { opacity: 0.75; margin-left: 4px; font-variant-numeric: tabular-nums; }
+.chips .n { opacity: 0.75; margin-left: 1px; font-variant-numeric: tabular-nums; }
 .chips button[aria-pressed="true"] .n { opacity: 1; }
+/* Forced colours erase the pressed chip's fill, so it would look like the others: use the system highlight. */
+@media (forced-colors: active) {
+  .chips button[aria-pressed="true"] { forced-color-adjust: none; background: Highlight; border-color: Highlight; color: HighlightText; }
+  .chips button[aria-pressed="true"]:focus-visible { outline-color: Highlight; }
+}
 main { flex: 1; min-height: 0; overflow: auto; padding: 0 24px; }
 table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 /* A box-shadow instead of a border: collapsed borders don't travel with a sticky heading. */
@@ -22,6 +27,7 @@ tbody tr:hover td { background: color-mix(in srgb, var(--text) 5%, var(--bg)); }
 .pick { width: 36px; }
 .type { width: 110px; }
 td.url { color: var(--muted); }
+.host { display: none; }
 .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--raised); font-size: 12px; }
 .empty { padding: 36px 0; text-align: center; }
 .empty p { margin: 0; }
@@ -33,5 +39,7 @@ td.url { color: var(--muted); }
 #download { min-width: 116px; }
 @media (max-width: 640px) {
   td.url, th:last-child { display: none; }
+  /* With the Address column gone, show the site under the name instead. */
+  .host { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 12px; }
   .actions { flex-wrap: wrap; }
 }

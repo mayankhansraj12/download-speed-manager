@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,6 +14,7 @@ using Dsm.Engine;
 using Dsm.Integration;
 using Dsm.Platform;
 using Dsm.Tests;
+using Dsm.Ui;
 using Dsm.Updates;
 
 const int MB = 1024 * 1024;
@@ -33,6 +35,8 @@ Func<string, long?> unknownSpace = _ => null;
 DiskSpace.FreeOverride = unknownSpace;
 // No test takes a real power request by accident; KeepAwakeWithWindows asks Windows on purpose and puts this back.
 KeepAwake.Apply = _ => true;
+// A test that breaks inside a window must fail, not open Windows Forms' "unhandled exception" dialog and wait for a click.
+Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
 
 var tests = new (string Name, Func<Task> Run)[]
 {
@@ -108,6 +112,22 @@ var tests = new (string Name, Func<Task> Run)[]
     ("keep-awake rules", KeepAwakeRules),
     ("keep-awake follows the downloads", KeepAwakeFollowsDownloads),
     ("keep-awake with the real Windows request", KeepAwakeWithWindows),
+    ("screen readers get a name for every control, and no panel borrows one", AccessibleNames),
+    ("the list, the sidebar and the progress bar read as what they show", AccessibleValues),
+    ("a name with an ampersand is shown whole", AmpersandNames),
+    ("a waiting download says so in its window's title", WaitingTitle),
+    ("Tab goes through every window in the order it is read", TabOrders),
+    ("the update bar is in the Tab order, left to right", UpdateBarTabOrder),
+    ("every letter is used once per window", AltLetters),
+    ("one notice when downloads end, none while they run", Notices),
+    ("the update bar says each thing once", UpdateBarSaysOnce),
+    ("a link check is said once", LinkCheckSaidOnce),
+    ("text and focus marks keep their contrast in both themes", ThemeContrast),
+    ("a contrast theme draws with the system's colours only", ContrastTheme),
+    ("no colour outside the palette", NoColourOutsideThePalette),
+    ("a contrast switch builds the main window again", ContrastSwitchRebuilds),
+    ("sizes that hold text follow the font", TextSizes),
+    ("the DPI mode is chosen before the first window", DpiModeSetting),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -2550,3 +2570,584 @@ static async Task WithTemp(Func<string, Task> run)
         try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
     }
 }
+
+// ---- Windows of the app -------------------------------------------------------------------------
+
+/// <summary>
+/// Run with the app's shell on a thread that may own windows (single-threaded apartment), on a private data folder,
+/// without a notification-area icon or a clipboard listener. The thread pumps messages until <paramref name="run"/> ends.
+/// </summary>
+static Task OnUi(Func<Shell, DownloadQueue, string, Task> run, params DownloadRecord[] seed) => WithTemp(dir =>
+{
+    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var thread = new Thread(() =>
+    {
+        var (data, headless) = (AppPaths.DataDir, Shell.Headless);
+        try
+        {
+            AppPaths.DataDir = Path.Combine(dir, "data");
+            Json.WriteAtomic(Path.Combine(AppPaths.DataDir, "downloads.json"), seed.ToList());
+            Shell.Headless = true;
+            Theme.Use(false);
+            var settings = new AppSettings
+            {
+                DownloadFolder = dir, SortByCategory = false, DefaultConnections = 2, ShowCompletionDialog = false, ShowProgressWindow = false,
+                MonitorClipboard = false, CheckForUpdates = false, BrowserIntegration = false, KeepAwake = false, MarkDownloads = false,
+            };
+            var queue = new DownloadQueue(settings);
+            queue.Load();
+            SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext()); // awaits in the test come back to this thread
+            using var shell = new Shell(settings, queue, startHidden: true);
+            var work = run(shell, queue, dir);
+            var closing = work.ContinueWith(_ => queue.ShutdownAsync(), TaskScheduler.Default).Unwrap(); // stops the save timer before the folder goes
+            while (!closing.IsCompleted)
+            {
+                Application.DoEvents();
+                Thread.Sleep(2);
+            }
+            work.GetAwaiter().GetResult();
+            done.SetResult();
+        }
+        catch (Exception ex)
+        {
+            done.SetException(ex);
+        }
+        finally
+        {
+            (AppPaths.DataDir, Shell.Headless) = (data, headless);
+        }
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.IsBackground = true;
+    thread.Start();
+    return done.Task;
+});
+
+/// <summary>
+/// Show a window far off screen without giving it the keyboard: its controls then exist, are laid out and can be asked
+/// what Tab would do. Form.Load and Form.Shown are not raised this way (so no window pushes itself to the front).
+/// </summary>
+static void ShowOffScreen(Form form)
+{
+    form.StartPosition = FormStartPosition.Manual;
+    form.Location = new Point(-20000, -20000);
+    form.ShowInTaskbar = false;
+    var context = SynchronizationContext.Current;
+    ShowWindow(form.Handle, 4); // SW_SHOWNOACTIVATE
+    Application.DoEvents();
+    // DoEvents takes the thread's synchronization context away when it ends: put it back, or the test's next await
+    // would continue on a pool thread and touch the windows from there.
+    SynchronizationContext.SetSynchronizationContext(context);
+
+    [DllImport("user32.dll")]
+    static extern bool ShowWindow(nint hwnd, int command);
+}
+
+static IEnumerable<Control> AllControls(Control parent) => parent.Controls.Cast<Control>().SelectMany(c => AllControls(c).Prepend(c));
+
+static T Only<T>(Control parent) where T : Control => AllControls(parent).OfType<T>().First();
+
+/// <summary>Four downloads in states that stay put (finished, paused, failed): nothing is ever sent anywhere.</summary>
+static DownloadRecord[] SampleList(string folder = @"C:\Downloads") =>
+[
+    new() { Id = "a1", Url = "http://example.com/files/setup.iso", FileName = "setup.iso", Folder = folder, Category = "Software", Status = DownloadStatus.Completed, Size = 4 * MB, Received = 4 * MB, Resumable = true, CreatedAt = new DateTime(2026, 12, 10, 9, 15, 0) },
+    new() { Id = "a2", Url = "http://example.com/files/holiday.mp4", FileName = "holiday.mp4", Folder = folder, Category = "Video", Status = DownloadStatus.Paused, Size = 1000 * MB, Received = 450 * MB, Resumable = true, CreatedAt = new DateTime(2026, 12, 11, 5, 0, 0) },
+    new() { Id = "a3", Url = "http://example.com/files/report.pdf", FileName = "report.pdf", Folder = folder, Category = "Documents", Status = DownloadStatus.Error, Size = 2 * MB, Received = MB / 2, Error = "The server answered 404 (Not Found).", CreatedAt = new DateTime(2026, 12, 11, 5, 10, 0) },
+    new() { Id = "a4", Url = "http://example.com/files/invoice.pdf.exe", FileName = "invoice.pdf.exe", Folder = folder, Category = "Software", Status = DownloadStatus.Completed, Size = 700 * KB, Received = 700 * KB, CreatedAt = new DateTime(2026, 12, 9, 18, 0, 0) },
+];
+
+/// <summary>Every window the app has, built for the sample list.</summary>
+static List<Form> AppWindows(Shell shell, DownloadQueue queue)
+{
+    var paused = queue.Find("a2")!;
+    var done = queue.Find("a1")!;
+    var windows = new List<Form>
+    {
+        shell.MainWindow, new ProgressForm(shell, paused), new ProgressForm(shell, queue.Find("a3")!), new ProgressForm(shell, done),
+        new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon),
+        new CompletedForm(shell, done), new CompletedForm(shell, queue.Find("a4")!),
+    };
+    windows.AddRange(Enum.GetValues<OptionsTab>().Select(tab => new OptionsForm(shell, tab)));
+    return windows;
+}
+
+// ---- Accessibility -----------------------------------------------------------------------------
+
+static Task AccessibleNames() => OnUi((shell, queue, _) =>
+{
+    foreach (var form in AppWindows(shell, queue))
+    {
+        ShowOffScreen(form);
+        foreach (var control in AllControls(form))
+        {
+            var where = $"{form.GetType().Name}: {control.GetType().Name} \"{control.Text}\"";
+            var name = control.AccessibilityObject.Name;
+            if (control is ButtonBase or TextBoxBase or ComboBox or NumericUpDown or ListView or TreeView or PictureBox or ToolStrip or Meter or SegmentBar)
+                Check(!string.IsNullOrWhiteSpace(name), $"no name: {where}");
+            // A panel has no text of its own; left alone it is named after the label before it.
+            else if (control is Panel or SplitContainer or SearchBox)
+                Check(control.AccessibleName is not null, $"a panel that borrows a name (\"{name}\"): {where}");
+        }
+        if (form != shell.MainWindow) form.Close(); // Close, not Dispose: the windows stop their timers when they close
+    }
+    return Task.CompletedTask;
+}, SampleList());
+
+static Task AccessibleValues() => OnUi(async (shell, queue, _) =>
+{
+    var main = shell.MainWindow;
+    ShowOffScreen(main);
+    await Task.Delay(700); // the window fills its list from a 500 ms timer
+    Check(!main.InvokeRequired, "the test continued off the window's thread");
+    var tree = Only<TreeView>(main);
+    var list = Only<ListView>(main);
+
+    Check(tree.AccessibleName == "Categories" && list.AccessibleName == "Downloads", $"'{tree.AccessibleName}', '{list.AccessibleName}'");
+    Check(tree.Nodes["All"]!.Text == "All downloads, 4 downloads", tree.Nodes["All"]!.Text);
+    Check(tree.Nodes["All"]!.Nodes["Video"]!.Text == "Video, 1 download", tree.Nodes["All"]!.Nodes["Video"]!.Text);
+    Check(tree.Nodes["All"]!.Nodes["Images"]!.Text == "Images, no downloads", tree.Nodes["All"]!.Nodes["Images"]!.Text);
+    Check(tree.Nodes["Unfinished"]!.Text == "Unfinished, 2 downloads", tree.Nodes["Unfinished"]!.Text);
+
+    // A row is read as its cells: the file name is the row's own name, and every other column is real text.
+    var row = list.Items.Cast<ListViewItem>().Single(r => r.Text == "holiday.mp4");
+    var cells = row.SubItems.Cast<ListViewItem.ListViewSubItem>().Select(c => c.Text).ToArray();
+    Check(cells[2] == "45.0%" && cells[5] == "Paused" && cells[1].EndsWith("MB", StringComparison.Ordinal), string.Join(" | ", cells));
+    var failed = list.Items.Cast<ListViewItem>().Single(r => r.Text == "report.pdf");
+    Check(failed.SubItems[5].Text == "Error: The server answered 404 (Not Found).", failed.SubItems[5].Text);
+    var read = list.AccessibilityObject.GetChild(row.Index);
+    Check(read?.Name == "holiday.mp4" && read.GetChildCount() == list.Columns.Count, $"row: '{read?.Name}', {read?.GetChildCount()} cells");
+    Check(read!.GetChild(2)?.Name == "45.0%" && read.GetChild(5)?.Name == "Paused", $"cells: '{read.GetChild(2)?.Name}', '{read.GetChild(5)?.Name}'");
+
+    // The message of an empty list is only painted; the list says it as its description.
+    var search = Only<SearchBox>(main);
+    search.Text = "no such file";
+    await Task.Delay(700);
+    Check(list.Items.Count == 0 && list.AccessibleDescription?.StartsWith("No downloads match \"no such file\".", StringComparison.Ordinal) == true, $"'{list.AccessibleDescription}'");
+    search.Text = "";
+    await Task.Delay(700);
+    Check(list.Items.Count == 4 && list.AccessibleDescription is null, $"{list.Items.Count} rows, '{list.AccessibleDescription}'");
+    Check(Only<StatusStrip>(main).Items.Cast<ToolStripItem>().Any(i => i.AccessibleName == "Download speed 0 B/s"), "the speed in the status bar has no name");
+
+    var progress = new ProgressForm(shell, queue.Find("a2")!);
+    ShowOffScreen(progress);
+    var meter = Only<Meter>(progress);
+    var bar = meter.AccessibilityObject;
+    Check(bar.Role == AccessibleRole.ProgressBar && bar.Name == "Progress" && bar.Value == "45.0%", $"{bar.Role} '{bar.Name}' '{bar.Value}'");
+    var map = Only<SegmentBar>(progress);
+    Check(map.AccessibilityObject.Role == AccessibleRole.Graphic && map.AccessibilityObject.Name!.StartsWith("Parts of the file. ", StringComparison.Ordinal), map.AccessibilityObject.Name);
+    Check(!meter.TabStop && !map.TabStop, "the progress bar and the map are stops for Tab");
+    Check(progress.Text == "Paused – 45.0% holiday.mp4", progress.Text);
+    progress.Close();
+
+    var done = new ProgressForm(shell, queue.Find("a1")!);
+    ShowOffScreen(done);
+    Check(done.Text == "100.0% setup.iso", done.Text); // simply finished: no state word
+    Check(Only<Meter>(done).AccessibilityObject.Value == "100.0%" && Only<SegmentBar>(done).AccessibilityObject.Name == "Parts of the file. The whole file is downloaded.",
+        $"{Only<Meter>(done).AccessibilityObject.Value}, {Only<SegmentBar>(done).AccessibilityObject.Name}");
+    done.Close();
+
+    var options = new OptionsForm(shell, OptionsTab.Browser);
+    ShowOffScreen(options);
+    var sections = AllControls(options).OfType<RadioButton>().ToList();
+    Check(sections.Count == 5 && sections.All(s => s.AccessibleRole == AccessibleRole.PageTab), "the sections of Options aren't tabs");
+    Check(sections.Single(s => s.Checked).Text == "Browser", "the wrong section is selected");
+    options.Close();
+
+    Check(Accessible.Parts([], 100, 0, DownloadStatus.Completed) == "The whole file is downloaded.", "parts: complete");
+    var parts = Accessible.Parts([new(0, 49, 50), new(50, 99, 10), new(100, 149, 0)], 150, 60, DownloadStatus.Downloading);
+    Check(parts == "3 parts: 1 finished, 1 in progress, 1 not started.", parts);
+    Check(Accessible.Parts([], null, 0, DownloadStatus.Queued) == "The size of the file isn't known yet.", "parts: unknown size");
+}, SampleList());
+
+static Task AmpersandNames()
+{
+    var records = SampleList();
+    records[1] = new DownloadRecord
+    {
+        Id = "a2", Url = "http://example.com/files/rd.pdf", FileName = "R&D report.pdf", Folder = records[1].Folder, Category = "Documents",
+        Status = DownloadStatus.Paused, Size = 2 * MB, Received = MB, Resumable = true, CreatedAt = new DateTime(2026, 12, 11, 5, 0, 0),
+    };
+    records[0].FileName = "R&D notes.iso";
+    return OnUi((shell, queue, _) =>
+    {
+        // A label and a window take "&" as the mark of an Alt shortcut: "R&D" would show and read as "RD".
+        var progress = new ProgressForm(shell, queue.Find("a2")!);
+        ShowOffScreen(progress);
+        var heading = AllControls(progress).OfType<Label>().Single(l => l.Text == "R&D report.pdf");
+        Check(!heading.UseMnemonic && heading.AccessibilityObject.Name == "R&D report.pdf", $"progress heading: '{heading.AccessibilityObject.Name}'");
+        Check(progress.AccessibilityObject.Name?.Contains("R&D report.pdf", StringComparison.Ordinal) == true, $"progress window: '{progress.AccessibilityObject.Name}'");
+        progress.Close();
+
+        var completed = new CompletedForm(shell, queue.Find("a1")!);
+        ShowOffScreen(completed);
+        var title = AllControls(completed).OfType<Label>().Single(l => l.Text == "R&D notes.iso");
+        Check(!title.UseMnemonic && title.AccessibilityObject.Name == "R&D notes.iso", $"completion heading: '{title.AccessibilityObject.Name}'");
+        completed.Close();
+        return Task.CompletedTask;
+    }, records);
+}
+
+static async Task WaitingTitle()
+{
+    var body = RandomNumberGenerator.GetBytes(16 * MB);
+    using var server = new RangeServer(body) { DelayFor = _ => 25 };
+    await WithNetwork(set => OnUi(async (shell, _, dir) =>
+    {
+        var (d, run) = await ParkedDownload(server, dir, set);
+        var progress = new ProgressForm(shell, d);
+        ShowOffScreen(progress);
+        Check(progress.Text.StartsWith("Waiting for the network – ", StringComparison.Ordinal), progress.Text);
+        progress.Close();
+        await d.PauseAsync();
+        await run;
+    }));
+}
+
+/// <summary>Press Tab, as the form itself would handle it, until it comes round; the names of the stops.</summary>
+static List<string> TabStops(Form form)
+{
+    var stops = new List<string>();
+    var seen = new HashSet<Control>();
+    Control? current = null;
+    for (var i = 0; i < 60; i++)
+    {
+        if (!form.SelectNextControl(current, forward: true, tabStopOnly: true, nested: true, wrap: false)) break;
+        Control? active = form;
+        while (active is ContainerControl { ActiveControl: { } inner }) active = inner;
+        if (active is null || active == form || !seen.Add(active)) break;
+        current = active;
+        stops.Add(active.AccessibilityObject.Name ?? "");
+    }
+    return stops;
+}
+
+static Task TabOrders() => OnUi((shell, queue, _) =>
+{
+    void Expect(Form form, params string[] names)
+    {
+        ShowOffScreen(form);
+        var stops = TabStops(form);
+        Check(stops.SequenceEqual(names), $"{form.GetType().Name}: {string.Join(" > ", stops)}");
+        if (form != shell.MainWindow) form.Close(); // Close, not Dispose: the windows stop their timers when they close
+    }
+    Expect(shell.MainWindow, "Categories", "Downloads");
+    Expect(new AddDownloadForm(shell.Settings, new AddRequest("http://example.com/files/tool.exe"), shell.AppIcon),
+        "Link to download", "File name", "Save to", "Browse…", "Category", "Connections", "Download later", "Start download", "Cancel");
+    Expect(new ProgressForm(shell, queue.Find("a2")!),
+        "Limit this download to", "Close this window when the download finishes", "Show connections", "Resume", "Stop");
+    Expect(new ProgressForm(shell, queue.Find("a1")!),
+        "Limit this download to", "Close this window when the download finishes", "Show connections", "Open folder", "Close");
+    Expect(new CompletedForm(shell, queue.Find("a1")!), "Don't show this again", "Open", "Open folder", "Close");
+    Expect(new OptionsForm(shell, OptionsTab.Connection),
+        "Connection", "Connections per download", "Downloads at the same time", "Overall speed limit (KB/s, 0 = no limit)",
+        "Prefer IPv4 connections (falls back to IPv6 automatically)", "OK", "Cancel");
+    return Task.CompletedTask;
+}, SampleList());
+
+static Task UpdateBarTabOrder() => OnUi((shell, _, _) =>
+{
+    var main = shell.MainWindow;
+    main.ShowUpdate(new UpdateCheck(UpdateState.Available, new UpdateManifest { Version = "1.6.0" }), portable: false);
+    ShowOffScreen(main);
+    var stops = TabStops(main);
+    Check(stops.SequenceEqual(["Install update", "What's new", "Later", "Categories", "Downloads"]), string.Join(" > ", stops));
+    return Task.CompletedTask;
+}, SampleList());
+
+/// <summary>
+/// Alt+letter: no letter twice among what a window shows (a page of Options that isn't shown doesn't answer to its letters),
+/// and every button, check box and field caption has one, except OK, Cancel and Close, whose keys are Enter and Esc.
+/// </summary>
+static Task AltLetters() => OnUi((shell, queue, _) =>
+{
+    static char? Letter(Control control)
+    {
+        if (control is Label { UseMnemonic: false } || control is not (Label or ButtonBase)) return null;
+        var at = control.Text.IndexOf('&');
+        return at >= 0 && at + 1 < control.Text.Length ? char.ToLowerInvariant(control.Text[at + 1]) : null;
+    }
+    static Control? NextStop(Form form, Control label)
+    {
+        for (var c = form.GetNextControl(label, true); c is not null; c = form.GetNextControl(c, true))
+            if (c.CanSelect && c.TabStop) return c;
+        return null;
+    }
+    var windows = AppWindows(shell, queue);
+    var main = shell.MainWindow;
+    main.ShowUpdate(new UpdateCheck(UpdateState.Available, new UpdateManifest { Version = "1.6.0" }), portable: false);
+    foreach (var form in windows)
+    {
+        ShowOffScreen(form);
+        var shown = AllControls(form).Where(c => c.Visible).ToList();
+        var where = form is OptionsForm ? $"Options, {shown.OfType<RadioButton>().Single(r => r.Checked).Text}" : form.GetType().Name;
+        var letters = shown.Select(c => (Control: c, Letter: Letter(c))).Where(x => x.Letter is not null).ToList();
+        foreach (var clash in letters.GroupBy(x => x.Letter).Where(g => g.Count() > 1))
+            Check(false, $"{where}: Alt+{clash.Key} is used by {string.Join(" and ", clash.Select(x => $"\"{x.Control.Text}\""))}");
+        foreach (var control in shown)
+        {
+            var needs = control switch
+            {
+                RadioButton => false, // the sections of Options: arrows and Ctrl+Tab
+                ButtonBase b => b.Text is not ("OK" or "Cancel" or "Close"),
+                Label { UseMnemonic: true } label => NextStop(form, label) is TextBoxBase or ComboBox or NumericUpDown,
+                _ => false,
+            };
+            Check(!needs || Letter(control) is not null, $"{where}: \"{control.Text}\" has no letter");
+        }
+        if (form != main) form.Close();
+    }
+    return Task.CompletedTask;
+}, SampleList());
+
+static Task Notices()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    var server = new RangeServer(body) { DelayFor = _ => 5, Accepts = head => !head.Contains("/gone", StringComparison.Ordinal) };
+    return OnUi(async (shell, queue, _) =>
+    {
+        var said = new List<string>();
+        var noticed = new List<string>();
+        var (heard, shown, quiet) = (Announcer.Heard, Shell.Noticed, Digest.QuietMs);
+        Announcer.Heard = (text, _) => said.Add(text);
+        Shell.Noticed = (title, text) => noticed.Add($"{title}: {text}");
+        Digest.QuietMs = 1500;
+        try
+        {
+            queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: "one.bin"));
+            queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: "two.bin"));
+            queue.Add(new AddRequest(server.BaseUrl + "/gone", FileName: "gone.bin"));
+            await WaitUntil(() => queue.Items.All(i => i.Status is DownloadStatus.Completed or DownloadStatus.Error), "the downloads to end", seconds: 30);
+            await WaitUntil(() => noticed.Count >= 2, "the notices", seconds: 10);
+            await Task.Delay(Digest.QuietMs + 500); // nothing more may follow
+            Check(noticed.Count == 2, $"{noticed.Count} notices: {string.Join(" / ", noticed)}");
+            Check(noticed.Contains("2 downloads complete: one.bin, two.bin") || noticed.Contains("2 downloads complete: two.bin, one.bin"), string.Join(" / ", noticed));
+            Check(noticed.Any(n => n.StartsWith("Download failed: gone.bin. ", StringComparison.Ordinal) && n.Contains("403")), string.Join(" / ", noticed));
+            Check(said.Count == 0, $"said while no window was active: {string.Join(" / ", said)}"); // and never a percentage
+        }
+        finally
+        {
+            (Announcer.Heard, Shell.Noticed, Digest.QuietMs) = (heard, shown, quiet);
+            server.Dispose();
+        }
+    });
+}
+
+static Task UpdateBarSaysOnce() => OnUi((shell, _, _) =>
+{
+    var said = new List<string>();
+    var heard = Announcer.Heard;
+    Announcer.Heard = (text, _) => said.Add(text);
+    try
+    {
+        var main = shell.MainWindow;
+        main.ShowUpdate(new UpdateCheck(UpdateState.Available, new UpdateManifest { Version = "1.6.0" }), portable: false);
+        Check(said.Count == 1 && said[0].StartsWith("Version 1.6.0 is available.", StringComparison.Ordinal) && said[0].EndsWith("Press F6 to move to the update bar.", StringComparison.Ordinal),
+            string.Join(" / ", said));
+        main.ShowUpdateProgress("Downloading the update… 41%");
+        main.ShowUpdateProgress("Downloading the update… 42%");
+        Check(said.Count == 2 && said[1] == "Downloading the update…", string.Join(" / ", said)); // once, and never the number
+        main.ShowUpdateError("The update couldn't be installed: the disk is full.");
+        main.ShowUpdateError("The update couldn't be installed: the disk is full.");
+        Check(said.Count == 3 && said[2] == "The update couldn't be installed: the disk is full.", string.Join(" / ", said));
+    }
+    finally
+    {
+        Announcer.Heard = heard;
+    }
+    return Task.CompletedTask;
+});
+
+static Task LinkCheckSaidOnce()
+{
+    var server = new RangeServer(RandomNumberGenerator.GetBytes(MB));
+    return OnUi(async (shell, _, _) =>
+    {
+        var said = new List<string>();
+        var (heard, free) = (Announcer.Heard, DiskSpace.FreeOverride);
+        Announcer.Heard = (text, _) => said.Add(text);
+        DiskSpace.FreeOverride = _ => 120L * 1024 * MB; // so the line gains its free-space part, as it does on a real drive
+        try
+        {
+            var form = new AddDownloadForm(shell.Settings, new AddRequest(server.BaseUrl + "/file"), shell.AppIcon);
+            ShowOffScreen(form); // Shown isn't raised this way, so the test starts the check itself
+            await form.CheckLinkAsync();
+            await WaitUntil(() => said.Count > 0, "the result of the link check", seconds: 5);
+            Check(!form.InvokeRequired, "the test continued off the window's thread");
+            await Task.Delay(1000); // nothing more may follow
+            Check(said.Count == 1 && said[0].Contains("resume supported", StringComparison.Ordinal) && said[0].Contains(" free on ", StringComparison.Ordinal),
+                $"{said.Count} sentences: {string.Join(" / ", said)}");
+            form.Close();
+        }
+        finally
+        {
+            (Announcer.Heard, DiskSpace.FreeOverride) = (heard, free);
+            server.Dispose();
+        }
+    });
+}
+
+/// <summary>WCAG contrast ratio of two colours, 1 to 21.</summary>
+static double Contrast(Color a, Color b)
+{
+    static double Light(Color c)
+    {
+        static double Linear(int v) => v / 255.0 <= 0.04045 ? v / 255.0 / 12.92 : Math.Pow((v / 255.0 + 0.055) / 1.055, 2.4);
+        return 0.2126 * Linear(c.R) + 0.7152 * Linear(c.G) + 0.0722 * Linear(c.B);
+    }
+    var (x, y) = (Light(a), Light(b));
+    return (Math.Max(x, y) + 0.05) / (Math.Min(x, y) + 0.05);
+}
+
+static Task ThemeContrast()
+{
+    var problems = new List<string>();
+    try
+    {
+        foreach (var dark in new[] { false, true })
+        {
+            Theme.Use(dark);
+            Color[] backs = [Theme.Window, Theme.Sidebar, Theme.Chrome, Theme.RowHover, Theme.RowSelected, Theme.Selected, Theme.Input];
+            string[] backNames = ["window", "sidebar", "toolbar", "hovered row", "selected row", "selected row without focus", "text field"];
+            (string Name, Color Color, double Needed)[] inks =
+            [
+                ("text", Theme.Text, 4.5), ("muted text", Theme.Muted, 4.5), ("green text", Theme.SuccessText, 4.5), ("yellow text", Theme.WarningText, 4.5),
+                ("red text", Theme.DangerText, 4.5), ("focus outline", Theme.Accent, 3), ("icon", Theme.Icon, 3),
+            ];
+            for (var i = 0; i < backs.Length; i++)
+                foreach (var (name, color, needed) in inks)
+                {
+                    // Selected rows draw their details in the text colour.
+                    if (name == "muted text" && backNames[i].StartsWith("selected", StringComparison.Ordinal)) continue;
+                    var ratio = Contrast(color, backs[i]);
+                    if (ratio < needed) problems.Add($"{(dark ? "dark" : "light")}: {name} on {backNames[i]} is {ratio:0.00}, needs {needed}");
+                }
+            // The marker of a selection while the list doesn't have the keyboard: the grey tint alone is too faint.
+            if (Contrast(Theme.Muted, Theme.Selected) < 3) problems.Add($"{(dark ? "dark" : "light")}: the marker of a selection without focus is {Contrast(Theme.Muted, Theme.Selected):0.00}, needs 3");
+            if (Contrast(Theme.InputEdge, Theme.Input) < 3) problems.Add($"{(dark ? "dark" : "light")}: the edge of a text field is {Contrast(Theme.InputEdge, Theme.Input):0.00}, needs 3");
+            // A menu or toolbar item reached by the keyboard gets an accent edge on its highlight.
+            if (Contrast(Theme.Accent, Theme.Hover) < 3) problems.Add($"{(dark ? "dark" : "light")}: the keyboard edge of a menu item is {Contrast(Theme.Accent, Theme.Hover):0.00}, needs 3");
+        }
+    }
+    finally
+    {
+        Theme.Use(false);
+    }
+    Check(problems.Count == 0, string.Join("; ", problems));
+    return Task.CompletedTask;
+}
+
+static Task ContrastTheme()
+{
+    Theme.HighContrastOverride = true;
+    try
+    {
+        Theme.Use(dark: true);
+        Check(Theme.HighContrast && !Theme.IsDark, "a contrast theme wins over the dark theme");
+        var colours = typeof(Theme).GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static).Where(p => p.PropertyType == typeof(Color));
+        foreach (var property in colours)
+            Check(((Color)property.GetValue(null)!).IsSystemColor, $"Theme.{property.Name} is not one of the system's colours");
+        foreach (var status in Enum.GetValues<DownloadStatus>())
+            Check(Theme.ForStatus(status).IsSystemColor && Theme.TextForStatus(status).IsSystemColor, $"{status} has its own colour");
+        Check(Theme.OnSelection(Theme.Text) == SystemColors.HighlightText && Theme.Selected == SystemColors.Highlight, "selection colours");
+        Check(Theme.TrackOn(SystemColors.Highlight) == SystemColors.Highlight, "the track of a bar on a selected row");
+        Check(Glyphs.Accent.IsSystemColor, "icons keep the brand colour");
+    }
+    finally
+    {
+        Theme.HighContrastOverride = null;
+        Theme.Use(false);
+    }
+    Check(!Theme.HighContrast && !Theme.Window.IsSystemColor, "the override was left on");
+    return Task.CompletedTask;
+}
+
+/// <summary>
+/// Every colour of the windows comes from Theme (which has a system colour for each, for contrast themes). Drawing code
+/// with a colour of its own would stay that colour in a contrast theme. Glyphs.cs draws the logo, which keeps its blue.
+/// </summary>
+static Task NoColourOutsideThePalette()
+{
+    var folder = new DirectoryInfo(AppContext.BaseDirectory);
+    while (folder is not null && !Directory.Exists(Path.Combine(folder.FullName, "windows", "DSM", "Ui"))) folder = folder.Parent;
+    Check(folder is not null, "the repository's windows/DSM/Ui folder was not found above " + AppContext.BaseDirectory);
+    var banned = new Regex(@"Color\.FromArgb\(|Color\.White\b|Color\.Black\b|\bBrushes\.|\bPens\.|SystemColors\.");
+    var found = new List<string>();
+    foreach (var file in Directory.GetFiles(Path.Combine(folder!.FullName, "windows", "DSM", "Ui"), "*.cs"))
+    {
+        if (Path.GetFileName(file) is "Theme.cs" or "Glyphs.cs") continue;
+        var lines = File.ReadAllLines(file);
+        for (var i = 0; i < lines.Length; i++)
+            if (banned.IsMatch(lines[i])) found.Add($"{Path.GetFileName(file)}:{i + 1}");
+    }
+    Check(found.Count == 0, "colours outside Theme.cs: " + string.Join(", ", found));
+    return Task.CompletedTask;
+}
+
+static Task ContrastSwitchRebuilds() => OnUi(async (shell, queue, _) =>
+{
+    var old = shell.MainWindow;
+    Theme.HighContrastOverride = true;
+    try
+    {
+        Theme.Use(false);
+        shell.RebuildWindows(); // what a switch of Windows' contrast theme leads to
+        var main = shell.MainWindow;
+        Check(main != old && old.IsDisposed, "the main window was not built again");
+        ShowOffScreen(main);
+        await Task.Delay(700); // the window fills its list from a 500 ms timer
+        var list = Only<ListView>(main);
+        Check(list.Items.Count == 4 && list.BackColor == SystemColors.Window, $"{list.Items.Count} rows, back {list.BackColor}");
+
+        // The old window let go of the queue: only the new one hears about changes.
+        foreach (var name in new[] { "ItemAdded", "ItemRemoved", "ItemChanged" })
+        {
+            var handlers = (Delegate?)typeof(DownloadQueue).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(queue);
+            Check(handlers?.GetInvocationList().All(h => h.Target != old) != false, $"the old window still listens to {name}");
+        }
+        await queue.RemoveAsync(queue.Find("a4")!, deleteFile: false);
+        await Task.Delay(700);
+        Check(list.Items.Count == 3, $"{list.Items.Count} rows after a removal");
+    }
+    finally
+    {
+        Theme.HighContrastOverride = null;
+        Theme.Use(false);
+    }
+}, SampleList());
+
+/// <summary>
+/// Windows' Text size reaches the app as a larger default font; sizes that hold text follow it. The default font can't be
+/// changed inside this process (it is fixed once a window exists), so this pins the 100 % case and the arithmetic; the
+/// debug capture with DSM_CAPTURE_TEXT=150 shows the rest.
+/// </summary>
+static Task TextSizes()
+{
+    Check(Math.Abs(UiKit.TextScale - Control.DefaultFont.SizeInPoints / 9f) < 0.001f, $"text scale {UiKit.TextScale}");
+    using var control = new Control();
+    if (UiKit.TextScale == 1f)
+    {
+        Check(control.Em(100) == control.LogicalToDeviceUnits(100), $"Em(100) is {control.Em(100)} at the default text size");
+        Check(UiKit.Em(100) == control.LogicalToDeviceUnits(100), $"UiKit.Em(100) is {UiKit.Em(100)} at the default text size");
+    }
+    else
+    {
+        Check(control.Em(100) > control.LogicalToDeviceUnits(100), "a larger text size doesn't widen what holds text");
+    }
+    return Task.CompletedTask;
+}
+
+static Task DpiModeSetting() => WithTemp(dir =>
+{
+    // The mode itself is per process and can't be tried here; the setting that picks it can.
+    Check(new AppSettings().StartDpiMode == HighDpiMode.SystemAware, "the default must stay SystemAware");
+    var file = Path.Combine(dir, "settings.json");
+    File.WriteAllText(file, """{ "dpiMode": "PerMonitorV2", "theme": "Light" }""");
+    var read = Json.Read<AppSettings>(file)!;
+    Check(read.DpiMode == "PerMonitorV2" && read.StartDpiMode == HighDpiMode.PerMonitorV2, $"read '{read.DpiMode}'");
+    Json.WriteAtomic(file, read);
+    Check(File.ReadAllText(file).Contains("\"dpiMode\": \"PerMonitorV2\"", StringComparison.Ordinal), "dpiMode is not written back as it was");
+    Check(!File.ReadAllText(file).Contains("startDpiMode", StringComparison.OrdinalIgnoreCase), "a worked-out value was saved as a setting");
+    foreach (var odd in new[] { "", "PerMonitor", "Unaware", "nonsense" })
+        Check(new AppSettings { DpiMode = odd }.StartDpiMode == HighDpiMode.SystemAware, $"'{odd}' must mean SystemAware");
+    return Task.CompletedTask;
+});

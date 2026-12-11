@@ -1,6 +1,13 @@
+using System.Runtime.InteropServices;
+using System.Windows.Forms.Automation;
+
 namespace Dsm.Setup;
 
 /// <summary>Install or uninstall wizard: step list on the left, one page on the right, buttons below.</summary>
+/// <remarks>
+/// Every layout panel gets a blank accessible name: without one, Windows Forms names a panel after the label before it,
+/// and a screen reader would say that text again whenever focus moves into the panel.
+/// </remarks>
 internal sealed partial class SetupForm : Form
 {
     private readonly SetupOptions _options;
@@ -10,6 +17,7 @@ internal sealed partial class SetupForm : Form
     private readonly List<(PictureBox Marker, Label Name)> _stepRows = [];
     private readonly FlowLayoutPanel _page = new()
     {
+        AccessibleName = "",
         Dock = DockStyle.Fill,
         FlowDirection = FlowDirection.TopDown,
         WrapContents = false,
@@ -22,7 +30,7 @@ internal sealed partial class SetupForm : Form
     private readonly FlatButton _cancel;
     private readonly TextBox _folder = new() { AccessibleName = "Install to" };
     private readonly Field _folderField;
-    private readonly FlowLayoutPanel _folderRow = new() { AutoSize = true, WrapContents = false, Margin = Look.Px(0, 0, 0, 8) };
+    private readonly FlowLayoutPanel _folderRow = new() { AccessibleName = "", AutoSize = true, WrapContents = false, Margin = Look.Px(0, 0, 0, 8) };
     private readonly Label _folderError = Look.Paragraph("", Look.Danger);
     private readonly CheckBox _desktop = Check("Create a &desktop shortcut", true);
     private readonly CheckBox _launch = Check("&Start Download Speed Manager now", true);
@@ -50,6 +58,9 @@ internal sealed partial class SetupForm : Form
         BackColor = Look.Window;
         ForeColor = Look.Text;
         ClientSize = Look.Px(720, 440);
+        // With a large Windows Text size the whole window grows (Look.Px), but never past the screen it opens on
+        // (the one under the mouse, as CenterScreen picks); the page scrolls if it must.
+        MaximumSize = Screen.FromPoint(Cursor.Position).WorkingArea.Size;
 
         // Folder box and Browse button: one row, the same height, as wide as the text column.
         var browse = Look.Button("B&rowse…", Look.NeutralFill, (_, _) => Browse());
@@ -75,6 +86,7 @@ internal sealed partial class SetupForm : Form
         _cancel.TabIndex = 2;
         var footer = new FlowLayoutPanel
         {
+            AccessibleName = "",
             Dock = DockStyle.Bottom,
             FlowDirection = FlowDirection.RightToLeft,
             WrapContents = false,
@@ -113,6 +125,7 @@ internal sealed partial class SetupForm : Form
     {
         var sidebar = new FlowLayoutPanel
         {
+            AccessibleName = "",
             Dock = DockStyle.Left,
             Width = Look.Px(210),
             FlowDirection = FlowDirection.TopDown,
@@ -139,10 +152,10 @@ internal sealed partial class SetupForm : Form
             Font = Look.BrandFont,
             Margin = Padding.Empty,
         });
-        sidebar.Controls.Add(new Label { Text = "Version " + Installer.Version, AutoSize = true, ForeColor = Look.Muted, Margin = Look.Px(0, 2, 0, 24) });
+        sidebar.Controls.Add(new Label { Text = "Version " + Installer.Version, AutoSize = true, UseMnemonic = false, ForeColor = Look.Muted, Margin = Look.Px(0, 2, 0, 24) });
 
         // One row per step; the marker and the name are centred on the row.
-        var steps = new TableLayoutPanel { AutoSize = true, ColumnCount = 2, BackColor = Look.Sidebar, Margin = Padding.Empty };
+        var steps = new TableLayoutPanel { AccessibleName = "", AutoSize = true, ColumnCount = 2, BackColor = Look.Sidebar, Margin = Padding.Empty };
         steps.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         steps.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var marker = Look.Px(16);
@@ -159,7 +172,10 @@ internal sealed partial class SetupForm : Form
         return sidebar;
     }
 
-    /// <summary>Finished steps get a green check, the current one a blue ring (a red cross if it failed), the rest a grey ring.</summary>
+    /// <summary>
+    /// Finished steps get a green check, the current one a blue ring (a red cross if it failed), the rest a grey ring.
+    /// Each name is read as one phrase, "Step 2 of 4: Options, current step", so the list makes sense one item at a time.
+    /// </summary>
     private void RenderSteps()
     {
         var last = _steps.Length - 1;
@@ -173,7 +189,9 @@ internal sealed partial class SetupForm : Form
             marker.Image = failed ? Look.StatusIcon(Tone.Danger, size)
                 : done ? Look.StatusIcon(Tone.Success, size)
                 : Look.Ring(size, i == _step ? Look.Accent : Look.Muted, current: i == _step);
-            marker.AccessibleName = failed ? "Failed" : done ? "Done" : i == _step ? "Current step" : "Not started";
+            var state = failed ? "failed" : done ? "done" : i == _step ? "current step" : "not started";
+            label.AccessibleName = $"Step {i + 1} of {_steps.Length}: {_steps[i]}, {state}";
+            marker.AccessibleName = char.ToUpperInvariant(state[0]) + state[1..]; // every picture keeps a name
             old?.Dispose();
             label.ForeColor = i <= _step ? Look.Text : Look.Muted;
             label.Font = i == _step ? Look.StrongFont : Font;
@@ -192,6 +210,31 @@ internal sealed partial class SetupForm : Form
         UpdateButtons();
         // Enter and Space act on the page's main button, never on Cancel or on a control that has just gone.
         if (_next.Enabled) ActiveControl = _next;
+        AnnouncePage();
+    }
+
+    /// <summary>
+    /// Says the new page through the screen reader (a UI Automation notification): focus lands on the main button,
+    /// which on its own says nothing about the page. "Step 4 of 4: Setup couldn't finish. The process cannot access…"
+    /// Not while the window is still being built; it says its title when it appears.
+    /// </summary>
+    private void AnnouncePage()
+    {
+        if (!Visible || !IsHandleCreated) return;
+        var heading = _page.Controls.OfType<Label>().FirstOrDefault()?.Text ?? "";
+        var notes = string.Join(" ", _page.Controls.OfType<Notice>().Select(n => n.Message));
+        var text = $"Step {_step + 1} of {_steps.Length}: {heading}";
+        // "Remove Download Speed Manager?" and "Installing…" already end in a stop of their own.
+        if (notes.Length > 0) text += (heading.Length > 0 && char.IsPunctuation(heading[^1]) ? " " : ". ") + notes;
+        try
+        {
+            AccessibilityObject.RaiseAutomationNotification(
+                AutomationNotificationKind.Other, AutomationNotificationProcessing.ImportantMostRecent, text);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException or NotSupportedException)
+        {
+            // No UI Automation on this system, or the window is going away: the page is simply not announced.
+        }
     }
 
     private void Add(Control control)
@@ -354,9 +397,13 @@ internal sealed partial class SetupForm : Form
         return ok;
     }
 
-    /// <summary>The message under the folder box; null hides it (as soon as the folder is edited).</summary>
+    /// <summary>
+    /// The message under the folder box; null hides it (as soon as the folder is edited). It is also the box's
+    /// description, so a screen reader says it with the box when focus moves there.
+    /// </summary>
     private void ShowFolderError(string? message)
     {
+        _folder.AccessibleDescription = message;
         _folderError.Text = message ?? "";
         _folderError.Visible = message is not null;
         _folderField.Invalid = message is not null;

@@ -9,31 +9,34 @@
 <body>
   <header>
     <img src="icons/icon32.png" width="24" height="24" alt="">
-    <strong>Download Speed Manager</strong>
+    <h1>Download Speed Manager</h1>
   </header>
 
-  <p id="status" class="pill" role="status">Checking…</p>
-  <p id="hint" class="muted hint" hidden></p>
+  <main>
+    <p id="status" class="pill" role="status">Checking…</p>
+    <p id="announce" class="sr-only" role="status"></p>
+    <p id="hint" class="muted hint" hidden></p>
 
-  <div id="update" class="update" hidden>
-    <div class="update-text">
-      <strong id="update-title"></strong>
-      <span id="update-detail" class="muted"></span>
-      <a href="#" id="update-notes">What's new</a>
+    <div id="update" class="update" hidden>
+      <div class="update-text">
+        <strong id="update-title"></strong>
+        <span id="update-detail" class="muted"></span>
+        <a href="#" id="update-notes">What's new</a>
+      </div>
+      <button id="update-install" class="go">Update</button>
     </div>
-    <button id="update-install" class="go">Update</button>
-  </div>
 
-  <section>
-    <label class="switch"><span>Catch downloads from the browser</span><input type="checkbox" role="switch" id="enabled"></label>
-    <label class="switch"><span>Show “Download video” on videos</span><input type="checkbox" role="switch" id="videoButton"></label>
-  </section>
+    <section>
+      <label class="switch"><span>Catch downloads from the browser</span><input type="checkbox" role="switch" id="enabled"></label>
+      <label class="switch"><span>Show “Download video” on videos</span><input type="checkbox" role="switch" id="videoButton"></label>
+    </section>
 
-  <section>
-    <h2>Video and audio on this page</h2>
-    <ul id="media" class="media"></ul>
-    <button id="links" class="wide">Download links from this page…</button>
-  </section>
+    <section>
+      <h2>Video and audio on this page</h2>
+      <ul id="media" class="media"></ul>
+      <button id="links" class="wide">Download links from this page…</button>
+    </section>
+  </main>
 
   <footer class="muted">
     Hold <kbd>Alt</kbd> while clicking a link to let the browser download it.

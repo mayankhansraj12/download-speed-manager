@@ -569,6 +569,10 @@ public sealed partial class DownloadItem
                     seg.Recycled = false;
                     Received = 0;
                 }
+                // One connection writes the file from its first byte to its last, in order: it is hashed on the way.
+                var kinds = Wanted();
+                using var hashing = new Disposer<System.Security.Cryptography.IncrementalHash>(
+                    [.. kinds.Select(k => System.Security.Cryptography.IncrementalHash.CreateHash(Checksums.Hash(k)))]);
                 try
                 {
                     RandomAccess.SetLength(file, 0);
@@ -592,6 +596,7 @@ public sealed partial class DownloadItem
                                 await RandomAccess.WriteAsync(file, buffer.AsMemory(0, read), seg.Received, CancellationToken.None);
                             }
                             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw DiskSpace.WriteFailed(ex, Folder); }
+                            foreach (var hasher in hashing.Items) hasher.AppendData(buffer, 0, read);
                             lock (_sync)
                             {
                                 seg.Received += read;
@@ -605,6 +610,8 @@ public sealed partial class DownloadItem
                     if (Size is long size && Received < size)
                         throw new DownloadError("Connection closed before the file finished", retryable: true);
                     Size = Received;
+                    _inline = kinds.Zip(hashing.Items, (k, h) => (k, Hex: Convert.ToHexString(h.GetHashAndReset()).ToLowerInvariant()))
+                        .ToDictionary(p => p.k, p => p.Hex);
                     return;
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -724,5 +731,16 @@ public sealed partial class DownloadItem
             FileName = Candidates(FileName!).First(c => !File.Exists(Path.Combine(Folder, c)));
         File.Move(part, TargetPath!);
         TryDelete(meta);
+    }
+
+    /// <summary>Disposes each of its items.</summary>
+    private sealed class Disposer<T>(T[] items) : IDisposable where T : IDisposable
+    {
+        public T[] Items => items;
+
+        public void Dispose()
+        {
+            foreach (var item in items) item.Dispose();
+        }
     }
 }

@@ -189,6 +189,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the checksum is compared before Windows checks the file", VerifyThenMark),
     ("a download made in two runs is checked as it is on disk", VerifyResumed),
     ("a finished file is hashed and checked when asked", VerifyLater),
+    ("one connection hashes the file as it writes it", VerifySingleConnection),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -5886,6 +5887,35 @@ static async Task VerifyLater()
         var paused = New(server.BaseUrl + "/file", dir, 4);
         Check(await paused.CheckNowAsync() == VerifyState.None && !paused.Verifying, "a download that hasn't finished has nothing to check");
     });
+}
+
+static async Task VerifySingleConnection()
+{
+    var body = RandomNumberGenerator.GetBytes(3 * MB);
+    using var server = new RangeServer(body);
+    var passes = 0;
+    FileHasher.AfterBlock = (_, _) => Interlocked.Increment(ref passes);
+    try
+    {
+        await WithTemp(async dir =>
+        {
+            var d = Expecting(server.BaseUrl + "/norange", dir, 8, Sha(body));
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed && !d.Resumable, $"{d.Status}: {d.Error}");
+            Check(d.Verify == VerifyState.Verified && d.Sha256 == Sha(body), $"{d.Verify}");
+            Check(passes == 0, "one connection writes the file in order: it is hashed on the way, and not read again");
+            Check(d.HashIsCurrent(), "the hash belongs to the finished file");
+
+            var md5 = Expecting(server.BaseUrl + "/norange", dir, 8, new string('0', 32));
+            await md5.StartAsync();
+            Check(md5.Verify == VerifyState.Mismatch && md5.Sha256 == Sha(body) && passes == 0, $"another kind, wrong: {md5.Verify}");
+
+            var plain = New(server.BaseUrl + "/norange", dir, 8);
+            await plain.StartAsync();
+            Check(plain.Verify == VerifyState.None && plain.Sha256 == Sha(body) && passes == 0, "nothing expected: the SHA-256 is there all the same");
+        });
+    }
+    finally { FileHasher.AfterBlock = null; }
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

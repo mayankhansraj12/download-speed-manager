@@ -190,16 +190,24 @@ public static class Segments
         return [.. segments.Select((s, i) => s.Received == 0 ? s : s with { Received = Math.Max(0, (ends[i] - 1) / Unit * Unit - s.Start) })];
     }
 
+    /// <summary>A range without a byte in it: a connection that had received nothing handed over all of it (<see cref="SplitForHelper"/>).
+    /// It says nothing about the file. 1.9.1 saved such ranges.</summary>
+    private static bool IsEmpty(SegmentState s) => s.End == s.Start - 1 && s.Received == 0;
+
+    /// <summary>The ranges that have a length: what is saved and shown.</summary>
+    public static List<SegmentState> WithoutEmpty(IEnumerable<SegmentState> segments) => [.. segments.Where(s => !IsEmpty(s))];
+
     public static long ReceivedBytes(IEnumerable<Segment> segments) =>
         segments.Sum(s => Math.Min(s.Received, s.Length));
 
-    /// <summary>Segments loaded from a resume file must tile [0, size) exactly.</summary>
+    /// <summary>Segments loaded from a resume file must tile [0, size) exactly. Empty ranges between them don't matter.</summary>
     public static bool AreValid(IReadOnlyList<SegmentState>? segments, long size)
     {
         if (segments is null || segments.Count == 0) return false;
         long expected = 0;
         foreach (var s in segments.OrderBy(s => s.Start))
         {
+            if (IsEmpty(s) && s.Start >= 0 && s.Start <= size) continue; // its place in the order is a matter of chance: it starts where the next one does
             var length = s.End - s.Start + 1;
             if (s.Start != expected || s.End < s.Start || s.Received < 0 || s.Received > length) return false;
             expected = s.End + 1;

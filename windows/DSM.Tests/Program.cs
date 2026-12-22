@@ -254,6 +254,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("settings that can be read again replace the defaults everywhere", SettingsReadLater),
     ("damaged settings are kept under another name, and the app says so", SettingsDamaged),
     ("the list, settings and progress that 1.9.1 wrote still load and resume", FilesOfOldVersion),
+    ("a silent connection whose whole range another one took over costs no progress", SilentConnectionHandedOver),
+    ("progress with empty ranges, as 1.9.1 could save it, is continued", EmptyRangesOfOldVersion),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -8024,6 +8026,75 @@ static async Task FilesOfOldVersion()
         Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
         Check(server.BytesServed < MB + 512 * KB, $"{server.BytesServed} bytes were downloaded for the missing 1 MB");
         await queue.ShutdownAsync();
+    });
+}
+
+static async Task SilentConnectionHandedOver()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    foreach (var quiet in new long[] { 0, 2 * MB, 6 * MB }) // the first, a middle and the last of four ranges
+    {
+        var asked = 0;
+        using var server = new RangeServer(body)
+        {
+            // The connection for this range gets headers and no byte. The one that takes the range over is slow, so the pause comes before its end.
+            FaultFor = r => !r.Probe && r.Start == quiet && Interlocked.Increment(ref asked) == 1 ? RangeServer.Fault.HeadersOnly : RangeServer.Fault.None,
+            DelayBy = r => r.Start / (2 * MB) == quiet / (2 * MB) ? 150 : 40,
+        };
+        await WithTemp(async dir =>
+        {
+            var d = New(server.BaseUrl + "/file", dir, 4);
+            var run = d.StartAsync();
+            await WaitUntil(() => Volatile.Read(ref asked) >= 2, "another connection to take the whole range over");
+            var before = d.Received;
+            await WaitUntil(() => d.Received > before + 128 * KB, "some bytes of it");
+            Check(d.SnapshotSegments().All(s => s.End >= s.Start), "the map shows a range without a byte in it");
+            await d.PauseAsync();
+            await run;
+            Check(d.Status == DownloadStatus.Paused, $"{d.Status}: {d.Error}");
+            var saved = Json.TryRead<ResumeState>(d.TargetPath + ".part.dsm").Value!.Segments;
+            Check(saved.All(s => s.End >= s.Start) && saved.Sum(s => s.Received) == d.Received, $"range at {quiet}: saved as {string.Join(" ", saved)}");
+            var (had, sent) = (d.Received, server.BytesServed);
+            var resumed = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName);
+            await resumed.StartAsync();
+            Check(resumed.Status == DownloadStatus.Completed, $"range at {quiet}: {resumed.Status}, {resumed.Error}");
+            Check(Same(body, resumed.TargetPath!), "content differs");
+            Check(server.BytesServed - sent < body.Length - had + 2 * MB, $"{had} bytes were on disk, yet {server.BytesServed - sent} were downloaded");
+        });
+    }
+}
+
+static async Task EmptyRangesOfOldVersion()
+{
+    // 1.9.1 wrote the ranges that a silent connection had handed over whole: no length, nothing received.
+    SegmentState Empty(long at) => new(at, at - 1, 0);
+    List<SegmentState> plain = [new(0, 99, 99), new(100, 199, 100), new(200, 299, 0)];
+    List<SegmentState> odd = [Empty(0), Empty(0), plain[0], Empty(100), plain[1], plain[2], Empty(200), Empty(300)];
+    Check(Segments.AreValid(odd, 300), "ranges without a byte say nothing wrong");
+    Check(Segments.WithoutEmpty(odd).SequenceEqual(plain), "without them: " + string.Join(" ", Segments.WithoutEmpty(odd)));
+    Check(!Segments.AreValid([Empty(0)], 300) && !Segments.AreValid([Empty(0), Empty(300)], 300), "nothing but empty ranges");
+    Check(!Segments.AreValid([new(0, 99, 0), Empty(100), new(150, 299, 0)], 300), "a gap behind an empty range");
+    Check(!Segments.AreValid([new(0, 199, 0), Empty(100), new(100, 299, 0)], 300), "an overlap beside an empty range");
+    Check(!Segments.AreValid([new(0, 299, 0), new(100, 98, 0)], 300) && !Segments.AreValid([new(0, 299, 0), new(100, 99, 1)], 300)
+        && !Segments.AreValid([new(0, 299, 0), Empty(301)], 300) && !Segments.AreValid([Empty(-1), new(0, 299, 0)], 300), "ranges that no version wrote");
+    Check(Segments.SamplePlan(odd, 8, 16, _ => 0).SequenceEqual(Segments.SamplePlan(plain, 8, 16, _ => 0)), "the bytes compared with another address");
+    Check(Segments.OnlyWritten(odd, [(0, 300)], (_, _) => true).SequenceEqual(odd), "no hole");
+
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    await WithTemp(async dir =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        var sidecar = d.TargetPath + ".part.dsm";
+        var state = Json.TryRead<ResumeState>(sidecar).Value!;
+        state.Segments = [Empty(0), .. state.Segments.SelectMany(s => new[] { s, Empty(s.End + 1) })];
+        File.WriteAllText(sidecar, JsonSerializer.Serialize(state, Json.Options));
+        var (had, sent) = (d.Received, server.BytesServed);
+        var resumed = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName);
+        await resumed.StartAsync();
+        Check(resumed.Status == DownloadStatus.Completed, $"{resumed.Status}: {resumed.Error}");
+        Check(Same(body, resumed.TargetPath!), "content differs");
+        Check(server.BytesServed - sent < body.Length - had + 2 * MB, $"{had} bytes were on disk, yet {server.BytesServed - sent} were downloaded");
     });
 }
 

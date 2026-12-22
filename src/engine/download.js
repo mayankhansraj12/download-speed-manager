@@ -1,7 +1,7 @@
 // One download: probe, segmented (or single-stream) transfer, pause/resume, crash-safe progress.
 import { EventEmitter, setMaxListeners } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, rename, stat, writeFile } from "node:fs/promises";
 import * as fsp from "node:fs/promises"; // a namespace import: a Node without statfs must still load this module
 import { join } from "node:path";
 import { formatBytes } from "../../public/format.js";
@@ -10,6 +10,7 @@ import {
   nameRisk, probe, request, sameValidators, sanitizeFileName,
 } from "./http-client.js";
 import { Throttle, sleep } from "./throttle.js";
+import { isInUse, isMissing, readJson, removeFile, withTries } from "./files.js";
 import { digestOf, fileStamp, fromHeaders, fromSaved, hashFile } from "./checksum.js";
 import {
   insertSegment, isDone, planSegments, receivedBytes, serializeSegments, splitForHelper, validSegments,
@@ -38,6 +39,7 @@ const TUNING = {
   rebindRetries: 2, // extra tries of one check request after a hiccup, a 429 or a 503
   rebindRetryMs: 500, // pause before such a try
   rebindTimeoutMs: 20_000, // one check request may be silent this long
+  fileTryMs: 2000, // a progress file that can't be read or removed is tried again this long
 };
 export const FILE_CHANGED =
   "The file on the server changed while it was downloading. Refresh the address if the link expired, or restart the download from the beginning.";
@@ -47,6 +49,8 @@ export const NO_RESUME =
   "The server no longer lets the download continue where it stopped. Refresh the address if the link expired, or restart the download from the beginning.";
 export const WEB_PAGE_INSTEAD =
   "The server answered with a web page instead of the file. The link may have expired, or the network needs a sign-in. The part already downloaded was kept.";
+export const PROGRESS_DAMAGED =
+  "This download's progress file is damaged, so the download can't continue where it stopped. Restart it from the beginning.";
 const MIN_HELPER_SPEED = 32 * 1024;
 const FRUITLESS_WAITS = 3; // waits in a row after which nothing was written: the server answers, but the transfer can't work
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
@@ -56,7 +60,7 @@ const allocatedBytes = (path, fallback) =>
   stat(path).then((s) => (Number.isFinite(s.blocks) ? s.blocks * 512 : fallback), () => fallback);
 const fail = (message, retryable) => Object.assign(new Error(message), { retryable });
 const SECRET_HEADERS = ["cookie", "authorization"];
-/** The rule Resume uses (#loadSegments), plus "ranges are still supported". */
+/** The one rule for "this reply can continue that progress": Resume, a wait and a fresh redirect target use it. */
 const continues = (expect, info) =>
   info.resumable && info.size === expect.size && sameValidators(expect.etag, expect.lastModified, info.etag, info.lastModified);
 /** A name a web page is saved under: .htm, .html, .xhtml, .php, .asp, .aspx, or none. */
@@ -66,6 +70,18 @@ const span = (ms) =>
   ms >= 3_600_000 && ms % 3_600_000 === 0 ? `${ms / 3_600_000} hours` : ms >= 60_000 ? `${Math.floor(ms / 60_000)} minutes` : "the time allowed";
 /** A reason as a sentence of its own: with a full stop. */
 const sentence = (text) => (/[.!?]$/.test(text.trim()) ? text.trim() : `${text.trim()}.`);
+/** What is said when the progress file is there but can't be read. */
+export const progressUnreadable = (err) =>
+  isInUse(err)
+    ? "Another program is using this download's progress file. Nothing was lost: resume to try again."
+    : `This download's progress file can't be read: ${sentence(describe(err))} Nothing was lost: resume to try again.`;
+const progressStuck = (err) =>
+  isInUse(err)
+    ? "The old progress file can't be removed because another program is using it. Nothing was changed: resume to try again."
+    : `The old progress file can't be removed: ${sentence(describe(err))} Nothing was changed: resume to try again.`;
+/** Whether a progress file holds what we write: a size, and ranges that cover it. */
+export const validProgress = (saved) => Number.isInteger(saved.size) && saved.size > 0 && validSegments(saved.segments, saved.size);
+const hasProgress = (saved) => !!saved && receivedBytes(saved.segments) > 0;
 const isWebPageReply = (info) => /^text\/html\b/i.test(info.contentType ?? "");
 const gaveUp = (reason, last, tuning) =>
   reason === "network"
@@ -168,7 +184,7 @@ export class Download extends EventEmitter {
   #park = null; // set while the segmented transfer runs
   #poke = null; // ends the current sleep of a wait
   #poked = false; // a nudge arrived while no wait was sleeping
-  #finishing = false; // the transfer is done: no more resume saves
+  #tracking = false; // `segments` describe the .part on disk: only then are they saved
   #inline = null; // what a single-connection transfer hashed while it wrote
   #check = null; // a check of the finished file, asked for later
   #checkStop = null;
@@ -226,6 +242,8 @@ export class Download extends EventEmitter {
   get targetPath() { return join(this.dir, this.fileName); }
   get partPath() { return `${this.targetPath}.part`; }
   get metaPath() { return `${this.targetPath}.part.dsm`; }
+  /** The last run ended because the progress file is damaged: only a restart helps. */
+  get progressDamaged() { return this.status === "error" && this.error === PROGRESS_DAMAGED; }
   get isRunning() { return this.#running !== null; }
 
   start() {
@@ -268,16 +286,23 @@ export class Download extends EventEmitter {
     this.#setStatus("cancelled");
   }
 
-  /** Delete the partial files and forget the progress. Safe to call twice. */
+  /** Delete the partial files and forget the progress. Safe to call twice; a file that can't be removed stays, with a warning. */
   async #discard() {
-    this.segments = []; // also stops later saves: there is nothing left to save
+    this.#tracking = false; // no later save: there is nothing left to save
+    this.segments = [];
     this.received = 0;
     this.speed = 0;
     this.error = null;
     await this.#saving; // a save in flight must not re-create the sidecar
     if (this.fileName) {
-      for (const path of [this.partPath, this.metaPath, `${this.metaPath}.tmp`]) await rm(path, { force: true });
+      await Promise.all([this.partPath, this.metaPath, `${this.metaPath}.tmp`].map((path) => this.#tidy(path)));
     }
+  }
+
+  /** Remove a file that is no longer needed. One that can't be removed fails nothing: no new .part starts while it is there. */
+  #tidy(path) {
+    return removeFile(path, { forMs: this.tuning.fileTryMs })
+      .catch((err) => this.emit("warning", new Error(`${path} is no longer needed but can't be removed: ${describe(err)}`)));
   }
 
   setSpeedLimit(bytesPerSecond) {
@@ -443,6 +468,7 @@ export class Download extends EventEmitter {
       resumable: this.resumable,
       error: this.error,
       linkExpired: this.linkExpired,
+      progressDamaged: this.progressDamaged,
       createdAt: this.createdAt,
       completedAt: this.completedAt,
       refreshedAt: this.refreshedAt,
@@ -462,7 +488,7 @@ export class Download extends EventEmitter {
 
   /** What the manager persists to recreate this download after a restart. */
   toRecord() {
-    const { segments, speed, eta, activeConnections, risk, waiting, verifying, verifyProgress, sha256, ...rest } = this.toJSON();
+    const { segments, speed, eta, activeConnections, risk, waiting, progressDamaged, verifying, verifyProgress, sha256, ...rest } = this.toJSON();
     return { ...rest, fileName: this.fileName, suggestedName: this.suggestedName, headers: this.headers, hashes: this.hashes, checked: this.checked };
   }
 
@@ -496,14 +522,16 @@ export class Download extends EventEmitter {
       const info = await this.#checkStep(() => probe(link.href, { headers: next, timeoutMs: this.tuning.rebindTimeoutMs }));
       idle();
       await this.#saving; // a save from the run that just ended is read whole
-      const saved = this.fileName ? await this.#readSaved() : null;
+      const { state, saved, message } = await this.#readProgress();
       idle();
+      if (state === "unreadable") throw refuse("unreadable", message);
+      const damaged = state === "damaged"; // nothing to compare: the address is taken, and only a restart can use it
       const name = this.fileName ?? this.suggestedName ?? (URL.canParse(this.url) ? fileNameFrom(undefined, this.url) : null);
       if (isWebPageReply(info) && !isWebPageName(name)) {
         throw refuse("web-page", "The new address gives a web page instead of the file. It may need a sign-in.");
       }
-      let check = { validators: "none", samples: 0, sampledBytes: 0, progress: false }; // nothing on disk a wrong file could join
-      if (saved) {
+      let check = { validators: "none", samples: 0, sampledBytes: 0, progress: false, damaged }; // nothing on disk a wrong file could join
+      if (hasProgress(saved)) {
         if (!info.resumable) throw refuse("not-resumable", "The new address can't continue the download where it stopped.");
         if (info.size !== saved.size) {
           throw refuse("different-size", `The new address gives a file of ${formatBytes(info.size)}, not ${formatBytes(saved.size)}.`);
@@ -513,7 +541,7 @@ export class Download extends EventEmitter {
         const count = validators === "same" ? this.tuning.rebindSamplesSame : this.tuning.rebindSamplesNone;
         const plan = samplePlan(saved.segments, { count, length: this.tuning.rebindSampleBytes });
         const sampledBytes = await this.#compareSamples(link.href, next, info, plan, idle);
-        check = { validators, samples: plan.length, sampledBytes, progress: true };
+        check = { validators, samples: plan.length, sampledBytes, progress: true, damaged };
       }
       idle();
 
@@ -536,8 +564,8 @@ export class Download extends EventEmitter {
       this.error = null;
       this.linkExpired = false;
       this.refreshedAt = Date.now();
-      this.#startOver = false; // the progress was just found good: continue it
-      if (saved) {
+      this.#startOver = damaged && startOver; // progress that was just found good is continued
+      if (hasProgress(saved)) {
         try {
           await this.#writeSaved({ ...saved, url: this.url, etag: this.etag, lastModified: this.lastModified });
         } catch (err) {
@@ -656,7 +684,7 @@ export class Download extends EventEmitter {
   async #run(signal) {
     this.#lastTick = Date.now();
     this.#poked = false;
-    this.#finishing = false;
+    this.#tracking = false; // whatever ends this run before its transfer begins leaves the progress file as it is
     // A new run makes a new file: what was found about the old one no longer applies, nor what a server said about it.
     [this.hashes, this.checked, this.verify, this.verifyNote, this.#inline] = [{}, null, null, null, null];
     if (this.expectedFrom !== "you") this.expected = this.expectedFrom = this.expectedWhere = null;
@@ -665,7 +693,9 @@ export class Download extends EventEmitter {
       this.#setStatus("connecting");
       await this.#saving; // a new address being written (rebind) is read whole
       const fresh = this.#startOver; // asked to start over: the progress on disk is neither read nor continued
-      const saved = this.fileName && !fresh ? await this.#readSaved() : null;
+      const onDisk = fresh ? null : await this.#progressOnDisk(signal); // before the server is asked: without it no reply can be judged
+      const saved = hasProgress(onDisk) ? onDisk : null;
+      const before = { size: this.size, resumable: this.resumable };
       const info = await this.#probeWithPatience(saved, signal);
       this.finalUrl = info.finalUrl;
       this.size = info.size;
@@ -677,7 +707,7 @@ export class Download extends EventEmitter {
       await mkdir(this.dir, { recursive: true });
 
       let fh;
-      let segments = this.fileName && this.resumable && !fresh ? await this.#loadSegments() : null;
+      let segments = fresh ? null : await this.#loadSegments(signal);
       if (this.size !== null) {
         // Before a name is claimed or a byte of the body is requested: will it fit? A resumed .part already holds space:
         // all of it on Windows (truncate allocates the whole file), about what was received where it is sparse.
@@ -689,17 +719,15 @@ export class Download extends EventEmitter {
         }
       }
       if (this.fileName) {
-        if (fresh) {
-          // First: the old progress must never describe the new .part.
-          for (const path of [this.metaPath, `${this.metaPath}.tmp`]) await rm(path, { force: true });
-        }
-        fh = await open(this.partPath, segments ? "r+" : "w+");
         if (!segments) {
-          this.segments = []; // the old progress is gone: a failure before the new plan must not save it again
+          await this.#forgetProgress(signal, before); // first: old progress must never describe the new .part
+          this.segments = [];
           this.received = 0;
         }
+        fh = await open(this.partPath, segments ? "r+" : "w+");
       } else {
-        ({ name: this.fileName, fh } = await claimName(this.dir, fitToDir(this.dir, this.suggestedName ?? info.fileName)));
+        const name = fitToDir(this.dir, this.suggestedName ?? info.fileName);
+        ({ name: this.fileName, fh } = await claimName(this.dir, name, { signal, forMs: this.tuning.fileTryMs }));
       }
       if (fresh) this.#startOver = false; // consumed once the old progress is really gone
 
@@ -712,6 +740,7 @@ export class Download extends EventEmitter {
           }
           this.segments = segments;
           this.received = receivedBytes(segments);
+          this.#tracking = true;
           this.#setStatus("downloading");
           await this.#saveState(true);
           await this.#runSegmented(fh, signal);
@@ -727,11 +756,11 @@ export class Download extends EventEmitter {
       // The check below can take minutes. The sidecar says "everything is here" first, so a crash in the middle costs a
       // second check and not a second download; after that it is not written again.
       await this.#saveState(true);
-      this.#finishing = true;
+      this.#tracking = false;
       await this.#saving;
       await this.#verifyFinished(signal); // while the file still has its .part name
       await rename(this.partPath, this.targetPath);
-      await rm(this.metaPath, { force: true });
+      await this.#tidy(this.metaPath); // the file is complete, whatever becomes of its progress file
       this.checked = Object.keys(this.hashes).length ? await fileStamp(this.targetPath) : null;
       this.headers = withoutSecrets(this.headers); // a finished download needs no sign-in: gone from memory and the next save
       this.completedAt = Date.now();
@@ -1065,18 +1094,49 @@ export class Download extends EventEmitter {
   }
 
   /**
-   * The progress on disk when it can be continued, or null: a sidecar whose ranges fit its size, a .part of that size,
-   * and something downloaded. One rule for Resume and for a new address, so the two never disagree.
+   * The progress on disk, as { state, saved, message }: "none" (no .part, no progress file, or one about a .part of
+   * another size), "read", "damaged" or "unreadable". Rejects only when `signal` stops it.
    */
-  async #readSaved() {
+  async #readProgress(signal) {
+    if (!this.fileName) return { state: "none", saved: null };
+    const tries = { signal, forMs: this.tuning.fileTryMs };
+    const unreadable = (err) => ({ state: "unreadable", saved: null, message: progressUnreadable(err) });
+    let size;
     try {
-      const saved = JSON.parse(await readFile(this.metaPath, "utf8"));
-      const part = await stat(this.partPath);
-      if (!(saved?.size > 0) || part.size !== saved.size || !validSegments(saved.segments, saved.size)) return null;
-      if (receivedBytes(saved.segments) <= 0) return null;
-      return { ...saved, etag: saved.etag ?? null, lastModified: saved.lastModified ?? null };
-    } catch {
-      return null;
+      size = await withTries(() => stat(this.partPath).then((s) => s.size, (err) => {
+        if (isMissing(err)) return null;
+        throw err;
+      }), tries);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return unreadable(err);
+    }
+    if (size === null) return { state: "none", saved: null };
+    const { state, value, error } = await readJson(this.metaPath, { valid: validProgress, ...tries });
+    if (state === "unreadable") return unreadable(error);
+    if (state === "damaged") return { state, saved: null, message: PROGRESS_DAMAGED };
+    if (state === "missing" || value.size !== size) return { state: "none", saved: null };
+    return { state, saved: { ...value, etag: value.etag ?? null, lastModified: value.lastModified ?? null } };
+  }
+
+  /** The progress a run can continue, or null when there is none. Progress that can't be used ends the run, never the progress. */
+  async #progressOnDisk(signal) {
+    const { saved, message } = await this.#readProgress(signal);
+    if (message) throw fail(message, false);
+    return saved;
+  }
+
+  /**
+   * The old progress file is gone when this resolves; only then may the .part be created or emptied. When it can't be
+   * removed nothing has changed. The unfinished copy goes first, so a failure leaves the progress itself.
+   */
+  async #forgetProgress(signal, before) {
+    await this.#saving;
+    try {
+      for (const path of [`${this.metaPath}.tmp`, this.metaPath]) await removeFile(path, { signal, forMs: this.tuning.fileTryMs });
+    } catch (err) {
+      Object.assign(this, before); // the size of the file on disk, not of the one that was not begun
+      throw signal.aborted ? err : fail(progressStuck(err), false);
     }
   }
 
@@ -1193,23 +1253,16 @@ export class Download extends EventEmitter {
     else this.#poked = true;
   }
 
-  async #loadSegments() {
-    try {
-      const saved = JSON.parse(await readFile(this.metaPath, "utf8"));
-      const part = await stat(this.partPath);
-      const sameFile =
-        saved.size === this.size &&
-        part.size === this.size &&
-        sameValidators(saved.etag, saved.lastModified, this.etag, this.lastModified);
-      if (!sameFile || !validSegments(saved.segments, this.size)) return null;
-      return saved.segments.map(({ start, end, received }) => ({ start, end, received })).sort((a, b) => a.start - b.start);
-    } catch {
-      return null;
-    }
+  /** The ranges to go on with, or null to begin at zero. Read again: the server may have been waited for a long time. */
+  async #loadSegments(signal) {
+    const saved = await this.#progressOnDisk(signal);
+    if (saved && continues(saved, this)) return serializeSegments(saved.segments).sort((a, b) => a.start - b.start);
+    if (hasProgress(saved)) throw fail(ADDRESS_CHANGED, false); // kept: only startOver() throws progress away
+    return null;
   }
 
   #saveState(force = false) {
-    if (!this.resumable || !this.fileName || !this.segments.length || this.#finishing) return this.#saving;
+    if (!this.#tracking || !this.segments.length) return this.#saving;
     const now = Date.now();
     if (!force && now - this.#lastSave < SAVE_INTERVAL_MS) return this.#saving;
     this.#lastSave = now;
@@ -1277,7 +1330,7 @@ export class Download extends EventEmitter {
     if (!this.#changeCheck || now - this.#changeCheckAt > this.tuning.recoverMs) {
       this.#changeCheckAt = now;
       this.#changeCheck = probe(this.url, { headers: this.headers, signal }).then(
-        // The same rule Resume uses (#loadSegments), so the answer is always the one Resume would give.
+        // The same rule Resume uses (continues), so the answer is always the one Resume would give.
         (info) => (info.size !== null && info.size !== this.size) || !sameValidators(this.etag, this.lastModified, info.etag, info.lastModified),
         () => false, // can't tell: treat the reply as that connection's problem
       );
@@ -1339,18 +1392,33 @@ export class Download extends EventEmitter {
   }
 }
 
-/** Reserve "name.ext", then "name (1).ext", … by creating the .part file exclusively. */
-async function claimName(dir, name) {
+/**
+ * Reserve "name.ext", then "name (1).ext", … by creating the .part file exclusively. A progress file left behind under
+ * that name is removed; a name whose old progress file can't be removed is not used. The .part comes first: only who
+ * holds the name may remove its progress file, and an empty .part fits no progress.
+ */
+async function claimName(dir, name, tries) {
   const dot = name.lastIndexOf(".");
   const stem = dot > 0 ? name.slice(0, dot) : name;
   const ext = dot > 0 ? name.slice(dot) : "";
   for (let i = 0; i < 1000; i++) {
     const candidate = i === 0 ? name : `${stem} (${i})${ext}`;
     if (await exists(join(dir, candidate))) continue;
+    const part = join(dir, `${candidate}.part`);
+    let fh;
     try {
-      return { name: candidate, fh: await open(join(dir, `${candidate}.part`), "wx+") };
+      fh = await open(part, "wx+");
     } catch (err) {
       if (err.code !== "EEXIST") throw err;
+      continue;
+    }
+    try {
+      for (const path of [`${part}.dsm.tmp`, `${part}.dsm`]) await removeFile(path, tries);
+      return { name: candidate, fh };
+    } catch (err) {
+      await fh.close();
+      await removeFile(part, { forMs: tries.forMs }).catch(() => {}); // empty and in nobody's way: the next name is free of it
+      if (tries.signal.aborted) throw err;
     }
   }
   throw new Error(`No free file name for ${name}`);

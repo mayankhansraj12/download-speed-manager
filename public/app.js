@@ -248,6 +248,7 @@ function linkProblem(text) {
 
 /** What the check of a new address compared, in a sentence. */
 function checkSentence({ check, size }) {
+  if (check?.damaged) return "The address is saved, but the download's progress file is damaged and can't be used. Restart it from the beginning.";
   if (!check?.progress) return "Nothing was on disk to compare. The download starts with the new address.";
   const tag = check.validators === "same" ? "the same version tag" : "the server gives no version tag to compare";
   const samples = check.samples === 1 ? "1 sample" : `${check.samples} samples`;
@@ -423,7 +424,7 @@ function renderRow(d) {
   show("resume", ["paused", "error", "cancelled"].includes(d.status));
   show("cancel", !["completed", "cancelled"].includes(d.status));
   show("address", d.status !== "completed");
-  show("restart", d.status === "error" && d.linkExpired);
+  show("restart", d.status === "error" && (d.linkExpired || d.progressDamaged));
   show("verify", d.status === "completed" && !d.verifying);
   show("copy-hash", d.status === "completed" && !!d.sha256);
   if (focused?.hidden) firstButton(row)?.focus();

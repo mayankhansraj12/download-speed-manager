@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Command-line downloads with the same engine. Re-running the same command resumes.
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { Download, parseLink } from "./engine/download.js";
+import { Download, PROGRESS_DAMAGED, parseLink, progressUnreadable, validProgress } from "./engine/download.js";
 import { parseChecksum } from "./engine/checksum.js";
+import { isMissing, readJson } from "./engine/files.js";
 import { probe, sanitizeFileName } from "./engine/http-client.js";
 import { isMain } from "./is-main.js";
 import { formatBytes } from "../public/format.js";
@@ -45,13 +46,13 @@ const SIDECAR = ".part.dsm";
 // Refusals that mean the new link gives another file: starting over is the way on.
 const ANOTHER_FILE = new Set(["different-size", "different-version", "different-content", "not-resumable", "web-page"]);
 
-/** The progress file of an unfinished download of `name` in `dir`, whatever link it was started with; null if none. */
+/**
+ * The progress file of an unfinished download of `name` in `dir`, whatever link it was started with: what readJson says.
+ * Without its .part a progress file is a leftover, and counts as missing.
+ */
 async function readSidecar(dir, name) {
-  try {
-    return JSON.parse(await readFile(join(dir, `${name}${SIDECAR}`), "utf8"));
-  } catch {
-    return null;
-  }
+  const gone = await stat(join(dir, `${name}.part`)).then(() => false, isMissing);
+  return gone ? { state: "missing" } : readJson(join(dir, `${name}${SIDECAR}`), { valid: validProgress });
 }
 
 /** The name of an unfinished download in `dir` that was started from `url`, or null. */
@@ -64,7 +65,7 @@ async function unfinishedFrom(dir, url) {
   }
   for (const file of files.filter((f) => f.endsWith(SIDECAR))) {
     const name = file.slice(0, -SIDECAR.length);
-    if ((await readSidecar(dir, name))?.url === url) return name;
+    if ((await readSidecar(dir, name)).value?.url === url) return name;
   }
   return null;
 }
@@ -112,8 +113,14 @@ async function main() {
 
   // Resume when an unfinished download of the same link left its progress file behind; with --continue or --restart,
   // whatever link it was started with.
-  const saved = await readSidecar(dir, name);
-  const resumeName = saved && (saved.url === url || values.continue || values.restart) ? name : undefined;
+  const { state, value: saved, error } = await readSidecar(dir, name);
+  if (state === "unreadable") throw new Error(progressUnreadable(error));
+  if (state === "damaged" && !values.restart) {
+    console.error(PROGRESS_DAMAGED);
+    console.error("Run again with --restart to download it from the beginning.");
+    process.exit(1);
+  }
+  const resumeName = state !== "missing" && (values.restart || values.continue || saved.url === url) ? name : undefined;
   const newLink = values.continue && saved && saved.url !== url;
 
   const download = new Download({

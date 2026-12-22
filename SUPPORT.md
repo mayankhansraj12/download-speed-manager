@@ -35,6 +35,17 @@ the PC wakes from sleep. It gives up after 24 hours without a network or 10 minu
 and keeps what it downloaded, so **Resume** continues from there. If you are on a network with a sign-in
 page (hotels, trains), sign in in your browser.
 
+**A download says "Another program is using this download's progress file".**
+The app keeps what it has downloaded in a file next to the download (its name ends in `.part.dsm`), and
+another program, often a backup, sync or antivirus program, has that file open for itself alone. The app
+waits about two seconds, then stops instead of starting over. Nothing was lost: press **Resume** when the
+other program is done. If it happens often, exclude the download folder in that program.
+
+**It says my download list or my settings can't be read right now.**
+Another program is using `downloads.json` or `settings.json` in the app's data folder. The app leaves the file
+alone and reads it as soon as it can. Downloads you add meanwhile are kept; changes to Options are not. A
+file that was damaged is kept in the same folder with `-damaged-` in its name.
+
 **A download says HTTP 403 (or 401, 404, 410) and won't resume.**
 The link has probably expired: many sites hand out links that work for minutes or hours. Choose **Refresh
 address…** on the download and paste a new link, or keep that window open and start the same download again

@@ -18,7 +18,7 @@ Options:
   -n, --name <file>      file name (default: from the server)
   -l, --limit <rate>     speed limit per second, e.g. 500k, 2m (default: unlimited)
       --continue         continue the unfinished download of this name with this (new) link, if it gives the same file
-      --restart          download from the beginning, discarding what is on disk
+      --restart          download from the beginning, discarding what is there of an unfinished one of this name
       --checksum <value> what the file should hash to (SHA-256, SHA-512, SHA-384, SHA-1 or MD5);
                          exit code 3 when the finished file doesn't match
   -h, --help             show this help`;
@@ -55,19 +55,21 @@ async function readSidecar(dir, name) {
   return gone ? { state: "missing" } : readJson(join(dir, `${name}${SIDECAR}`), { valid: validProgress });
 }
 
-/** The name of an unfinished download in `dir` that was started from `url`, or null. */
+/**
+ * The unfinished download in `dir` that was started from `url`, as { name }; null if none. `inUse` names one that couldn't
+ * be looked at when no other matched. All are read at the same time, so files in use cost two seconds together.
+ */
 async function unfinishedFrom(dir, url) {
   let files;
   try {
     files = await readdir(dir);
   } catch {
-    return null;
+    return { name: null }; // no such folder, or none that can be listed: nothing to continue there
   }
-  for (const file of files.filter((f) => f.endsWith(SIDECAR))) {
-    const name = file.slice(0, -SIDECAR.length);
-    if ((await readSidecar(dir, name)).value?.url === url) return name;
-  }
-  return null;
+  const names = files.filter((f) => f.endsWith(SIDECAR)).map((f) => f.slice(0, -SIDECAR.length));
+  const found = await Promise.all(names.map((name) => readSidecar(dir, name)));
+  const at = found.findIndex(({ value }) => value?.url === url);
+  return { name: names[at] ?? null, inUse: names[found.findIndex(({ state }) => state === "unreadable")] };
 }
 
 async function main() {
@@ -106,7 +108,14 @@ async function main() {
       name = (await probe(url)).fileName;
     } catch (err) {
       // A link that stopped working may still be the one an unfinished download was started with: let the engine say so.
-      name = await unfinishedFrom(dir, url);
+      const unfinished = await unfinishedFrom(dir, url);
+      if (!unfinished.name && unfinished.inUse) {
+        throw new Error(
+          `The progress file of ${unfinished.inUse} can't be read right now, so it can't be told whether this link belongs to it. ` +
+            `Nothing was changed: run the same command again.\nThe link itself didn't work: ${err.message}`,
+        );
+      }
+      name = unfinished.name;
       if (!name) throw err;
     }
   }
@@ -114,10 +123,11 @@ async function main() {
   // Resume when an unfinished download of the same link left its progress file behind; with --continue or --restart,
   // whatever link it was started with.
   const { state, value: saved, error } = await readSidecar(dir, name);
-  if (state === "unreadable") throw new Error(progressUnreadable(error));
-  if (state === "damaged" && !values.restart) {
-    console.error(PROGRESS_DAMAGED);
-    console.error("Run again with --restart to download it from the beginning.");
+  if (state === "unreadable" || (state === "damaged" && !values.restart)) {
+    // Whose it is can't be told: it may be another link's, so the way out that harms nothing comes first.
+    console.error(printable(state === "unreadable" ? progressUnreadable(error) : PROGRESS_DAMAGED));
+    console.error(`To leave the unfinished ${printable(name)} alone, save this download under another name with -n.`);
+    if (state === "damaged") console.error("With --restart it is downloaded from the beginning, and what is there is discarded.");
     process.exit(1);
   }
   const resumeName = state !== "missing" && (values.restart || values.continue || saved.url === url) ? name : undefined;

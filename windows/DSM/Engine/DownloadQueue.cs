@@ -486,7 +486,7 @@ public sealed class DownloadQueue
     /// <summary>The list has never been read, so it isn't written: what this session has goes to a file of its own. The caller holds _flushGate.</summary>
     private void KeepApart(List<DownloadRecord> records)
     {
-        if (records.Count > 0) Json.WriteAtomic(_unsaved ??= Json.Free(ListPath, "unsaved", Now), records);
+        if (records.Count > 0) Json.WriteAtomic(_unsaved ??= Json.Fresh(ListPath, "unsaved", Now), records);
         else if (_unsaved is { } empty) PutAway(empty); // what was added is removed again
     }
 
@@ -500,7 +500,7 @@ public sealed class DownloadQueue
                 if (Unread) return; // then the file of what was added couldn't be written, and neither can this one
                 var records = Items.Select(i => i.ToRecord()).ToList();
                 if (_merged.Count == 0 && Print(JsonSerializer.Serialize(records, Json.Options)) == _saved) return; // the list says all of it
-                Json.WriteAtomic(Json.Free(ListPath, "whole", Now), new WholeList { Instead = _saved, Holds = [.. _merged.Select(p => Path.GetFileName(p))], Downloads = records });
+                Json.WriteAtomic(Json.Fresh(ListPath, "whole", Now), new WholeList { Instead = _saved, Holds = [.. _merged.Select(p => Path.GetFileName(p))], Downloads = records });
                 _merged.RemoveAll(PutAway);
             }
         }

@@ -350,6 +350,7 @@ The published build was checked with a binary analysis tool:
 
 - Settings and download list: `%APPDATA%\DownloadSpeedManager` (the list includes browser cookies for unfinished downloads, so they can resume, and a refreshed download's first address, without its query)
 - Downloads added while the list couldn't be read: `downloads-unsaved-<time>.json` in the same folder. They join the list as soon as it can be read, and the file is deleted
+- The whole list, when it couldn't be written as the app closed: `downloads-whole-<time>.json` in the same folder. The next start uses it instead of the older list, and the file is deleted
 - A list or settings file that was damaged: kept in the same folder as `downloads-damaged-<time>.json` or `settings-damaged-<time>.json`. The app doesn't read it again; delete it when you don't need it
 - Browser integration manifests: `%LOCALAPPDATA%\DownloadSpeedManager\native-messaging`
 - Crash details, if any: `%APPDATA%\DownloadSpeedManager\errors.log`

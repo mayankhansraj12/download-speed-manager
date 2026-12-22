@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -223,6 +224,11 @@ public static class Json
         for (var i = 2; File.Exists(name); i++) name = $"{stem}-{i}.json";
         return name;
     }
+
+    /// <summary>A name that was never used before, not even by a file that is gone: "downloads-unsaved-20261222-184500-123-k3x9q0.json".
+    /// In the order of the names, older files come first.</summary>
+    internal static string Fresh(string path, string why, DateTime now) =>
+        Path.Join(Path.GetDirectoryName(path)!, $"{Path.GetFileNameWithoutExtension(path)}-{why}-{now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture)}-{RandomNumberGenerator.GetString("abcdefghijkmnpqrstuvwxyz23456789", 6)}.json");
 
     /// <summary>"Another program is using settings.json.", or why else it can't be read.</summary>
     internal static string Why(Exception? problem, string what) => InUse(problem)

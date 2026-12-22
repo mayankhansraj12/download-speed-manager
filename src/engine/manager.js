@@ -1,8 +1,9 @@
 // Download queue: concurrency limit, global speed limit, persistence across restarts.
 import { EventEmitter } from "node:events";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Download, parseLink, withoutSecrets } from "./download.js";
+import { isInUse, isMissing, readJson, withTries } from "./files.js";
 import { limitAt, normalizeSchedule, stamp, startDue, stopDue, stopFor, unstamp, wallClock } from "./schedule.js";
 import { Throttle } from "./throttle.js";
 import { parseChecksum } from "./checksum.js";
@@ -13,6 +14,8 @@ const ACTIVE = new Set(["connecting", "downloading"]);
 const CLOCK_JUMP_MS = 3 * 3_600_000;
 const FORWARDED_HEADERS = new Set(["cookie", "referer", "user-agent", "authorization"]);
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, Math.round(Number(n) || lo)));
+/** What the list file holds when we wrote it: its downloads, and none of them something else than a record. */
+const isList = ({ downloads }) => downloads === undefined || (Array.isArray(downloads) && downloads.every((d) => d !== null && typeof d === "object"));
 const badRequest = (message) => Object.assign(new Error(message), { status: 400 });
 
 /** Keep only headers that help a server recognise the browser session, rejecting header injection. */
@@ -31,6 +34,7 @@ export class DownloadManager extends EventEmitter {
   #saving = Promise.resolve();
   #pumping = false;
   #pumpAgain = false;
+  #unread = false; // the list on disk is there but was not read: it is never written over
   #closing = false; // set by shutdown(): nothing new starts after it
   #scheduledLimit = null; // the limit the schedule asks for now; null outside its hours
   #limitChosen = false; // a limit was set by hand during those hours: it holds until the schedule changes
@@ -63,14 +67,18 @@ export class DownloadManager extends EventEmitter {
     return join(this.dataDir, "downloads.json");
   }
 
+  /**
+   * Read the saved list and settings. No file is a first run. A damaged one is kept under another name, with a warning,
+   * and the list starts empty. One that can't be read throws, and then nothing is written over it.
+   */
   async load() {
     await mkdir(this.dataDir, { recursive: true });
-    let data = null;
-    try {
-      data = JSON.parse(await readFile(this.file, "utf8"));
-    } catch {
-      return; // first run or unreadable list
-    }
+    this.#unread = true;
+    const { state, value: data, error } = await readJson(this.file, { valid: isList });
+    if (state === "unreadable") throw this.#cantRead(error);
+    if (state === "damaged") await this.#setAside();
+    this.#unread = false;
+    if (state !== "read") return;
     if (data.settings) {
       try {
         this.updateSettings(data.settings, { persist: false });
@@ -96,6 +104,37 @@ export class DownloadManager extends EventEmitter {
       this.#track(new Download({ ...record, status, received, headers }, { globalThrottle: this.throttle }));
     }
     if (changed) await this.flush(); // write the list back without them now, not at the next change
+  }
+
+  #cantRead(err) {
+    const reason = isInUse(err) ? `Another program is using ${this.file}.` : `${this.file}: ${err.message}.`;
+    return Object.assign(new Error(`Your download list can't be read right now. ${reason} Nothing was changed: start again when it can be read.`), {
+      code: "DSM_LIST_UNREADABLE",
+      cause: err,
+    });
+  }
+
+  /** Keep a damaged list as downloads-damaged-<time>.json, never over another file. */
+  async #setAside() {
+    const time = stamp(wallClock(this.now())).replace(/\D/g, "");
+    let kept;
+    try {
+      kept = await withTries(async () => {
+        for (let i = 1; ; i++) {
+          const path = join(this.dataDir, `downloads-damaged-${time}${i > 1 ? `-${i}` : ""}.json`);
+          const taken = await lstat(path).then(() => true, (err) => {
+            if (isMissing(err)) return false;
+            throw err;
+          });
+          if (taken) continue;
+          await rename(this.file, path);
+          return path;
+        }
+      });
+    } catch (err) {
+      throw this.#cantRead(err);
+    }
+    this.emit("warning", new Error(`Your download list was damaged. It was kept as ${kept}. The list starts empty.`));
   }
 
   list() {
@@ -329,6 +368,7 @@ export class DownloadManager extends EventEmitter {
 
   flush() {
     clearTimeout(this.#saveTimer);
+    if (this.#unread) return this.#saving; // what is on disk was never seen: it stays
     const data = JSON.stringify(
       { version: 1, settings: this.settings, downloads: [...this.#downloads.values()].map((d) => d.toRecord()) },
       null,
@@ -391,7 +431,7 @@ export class DownloadManager extends EventEmitter {
           if (running >= this.settings.maxConcurrent) break;
           if (d.status === "queued" && !d.isRunning) {
             running++;
-            d.start();
+            d.start().catch((err) => this.emit("warning", err)); // it reports its own failures; this one would be a bug, not a crash
           }
         }
       } while (this.#pumpAgain);

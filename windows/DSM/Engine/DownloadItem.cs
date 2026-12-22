@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using Dsm.Platform;
+using Microsoft.Win32.SafeHandles;
 
 namespace Dsm.Engine;
 
@@ -103,6 +105,8 @@ public sealed partial class DownloadItem
         "The network answers with a sign-in page instead of the file. Sign in to the network; the download continues by itself.";
     internal const string WebPageInstead =
         "The server answered with a web page instead of the file. The link may have expired, or the network needs a sign-in. The part already downloaded was kept.";
+    internal const string ProgressDamaged =
+        "This download's progress file is damaged, so the download can't continue where it stopped. Restart it from the beginning.";
     internal const string NoNetwork = "There is no network connection.";
 
     private readonly object _sync = new();
@@ -135,6 +139,7 @@ public sealed partial class DownloadItem
     private long _netChangedAt; // guarded by _sync
     private int _epoch;       // guarded by _sync: counts starts, cancels and restarts; a check of a new address applies only if none came since it began
     private bool _startOver;  // guarded by _sync: the next run ignores the progress on disk (StartOver)
+    private bool _owned;      // guarded by _sync: this run has taken over the part, so _segments describes what is in it. Only then is progress saved
     private DateTime _lastTickUtc;
     private DateTime _waitStartedUtc;   // guarded by _sync: the clock for AwakeGrace, unaffected by daylight saving
     private long _receivedAtGateEnd;    // guarded by _sync: Received when the last wait ended, -1 before the first
@@ -717,7 +722,7 @@ public sealed partial class DownloadItem
         return true;
     }
 
-    /// <summary>The rule Resume uses (<see cref="LoadSegments"/>), plus "ranges are still supported".</summary>
+    /// <summary>The rule Resume uses (<see cref="Fit"/>), plus "ranges are still supported".</summary>
     private static bool Continues(Expected expect, ProbeResult info) =>
         info.Resumable && info.Size == expect.Size && Http.SameValidators(expect.ETag, expect.LastModified, info.ETag, info.LastModified);
 
@@ -765,32 +770,32 @@ public sealed partial class DownloadItem
     private double HelperSpeed() =>
         Math.Max(_connSpeed > 0 ? _connSpeed : Speed / Math.Max(1, _active.Count), MinHelperSpeed);
 
+    /// <summary>Write the progress beside the part. <paramref name="force"/>: now, and tried again for half a second when another
+    /// program is in the way; otherwise at most every two seconds, and the next save is the second try.</summary>
     private async Task SaveStateAsync(bool force = false)
     {
-        if (!Resumable || TargetPath is null) return;
-        ResumeState state;
         lock (_sync)
         {
-            if (_finishing) return; // the sidecar is deleted when the file is moved into place; never write it again
+            if (!CanSave()) return;
             var now = Environment.TickCount64;
-            if (_segments.Count == 0 || (!force && now - _lastSave < SaveIntervalMs)) return;
+            if (!force && now - _lastSave < SaveIntervalMs) return;
             _lastSave = now;
-            state = new ResumeState
-            {
-                Url = Url, Size = Size ?? 0, ETag = ETag, LastModified = LastModified,
-                Segments = [.. _segments.Select(s => new SegmentState(s.Start, s.End, s.Received))],
-            };
         }
         await _saveLock.WaitAsync();
         try
         {
+            ResumeState state;
             lock (_sync)
             {
-                if (_segments.Count == 0 || _finishing) return; // discarded, or finished, while this save waited
+                if (!CanSave()) return; // discarded, finished, or a new run that hasn't taken the part over, while this save waited
+                // Collected only now: what is written is what is true now, however long the wait was.
+                state = new ResumeState
+                {
+                    Url = Url, Size = Size ?? 0, ETag = ETag, LastModified = LastModified,
+                    Segments = [.. _segments.Select(s => new SegmentState(s.Start, s.End, s.Received))],
+                };
             }
-            var tmp = MetaPath + ".tmp";
-            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(state, Json.Options));
-            File.Move(tmp, MetaPath, overwrite: true);
+            await WriteProgressAsync(state, force ? SavePatience : TimeSpan.Zero);
         }
         catch
         {
@@ -800,46 +805,155 @@ public sealed partial class DownloadItem
         {
             _saveLock.Release();
         }
+
+        // _finishing: the sidecar is deleted when the file is moved into place; never write it again.
+        bool CanSave() => Resumable && _owned && !_finishing && _segments.Count > 0 && TargetPath is not null;
     }
 
-    private List<Segment>? LoadSegments()
+    private static readonly TimeSpan SavePatience = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>Replace the sidecar. The caller holds <see cref="_saveLock"/>. Throws when it still can't after <paramref name="patience"/>.</summary>
+    private async Task WriteProgressAsync(ResumeState state, TimeSpan patience)
+    {
+        var text = JsonSerializer.Serialize(state, Json.Options);
+        var tmp = MetaPath + ".tmp";
+        var problem = await Json.TryPatientlyAsync(async () =>
+        {
+            await File.WriteAllTextAsync(tmp, text);
+            File.Move(tmp, MetaPath, overwrite: true);
+        }, patience);
+        if (problem is not null) ExceptionDispatchInfo.Throw(problem);
+    }
+
+    /// <summary>What is on disk for this download, with patience (see <see cref="Json.PatientlyAsync"/>). Missing: nothing that could
+    /// be continued. The value can be progress of zero bytes.</summary>
+    private Task<ReadResult<ResumeState>> ReadProgressAsync(CancellationToken ct) => Json.PatientlyAsync(LookAtProgress, ct);
+
+    private ReadResult<ResumeState> LookAtProgress()
+    {
+        if (TargetPath is null) return new(ReadState.Missing);
+        try
+        {
+            using var part = File.OpenHandle(PartPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var read = Json.TryRead<ResumeState>(MetaPath, s => s.Size > 0 && Segments.AreValid(s.Segments, s.Size));
+            if (read.Value is not { } state) return read;
+            if (RandomAccess.GetLength(part) != state.Size) return new(ReadState.Missing); // the part was emptied or replaced: no progress is left
+            state.Segments = OnlyWritten(part, state);
+            return read;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return new(ReadState.Missing); // no part: whatever a sidecar says, there is nothing to continue
+        }
+        catch (Exception ex)
+        {
+            return new(ReadState.Unreadable, Error: new PartUnreadable(ex));
+        }
+    }
+
+    private sealed class PartUnreadable(Exception inner) : IOException(inner.Message, inner);
+
+    /// <summary>The saved ranges without what a sparse part never got (<see cref="Segments.OnlyWritten"/>). Whatever is odd about the
+    /// answer, the progress stays as it was saved: a strange file system must not cost anything.</summary>
+    private List<SegmentState> OnlyWritten(SafeFileHandle part, ResumeState state)
     {
         try
         {
-            var saved = Json.Read<ResumeState>(MetaPath);
-            var part = new FileInfo(PartPath);
-            if (saved is null || Size is not long size || !part.Exists) return null;
-            var sameFile = saved.Size == size && part.Length == size
-                && Http.SameValidators(saved.ETag, saved.LastModified, ETag, LastModified);
-            if (!sameFile || !Segments.AreValid(saved.Segments, size)) return null;
-            return [.. saved.Segments.OrderBy(s => s.Start).Select(s => new Segment { Start = s.Start, End = s.End, Received = s.Received })];
+            var kind = File.GetAttributes(part);
+            // In a compressed file a unit of zeros takes no space, so it looks as if it had never been written.
+            if (!kind.HasFlag(FileAttributes.SparseFile) || kind.HasFlag(FileAttributes.Compressed)) return state.Segments;
+            var written = Native.WrittenRanges(part, state.Size);
+            if (written is null || ReferenceEquals(Segments.OnlyWritten(state.Segments, written, (_, _) => true), state.Segments)) return state.Segments;
+            // A hole, or bytes that are still in Windows' cache: those take no space yet and look the same. Written out, they don't.
+            using var file = File.OpenHandle(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+            RandomAccess.FlushToDisk(file);
+            written = Native.WrittenRanges(file, state.Size);
+            return written is null ? state.Segments : Segments.OnlyWritten(state.Segments, written, (start, length) =>
+            {
+                var bytes = new byte[length];
+                var read = RandomAccess.Read(file, bytes, start);
+                return read > 0 && !bytes.AsSpan(0, read).ContainsAnyExcept((byte)0);
+            });
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return null;
+            return state.Segments;
         }
     }
 
-    /// <summary>What the progress on disk belongs to, or null when there is none worth keeping.</summary>
-    private Expected? ReadSaved() => ReadProgress() is { } state ? new Expected(state.Size, state.ETag, state.LastModified) : null;
-
-    /// <summary>The progress on disk when it can be continued: a sidecar whose ranges fit its size, a part file of that
-    /// size, and something downloaded. Null otherwise.</summary>
-    private ResumeState? ReadProgress()
+    /// <summary>The progress a run may build on: null when there is none. Progress that is there but can't be read, or is damaged,
+    /// ends the run instead: starting over would throw it away.</summary>
+    private static ResumeState? Trusted(ReadResult<ResumeState> read) => read.State switch
     {
+        ReadState.Unreadable => throw new DownloadError($"{WhyUnreadable(read.Error)} Nothing was lost: resume to try again."),
+        ReadState.Damaged => throw new DownloadError(ProgressDamaged),
+        _ => read.Value,
+    };
+
+    private static string WhyUnreadable(Exception? problem) => problem is PartUnreadable { InnerException: var inner }
+        ? Json.Why(inner, "the part already downloaded")
+        : Json.Why(problem, "this download's progress file");
+
+    private static long Got(ResumeState? state) => state?.Segments.Sum(s => s.Received) ?? 0;
+
+    /// <summary>The ranges to continue with, for the file the server offers now. Null: nothing was downloaded yet, start at 0.</summary>
+    private List<Segment>? Fit(ResumeState? saved)
+    {
+        if (saved is null) return null;
+        var fits = Resumable && saved.Size == Size && Http.SameValidators(saved.ETag, saved.LastModified, ETag, LastModified);
+        if (fits) return [.. saved.Segments.OrderBy(s => s.Start).Select(s => new Segment { Start = s.Start, End = s.End, Received = s.Received })];
+        return Got(saved) == 0 ? null : throw new DownloadError(AddressChanged); // only StartOver throws progress away
+    }
+
+    /// <summary>Give the run an empty part. The old progress must never describe it: the sidecar is confirmed gone before a byte
+    /// of the part is touched. When that can't be done nothing has changed.</summary>
+    private async Task StartAtZeroAsync(CancellationToken ct)
+    {
+        await _saveLock.WaitAsync(ct);
+        FileStream? part = null;
         try
         {
-            if (TargetPath is null) return null;
-            var state = Json.Read<ResumeState>(MetaPath);
-            var part = new FileInfo(PartPath);
-            return state is not null && state.Size > 0 && part.Exists && part.Length == state.Size
-                && Segments.AreValid(state.Segments, state.Size) && state.Segments.Sum(s => s.Received) > 0 ? state : null;
+            lock (_sync) _segments.Clear(); // a save that waits for the lock finds nothing to write
+            // The old part first, held from here on: when it is in use, its progress must still be there afterwards.
+            if (await Json.TryPatientlyAsync(() =>
+                {
+                    try { part = new FileStream(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+                    catch (FileNotFoundException) { /* no old part: it is made below */ }
+                    return Task.CompletedTask;
+                }, Json.Patience, ct) is { } held)
+                throw new DownloadError(CantReplace(held, "The part already downloaded can't be replaced"));
+            // The sidecar last: once it is gone, the old progress is.
+            if (await Json.TryPatientlyAsync(() =>
+                {
+                    Json.Remove(MetaPath + ".tmp");
+                    Json.Remove(MetaPath);
+                    return Task.CompletedTask;
+                }, Json.Patience, ct) is { } stuck)
+                throw new DownloadError(CantReplace(stuck, "The old progress file can't be removed"));
+            lock (_sync)
+            {
+                _startOver = false; // done: there is nothing left to go back to
+                Received = 0;
+                _before = null;
+            }
+            // Opened again to empty it: shortening it to 0 through a handle that stays open leaves its old space "written" (OnlyWritten).
+            part?.Dispose();
+            if (await Json.TryPatientlyAsync(() =>
+                {
+                    part = new FileStream(PartPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+                    return Task.CompletedTask;
+                }, Json.Patience, ct) is { } taken) ExceptionDispatchInfo.Throw(taken);
+            PreparePartFile(part!, Resumable ? Size : null, Folder);
         }
-        catch
+        finally
         {
-            return null;
+            part?.Dispose();
+            _saveLock.Release();
         }
     }
+
+    private static string CantReplace(Exception problem, string what) =>
+        $"{what}{(Json.InUse(problem) ? " because another program is using it." : $": {Json.Reason(problem)}")} Nothing was changed: resume to try again.";
 
     /// <summary>The first request of a run. A hiccup (a busy server, a name that doesn't resolve for a moment) is tried
     /// again a few times; with no network, or with progress on disk, the download waits instead of failing.
@@ -907,7 +1021,7 @@ public sealed partial class DownloadItem
         try
         {
             var now = await Http.ProbeAsync(new Uri(Url), Headers, timeout.Token);
-            // The same rule Resume uses (LoadSegments), so the answer is always the one Resume would give.
+            // The same rule Resume uses (Fit), so the answer is always the one Resume would give.
             return (now.Size is long size && size != Size) || !Http.SameValidators(ETag, LastModified, now.ETag, now.LastModified);
         }
         catch (Exception) when (!ct.IsCancellationRequested)

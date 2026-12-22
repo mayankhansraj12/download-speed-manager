@@ -233,6 +233,17 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the Checksum window checks, copies, pastes and offers what to do about a mismatch", ChecksumWindow),
     ("one notice says a download is verified, or that it doesn't match", ChecksumNotices),
     ("New download takes a checksum, and refuses one it can't read", NewDownloadChecksum),
+    ("a resume waits for a progress file that is in use for a moment", ProgressLockedForAMoment),
+    ("a resume that can't read its progress stops and changes nothing; the next one continues", ProgressLockedForLong),
+    ("a progress file in use until the next pause never costs a correct file", ProgressLockedUntilPause),
+    ("starting over leaves the old part alone until its progress file is really gone", StartOverWithReader),
+    ("a start over that fails before it began leaves the old part and what the list shows", StartOverThatFails),
+    ("a damaged progress file stops the download and asks for a restart", ProgressDamaged),
+    ("progress that 1.9.1 left beside an emptied part is not believed", StaleProgressOfOldVersion),
+    ("only bytes that were written count as received, zeros included", OnlyWhatWasWritten),
+    ("a new download doesn't take a name whose old progress file can't be removed", OrphanSidecar),
+    ("a new address is refused while the progress can't be read, and says when it is damaged", RebindWithLockedProgress),
+    ("a pause saves the progress although the file is in use for a moment", PauseSavesThroughALock),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -7310,6 +7321,338 @@ static Task NewDownloadChecksum()
         }
         finally { (Announcer.Heard, Shell.ClipboardOverride) = (null, null); }
         return Task.CompletedTask;
+    });
+}
+
+// ---- Files that can't be read for a moment -------------------------------------------------------
+
+/// <summary>Hold a file as another program can: nobody else may open it, or (<paramref name="reads"/>) others may read it but not replace it.</summary>
+static FileStream Hold(string path, bool reads = false) =>
+    new(path, FileMode.Open, FileAccess.Read, reads ? FileShare.ReadWrite : FileShare.None);
+
+/// <summary>Files are given up on after this long instead of two seconds, while <paramref name="run"/> runs.</summary>
+static async Task WithPatience(int ms, Func<Task> run)
+{
+    var before = Json.Patience;
+    Json.Patience = TimeSpan.FromMilliseconds(ms);
+    try { await run(); }
+    finally { Json.Patience = before; }
+}
+
+/// <summary>A download of /file that was paused with at least <paramref name="bytes"/> on disk.</summary>
+static async Task<DownloadItem> PausedDownload(RangeServer server, string dir, long bytes)
+{
+    var d = New(server.BaseUrl + "/file", dir, 4);
+    var run = d.StartAsync();
+    await WaitUntil(() => d.Received >= bytes, $"{bytes} bytes");
+    await d.PauseAsync();
+    await run;
+    Check(d.Status == DownloadStatus.Paused, $"the first run ended as {d.Status}: {d.Error}");
+    return d;
+}
+
+/// <summary>What is on disk for a download that isn't finished: to see that nothing was touched.</summary>
+static string OnDisk(DownloadItem d) => string.Join("\n", new[] { ".part", ".part.dsm" }
+    .Select(end => d.TargetPath + end).Select(path => File.Exists(path) ? Sha(File.ReadAllBytes(path)) : "none"));
+
+/// <summary>A slow server: an 8 MB file takes about a second over four connections.</summary>
+static RangeServer SlowServer(byte[] body) => new(body) { DelayFor = _ => 25 };
+
+static async Task ProgressLockedForAMoment()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    await WithTemp(async dir =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        var (had, sent, asked) = (d.Received, server.BytesServed, server.Requests);
+        Task run;
+        using (Hold(d.TargetPath + ".part.dsm"))
+        {
+            d = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName); // as after a restart of the app
+            run = d.StartAsync();
+            await Task.WhenAny(run, WaitUntil(() => server.Requests > asked, "a request"), Task.Delay(500)); // a run that doesn't wait asks at once
+            Check(server.Requests == asked, "the server was asked before the progress could be read");
+            Check(!run.IsCompleted, $"the run ended while the file was in use: {d.Error}");
+        }
+        await run;
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        var again = server.BytesServed - sent;
+        Check(again < body.Length - had + 2 * MB, $"{had} bytes were on disk, yet {again} were downloaded");
+    });
+}
+
+static async Task ProgressLockedForLong()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    await WithTemp(dir => WithPatience(300, async () =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        foreach (var end in new[] { ".part.dsm", ".part" })
+        {
+            var (had, asked, disk) = (d.Received, server.Requests, OnDisk(d));
+            using (Hold(d.TargetPath + end))
+            {
+                await d.StartAsync();
+                Check(d.Status == DownloadStatus.Error && d.Error!.StartsWith("Another program is using", StringComparison.Ordinal) && d.Error.EndsWith("Nothing was lost: resume to try again.", StringComparison.Ordinal), $"{end} in use: {d.Status}, {d.Error}");
+            }
+            Check(d.Error!.Contains(end == ".part" ? "the part already downloaded" : "this download's progress file"), d.Error);
+            Check(server.Requests == asked, "the server was asked although the progress couldn't be read");
+            Check(OnDisk(d) == disk, $"{end} in use: something on disk changed");
+            Check(d.Received == had, $"the download shows {d.Received} bytes instead of {had}");
+        }
+        var (before, served) = (d.Received, server.BytesServed);
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        var again = server.BytesServed - served;
+        Check(again < body.Length - before + 2 * MB, $"{before} bytes were on disk, yet {again} were downloaded");
+    }));
+}
+
+static async Task ProgressLockedUntilPause()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    await WithTemp(dir => WithPatience(300, async () =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        using (Hold(d.TargetPath + ".part.dsm"))
+        {
+            var run = d.StartAsync();
+            await WaitUntil(() => run.IsCompleted || (d.Status == DownloadStatus.Downloading && d.Received > 256 * KB), "an end or some bytes");
+            await d.PauseAsync();
+            await run;
+        }
+        var last = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName);
+        await last.StartAsync();
+        Check(last.Status == DownloadStatus.Completed, last.Error);
+        Check(Same(body, last.TargetPath!), "the finished file has wrong bytes");
+    }));
+}
+
+static async Task StartOverWithReader()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    await WithTemp(dir => WithPatience(300, async () =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        foreach (var end in new[] { ".part.dsm", ".part" })
+        {
+            var (had, disk) = (d.Received, OnDisk(d));
+            using (Hold(d.TargetPath + end, reads: true)) // an ordinary reader: the file can be read, not removed
+            {
+                Check(d.StartOver(), "start over");
+                var run = d.StartAsync();
+                await WaitUntil(() => run.IsCompleted || (d.Status == DownloadStatus.Downloading && d.Received > 256 * KB), "an end or some bytes");
+                await d.PauseAsync();
+                await run;
+            }
+            // What 1.9.1 did wrong shows in the file: a later resume must never finish with other bytes.
+            Check(OnDisk(d) == disk, $"{end} in use: something on disk changed");
+            Check(d.Received == had && d.Size == body.Length, $"the download shows {d.Received} of {d.Size} bytes instead of {had}");
+        }
+        var kept = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName); // the app was restarted: the old progress is still good
+        var sent = server.BytesServed;
+        await d.StartAsync(); // the same object still starts over, as it was told to
+        Check(d.Status == DownloadStatus.Completed, d.Error);
+        Check(Same(body, d.TargetPath!), "content differs");
+        Check(server.BytesServed - sent >= body.Length, "the download was to start from the beginning");
+        Check(kept.TargetPath == d.TargetPath && Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
+    }));
+    await WithTemp(dir => WithPatience(300, async () =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        using (Hold(d.TargetPath + ".part.dsm", reads: true))
+        {
+            d.StartOver();
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Error && d.Error == "The old progress file can't be removed because another program is using it. Nothing was changed: resume to try again.", $"{d.Status}: {d.Error}");
+        }
+        var again = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName);
+        await again.StartAsync();
+        Check(again.Status == DownloadStatus.Completed && Same(body, again.TargetPath!), $"{again.Status}, {again.Error}: wrong bytes, or no file");
+    }));
+}
+
+static async Task StartOverThatFails()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    var other = RandomNumberGenerator.GetBytes(6 * MB);
+    await WithTemp(async dir =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        var (had, disk) = (d.Received, OnDisk(d));
+        server.ReplaceAfter(server.Requests, other, "\"v2\""); // another file is there now, and it doesn't fit on the drive
+        DiskSpace.FreeOverride = _ => 0;
+        try
+        {
+            d.StartOver();
+            await d.StartAsync();
+        }
+        finally { DiskSpace.FreeOverride = _ => null; }
+        Check(d.Status == DownloadStatus.Error && d.Error!.Contains("free space"), $"{d.Status}: {d.Error}");
+        Check(OnDisk(d) == disk, "a start over that failed before it began changed the disk");
+        Check(d.Received == had && d.Size == body.Length, $"the download shows {d.Received} of {d.Size} bytes instead of {had} of {body.Length}");
+        await d.StartAsync(); // still told to start over
+        Check(d.Status == DownloadStatus.Completed && Same(other, d.TargetPath!), $"{d.Status}: {d.Error}");
+    });
+}
+
+static async Task ProgressDamaged()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    foreach (var text in new[] { "{ \"version\": 1, \"size\": 83", "null", "", "{\"version\":1,\"size\":8388608,\"segments\":[{\"start\":0,\"end\":99,\"received\":50}]}" })
+    {
+        using var server = SlowServer(body);
+        await WithTemp(async dir =>
+        {
+            var d = await PausedDownload(server, dir, 2 * MB);
+            var had = d.Received;
+            File.WriteAllText(d.TargetPath + ".part.dsm", text);
+            var (disk, asked) = (OnDisk(d), server.Requests);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Error && d.Error == "This download's progress file is damaged, so the download can't continue where it stopped. Restart it from the beginning.", $"'{text}': {d.Status}, {d.Error}");
+            Check(OnDisk(d) == disk && server.Requests == asked && d.Received == had, $"'{text}': something changed");
+            d.StartOver();
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"'{text}': restarted, {d.Status}, {d.Error}");
+        });
+    }
+}
+
+static async Task StaleProgressOfOldVersion()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    await WithTemp(async dir =>
+    {
+        // As 1.9.1 left it: the part was emptied and partly filled again, and the progress file is still the one from before.
+        var d = await PausedDownload(server, dir, 6 * MB);
+        var old = File.ReadAllBytes(d.TargetPath + ".part.dsm");
+        d.StartOver();
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Status == DownloadStatus.Downloading && d.Received > 512 * KB, "some bytes of the second run");
+        await d.PauseAsync();
+        await run;
+        File.WriteAllBytes(d.TargetPath + ".part.dsm", old);
+        var last = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName);
+        await last.StartAsync();
+        Check(last.Status == DownloadStatus.Completed, last.Error);
+        Check(Same(body, last.TargetPath!), "the finished file has places that were never downloaded");
+    });
+}
+
+static async Task OnlyWhatWasWritten()
+{
+    // The arithmetic: units of 64 KB, and the last one before a hole may be half written.
+    const long U = 64 * KB;
+    var saved = new List<SegmentState> { new(0, 10 * U - 1, 5 * U + 100), new(10 * U, 20 * U - 1, 3 * U), new(20 * U, 30 * U - 1, 0) };
+    string Kept(params (long, long)[] written) => string.Join(" ", Segments.OnlyWritten(saved, written, (_, _) => true).Select(s => s.Received));
+    var all = $"{5 * U + 100} {3 * U} 0";
+    Check(Kept((0, 6 * U), (10 * U, 13 * U)) == all, "everything was written");
+    Check(Kept((0, 13 * U)) == all, "one run over two ranges");
+    Check(Kept((0, 3 * U), (4 * U, 6 * U), (10 * U, 13 * U)) == $"{2 * U} {2 * U} 0", "a hole in the first range: " + Kept((0, 3 * U), (4 * U, 6 * U), (10 * U, 13 * U)));
+    Check(Kept((10 * U, 13 * U)) == $"0 {2 * U} 0", "the first range was never written: " + Kept((10 * U, 13 * U)));
+    Check(Kept() == "0 0 0", "nothing was written");
+    Check(ReferenceEquals(Segments.OnlyWritten(saved, [], (_, _) => false), saved), "a \"hole\" that holds data: the file system's answer is not used");
+
+    // A file full of zeros: a zero that was written is a byte that is there.
+    var body = new byte[8 * MB];
+    using var server = SlowServer(body);
+    await WithTemp(async dir =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        Check(File.GetAttributes(d.TargetPath + ".part").HasFlag(FileAttributes.SparseFile), "this test needs a drive with sparse files");
+        var (had, sent) = (d.Received, server.BytesServed);
+        var resumed = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName);
+        long first = -1;
+        resumed.StatusChanged += i => { if (i.Status == DownloadStatus.Downloading) first = i.Received; };
+        await resumed.StartAsync();
+        Check(resumed.Status == DownloadStatus.Completed && Same(body, resumed.TargetPath!), $"{resumed.Status}: {resumed.Error}");
+        Check(first == had, $"{had} bytes of zeros were on disk, and the resume began at {first}");
+        Check(server.BytesServed - sent < body.Length - had + 2 * MB, "the zeros were downloaded again");
+    });
+}
+
+static async Task OrphanSidecar()
+{
+    var body = RandomNumberGenerator.GetBytes(2 * MB);
+    using var server = new RangeServer(body);
+    await WithTemp(async dir =>
+    {
+        var orphan = Path.Join(dir, "test file.bin.part.dsm");
+        File.WriteAllText(orphan, "left behind");
+        using (Hold(orphan, reads: true))
+        {
+            var d = New(server.BaseUrl + "/file", dir, 4);
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
+            Check(Names(dir).SequenceEqual(["test file (1).bin", "test file.bin.part.dsm"]), "a name with a progress file nobody can remove: " + string.Join(", ", Names(dir)));
+            Check(File.ReadAllText(orphan) == "left behind", "the progress file in use was changed");
+        }
+        var next = New(server.BaseUrl + "/file", dir, 4);
+        await next.StartAsync();
+        Check(next.FileName == "test file.bin" && Names(dir).SequenceEqual(["test file (1).bin", "test file.bin"]), "once it can be removed the name is free: " + string.Join(", ", Names(dir)));
+    });
+}
+
+static async Task RebindWithLockedProgress()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    await WithTemp(dir => WithPatience(300, async () =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        var (url, disk) = (d.Url, OnDisk(d));
+        var address = new NewAddress(server.BaseUrl + "/file?sig=new");
+        using (Hold(d.TargetPath + ".part.dsm"))
+        {
+            var refused = await d.RebindAsync(address);
+            Check(refused.Outcome == RebindOutcome.Unreadable && refused.Message.StartsWith("Another program is using this download's progress file.", StringComparison.Ordinal), $"{refused.Outcome}: {refused.Message}");
+            Check(d.Url == url, "a refused address was taken");
+        }
+        Check(OnDisk(d) == disk, "a refusal changed the disk");
+        var taken = await d.RebindAsync(address);
+        Check(taken.Ok && taken.HadProgress, $"{taken.Outcome}: {taken.Message}");
+
+        File.WriteAllText(d.TargetPath + ".part.dsm", "{");
+        disk = OnDisk(d);
+        var unsure = await d.RebindAsync(new NewAddress(server.BaseUrl + "/file?sig=third"));
+        Check(unsure.Ok && unsure.NeedsRestart && unsure.Message.Contains("Restart it from the beginning"), $"{unsure.Outcome}: {unsure.Message}");
+        Check(OnDisk(d) == disk, "a damaged progress file was changed");
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && OnDisk(d) == disk, $"after a damaged progress file: {d.Status}, {d.Error}");
+        d.StartOver();
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
+    }));
+}
+
+static async Task PauseSavesThroughALock()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    await WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received >= 4 * MB, "4 MB");
+        var sidecar = d.TargetPath + ".part.dsm";
+        Task pause;
+        using (Hold(sidecar, reads: true))
+        {
+            pause = d.PauseAsync();
+            await WaitUntil(() => File.Exists(sidecar + ".tmp"), "the save that finds the file in use");
+        }
+        await pause;
+        await run;
+        var saved = JsonDocument.Parse(File.ReadAllText(sidecar)).RootElement.GetProperty("segments").EnumerateArray().Sum(s => s.GetProperty("received").GetInt64());
+        Check(saved == d.Received, $"{d.Received} bytes are on disk, and the progress file says {saved}");
     });
 }
 

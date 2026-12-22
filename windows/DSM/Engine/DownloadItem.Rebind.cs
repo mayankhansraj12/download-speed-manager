@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Dsm.Platform;
 
 namespace Dsm.Engine;
@@ -14,7 +13,7 @@ public sealed record NewAddress(string Url, IReadOnlyDictionary<string, string>?
 
 /// <summary>What the check of a new address found. Message is for the user; on success it says what was compared.</summary>
 public sealed record RebindResult(RebindOutcome Outcome, string Message, ValidatorMatch Validators = ValidatorMatch.None,
-    int Samples = 0, long SampledBytes = 0, bool HadProgress = false)
+    int Samples = 0, long SampledBytes = 0, bool HadProgress = false, bool NeedsRestart = false)
 {
     public bool Ok => Outcome == RebindOutcome.Accepted;
 }
@@ -83,12 +82,18 @@ public sealed partial class DownloadItem
         Idle();
         await _saveLock.WaitAsync(ct); // a save from the run that just ended is read whole
         _saveLock.Release();
-        var saved = ReadProgress();
+        var read = await ReadProgressAsync(ct);
+        if (read.State == ReadState.Unreadable)
+            throw new Refusal(RebindOutcome.Unreadable, $"{WhyUnreadable(read.Error)} Nothing was changed: try again.");
+        var damaged = read.State == ReadState.Damaged;
+        var saved = Got(read.Value) > 0 ? read.Value : null;
         Idle();
         if (IsWebPageReply(info) && !IsWebPageName(DisplayName))
             throw new Refusal(RebindOutcome.WebPage, "The new address gives a web page instead of the file. It may need a sign-in.");
 
-        var result = new RebindResult(RebindOutcome.Accepted, "Nothing was on disk to compare. The download starts with the new address.");
+        var result = damaged
+            ? new RebindResult(RebindOutcome.Accepted, "The new address was taken without a comparison: this download's progress file is damaged, so the download can't continue where it stopped. Restart it from the beginning.", NeedsRestart: true)
+            : new RebindResult(RebindOutcome.Accepted, "Nothing was on disk to compare. The download starts with the new address.");
         if (saved is not null)
         {
             if (!info.Resumable) throw new Refusal(RebindOutcome.NotResumable, "The new address can't continue the download where it stopped.");
@@ -126,7 +131,7 @@ public sealed partial class DownloadItem
                 Error = null;
                 LinkExpired = false;
                 RefreshedAt = DateTime.Now;
-                _startOver = false;        // the progress was just found good: continue it
+                if (!damaged) _startOver = false; // the progress was just found good: continue it
             }
             if (saved is not null)
             {
@@ -135,9 +140,7 @@ public sealed partial class DownloadItem
                     saved.Url = Url;
                     saved.ETag = ETag;
                     saved.LastModified = LastModified;
-                    var tmp = MetaPath + ".tmp";
-                    await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(saved, Json.Options), CancellationToken.None);
-                    File.Move(tmp, MetaPath, overwrite: true);
+                    await WriteProgressAsync(saved, SavePatience);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
@@ -248,5 +251,5 @@ public sealed partial class DownloadItem
     /// Reads a file: not for the UI thread.</summary>
     public (string? ETag, string? LastModified) Validators() =>
         ETag is not null || LastModified is not null ? (ETag, LastModified)
-        : ReadProgress() is { } state ? (state.ETag, state.LastModified) : (null, null);
+        : LookAtProgress().Value is { } state && Got(state) > 0 ? (state.ETag, state.LastModified) : (null, null); // one try: the row then says "Not known yet"
 }

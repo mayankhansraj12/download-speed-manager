@@ -1,13 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ADDRESS_CHANGED } from "../src/engine/download.js";
+import { DownloadManager } from "../src/engine/manager.js";
 import { startServer } from "../src/server.js";
 import { VERSION } from "../src/version.js";
+import { asRoot, whileInUse } from "./in-use.js";
 
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -387,5 +391,121 @@ test("API: a checksum with the download, a check when asked, and a value given l
     files.closeAllConnections();
     await new Promise((resolve) => files.close(resolve));
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- A list that can't be read for a moment (1.9.2) ----
+
+const SERVER = fileURLToPath(new URL("../src/server.js", import.meta.url));
+const SAVED_LIST = JSON.stringify({
+  version: 1,
+  settings: { maxConcurrent: 7 },
+  downloads: [{ id: "kept", url: "http://127.0.0.1:9/kept.bin", dir: ".", status: "paused", fileName: "kept.bin", size: 100, received: 50 }],
+});
+
+/** `fn(dataDir, file, start)` with a saved list; start() starts the server on it and closes it at the end. */
+async function withList(text, fn) {
+  const dir = await mkdtemp(join(tmpdir(), "dsm-api-"));
+  const dataDir = join(dir, "data");
+  const file = join(dataDir, "downloads.json");
+  const apps = [];
+  try {
+    await mkdir(dataDir);
+    await writeFile(file, text);
+    await fn(dataDir, file, async () => {
+      const app = await startServer({ port: 0, dataDir, downloadDir: join(dir, "downloads") });
+      apps.push(app);
+      return app;
+    });
+  } finally {
+    for (const app of apps) await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** `node src/server.js` until it ends, or says that it runs (then it is stopped). */
+async function runServer(dataDir) {
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, DSM_DATA_DIR: dataDir, DSM_DOWNLOAD_DIR: dataDir, DSM_PORT: String(port) };
+    const child = spawn(process.execPath, [SERVER], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const timer = setTimeout(() => child.kill(), 60_000);
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      if (stdout.includes("is running")) child.kill();
+    });
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+test("the server doesn't start over a list that can't be read, says why, and never writes over it", { skip: asRoot }, async () => {
+  await withList(SAVED_LIST, async (dataDir, file, start) => {
+    const manager = new DownloadManager({ dataDir, downloadDir: dataDir });
+    await whileInUse(file, {}, async () => {
+      await assert.rejects(manager.load(), (err) => err.code === "DSM_LIST_UNREADABLE" && err.message.includes(file) && /can't be read right now/.test(err.message));
+      await assert.rejects(start(), { code: "DSM_LIST_UNREADABLE" });
+      const run = await runServer(dataDir);
+      assert.equal(run.code, 1, run.stdout);
+      assert.equal(run.stdout, "");
+      assert.match(run.stderr, /^Your download list can't be read right now\. [^\n]*downloads\.json[^\n]*\n$/, "one line, without a stack");
+    });
+    // The file is free again, but this manager has never seen what is in it.
+    manager.updateSettings({ maxConcurrent: 2 });
+    await manager.flush();
+    await manager.shutdown();
+    assert.equal(await readFile(file, "utf8"), SAVED_LIST);
+    assert.deepEqual(await readdir(dataDir), ["downloads.json"]);
+
+    const app = await start();
+    assert.deepEqual([app.manager.list().map((d) => d.id), app.manager.settings.maxConcurrent], [["kept"], 7]);
+  });
+});
+
+test("a list in use for a moment at the start is waited for", { skip: asRoot }, async () => {
+  await withList(SAVED_LIST, async (dataDir, file, start) => {
+    const app = await whileInUse(file, {}, async (release) => {
+      const starting = start();
+      starting.catch(() => {}); // judged below
+      await Promise.race([starting, wait(400)]); // it goes on trying; one that takes the list for missing is done by now
+      await release();
+      return starting;
+    });
+    assert.deepEqual([app.manager.list().map((d) => d.id), app.manager.settings.maxConcurrent], [["kept"], 7]);
+    await app.manager.flush();
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    assert.deepEqual([saved.downloads.length, saved.settings.maxConcurrent], [1, 7]);
+  });
+});
+
+test("a damaged list is kept under another name, never over an older one, and the list starts empty", async () => {
+  for (const text of [SAVED_LIST.slice(0, 80), "", "null", "[]", '{"downloads":{}}', '{"downloads":[null]}']) {
+    await withList(text, async (dataDir, file) => {
+      const now = () => new Date(2026, 11, 22, 9, 5, 0);
+      const taken = join(dataDir, "downloads-damaged-202612220905.json");
+      await writeFile(taken, "an older one");
+      const manager = new DownloadManager({ dataDir, downloadDir: dataDir, now });
+      const warnings = [];
+      manager.on("warning", (err) => warnings.push(err.message));
+      await manager.load();
+      assert.equal(manager.list().length, 0);
+      const kept = join(dataDir, "downloads-damaged-202612220905-2.json");
+      assert.equal(await readFile(kept, "utf8"), text);
+      assert.equal(await readFile(taken, "utf8"), "an older one");
+      assert.equal(warnings.length, 1);
+      assert.ok(warnings[0].includes(kept) && /was damaged/.test(warnings[0]), warnings[0]);
+      await manager.shutdown(); // from now on the list is saved again
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")).downloads, []);
+      assert.equal(await readFile(kept, "utf8"), text);
+    });
   }
 });

@@ -509,3 +509,39 @@ test("a damaged list is kept under another name, never over an older one, and th
     });
   }
 });
+
+test("the last save waits for a list that is in use for a moment, and says when it stays in use", { skip: asRoot }, async () => {
+  for (const stays of [false, true]) {
+    await withList(SAVED_LIST, async (dataDir, file) => {
+      const manager = new DownloadManager({ dataDir, downloadDir: dataDir });
+      const warnings = [];
+      manager.on("warning", (err) => warnings.push(err));
+      await manager.load();
+      await whileInUse(file, { reader: true }, async (release) => {
+        manager.updateSettings({ maxConcurrent: 2 });
+        const ending = manager.shutdown();
+        if (!stays) {
+          await Promise.race([ending, wait(400)]);
+          await release();
+        }
+        await ending;
+      });
+      assert.equal(JSON.parse(await readFile(file, "utf8")).settings.maxConcurrent, stays ? 7 : 2);
+      const last = warnings.filter((err) => err.code === "DSM_LIST_UNSAVED").map((err) => err.message);
+      assert.equal(last.length, stays ? 1 : 0, warnings.join("\n"));
+      if (stays) assert.ok(last[0].startsWith("Your download list could NOT be saved: ") && last[0].includes(file), last[0]);
+    });
+  }
+});
+
+test("a list that was only partly taken in is not written over", async () => {
+  const { downloads: [record] } = JSON.parse(SAVED_LIST);
+  const text = JSON.stringify({ version: 1, downloads: [record, { ...record, id: "odd", suggestedName: { toString: null } }, { ...record, id: "last" }] });
+  await withList(text, async (dataDir, file) => {
+    const manager = new DownloadManager({ dataDir, downloadDir: dataDir });
+    await assert.rejects(manager.load());
+    assert.equal(manager.list().length, 1, "the load ended in the middle");
+    await manager.shutdown();
+    assert.equal(await readFile(file, "utf8"), text);
+  });
+});

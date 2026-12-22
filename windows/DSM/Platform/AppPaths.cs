@@ -51,8 +51,8 @@ public static class AppPaths
     public static string ExecutablePath => Environment.ProcessPath ?? Path.Join(AppContext.BaseDirectory, AppId + ".exe");
 }
 
-/// <summary>What became of reading a file. Only Missing means there is nothing to lose: the file was "not found". Unreadable: it is
-/// there, or may be, and can't be read now. Damaged: it was read, and it isn't what this app writes.</summary>
+/// <summary>What became of reading a file. Only Missing means there is nothing to lose: the file was "not found" on a drive that is
+/// there. Unreadable: it is there, or may be, and can't be read now. Damaged: it was read, and it isn't what this app writes.</summary>
 public enum ReadState { Missing, Read, Damaged, Unreadable }
 
 /// <summary>The answer of <see cref="Json.TryRead"/>. Value is set for Read, Error for Damaged and Unreadable.</summary>
@@ -100,7 +100,7 @@ public static class Json
             using var reader = new StreamReader(stream);
             text = reader.ReadToEnd();
         }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return new(ReadState.Missing); }
+        catch (Exception ex) when (IsMissing(ex, path)) { return new(ReadState.Missing); }
         catch (Exception ex) { return new(ReadState.Unreadable, Error: ex); }
         try
         {
@@ -109,6 +109,11 @@ public static class Json
         }
         catch (Exception ex) { return new(ReadState.Damaged, Error: ex) { Text = text }; }
     }
+
+    /// <summary>Does this problem mean that the file isn't there? "No such folder" is also what Windows says about a drive that isn't
+    /// connected (yet), and then the file may well be there.</summary>
+    internal static bool IsMissing(Exception problem, string path) =>
+        problem is FileNotFoundException || (problem is DirectoryNotFoundException && Directory.Exists(Path.GetPathRoot(Path.GetFullPath(path))));
 
     /// <summary>The same with patience: a file in use is tried again for <see cref="Patience"/>, and one that looks damaged is
     /// looked at three times. Not on the UI thread.</summary>
@@ -183,7 +188,7 @@ public static class Json
             File.Delete(path);
             File.GetAttributes(path); // throws "not found" when it is gone; a file deleted while someone reads it can stay until that ends
         }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return; }
+        catch (Exception ex) when (IsMissing(ex, path)) { return; }
         throw new IOException("Windows hasn't removed it yet.");
     }
 

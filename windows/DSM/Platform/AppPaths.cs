@@ -118,9 +118,15 @@ public static class Json
     }
 
     /// <summary>Does this problem mean that the file isn't there? "No such folder" is also what Windows says about a drive that isn't
-    /// connected (yet), and then the file may well be there.</summary>
-    internal static bool IsMissing(Exception problem, string path) =>
-        problem is FileNotFoundException || (problem is DirectoryNotFoundException && Directory.Exists(Path.GetPathRoot(Path.GetFullPath(path))));
+    /// connected (yet), and then the file may well be there. Any folder above it proves that the drive is there: on a share the user
+    /// may not be allowed to look at the first one.</summary>
+    internal static bool IsMissing(Exception problem, string path)
+    {
+        if (problem is not DirectoryNotFoundException) return problem is FileNotFoundException;
+        for (var folder = Path.GetDirectoryName(Path.GetFullPath(path)); folder is not null; folder = Path.GetDirectoryName(folder))
+            if (Directory.Exists(folder)) return true;
+        return false;
+    }
 
     /// <summary>The same with patience: a file in use is tried again for <see cref="Patience"/>, and one that looks damaged is
     /// looked at three times. Not on the UI thread.</summary>

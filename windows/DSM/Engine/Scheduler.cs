@@ -22,6 +22,8 @@ public sealed class Scheduler : IDisposable
     private readonly Action _save;
     private string? _shape;      // the schedule's times and days at the last tick; null: take them as they are
     private bool _ticked;        // false until the first tick
+    private bool _lookedBack;    // false until the run that a restart cut short was looked at, which needs the list
+    private bool _waited;        // a start came while the list couldn't be read
     private Run? _run;           // set while downloads the schedule started are under way
     private long? _limitTold;    // the scheduled limit that was last announced (-1: none)
     private int _endedLast;      // 1 when the latest change of any download was "finished" or "failed" by itself
@@ -67,14 +69,16 @@ public sealed class Scheduler : IDisposable
     {
         var s = _queue.Settings.Schedule;
         var now = Now;
-        if (_queue.Unread || _queue.Settings.Unread)
+        if (_queue.Settings.Unread)
         {
-            // The schedule, or the downloads it is about, can't be read yet. It waits, as if the app started later, so no start is
-            // noted as done and no run as ended. What was added since the app started keeps its own start time.
+            // The schedule can't be read yet. It waits, as if the app started later. What was added keeps its own start time.
             StartAtTheirTimes(now);
             AfterTheLast();
             return;
         }
+        // Without the downloads there is nothing to start: a start isn't noted as done and a run not as ended until the list is
+        // there. A stop, the limit of the hour and the wake timer don't need it.
+        var held = _queue.Unread;
         var changed = false;
         // An edited schedule counts from now: nothing that was due before the edit runs because of the edit.
         var shape = $"{s.StartEnabled} {s.StartTime} {s.StopEnabled} {s.StopTime} {s.Days} {s.OnceOn}";
@@ -84,6 +88,7 @@ public sealed class Scheduler : IDisposable
         {
             s.LastStart = s.LastStop = now;
             _run = null;
+            s.RunOpen = _waited = false;
             changed = true;
         }
         _shape = shape;
@@ -99,7 +104,11 @@ public sealed class Scheduler : IDisposable
         StartAtTheirTimes(now);
 
         var starting = false;
-        if (start is { } due)
+        if (held)
+        {
+            _waited |= start is not null;
+        }
+        else if (start is { } due)
         {
             s.LastStart = due;
             changed = true;
@@ -118,13 +127,14 @@ public sealed class Scheduler : IDisposable
             }
             else
             {
-                Say($"The scheduled start at {Schedule.Describe(due, now)} was missed: the PC was asleep or off, or the app wasn't running.", false);
+                Say($"The scheduled start at {Schedule.Describe(due, now)} was missed: {(_waited ? "the download list couldn't be read" : "the PC was asleep or off, or the app wasn't running")}.", false);
             }
+            _waited = false;
         }
 
         // A run that a restart of Windows or a crash cut short continues when the app is back, while its time lasts.
         // (Exiting the app ends a run: see EndRun. The downloads came back paused, as every interrupted download does.)
-        if (first && s.RunOpen && _run is null && noted is { } began)
+        if (!_lookedBack && !held && s.RunOpen && _run is null && noted is { } began)
         {
             var until = Schedule.StopFor(s, began);
             if (until is { } end ? now < end : now - began < TimeSpan.FromHours(24))
@@ -139,12 +149,15 @@ public sealed class Scheduler : IDisposable
             }
         }
 
+        _lookedBack |= !held;
+
         if (stop is { } over)
         {
             s.LastStop = over;
             changed = true;
-            // Nothing to stop: on the first tick (nothing ran before the app started), and when a later start has just begun.
-            var moot = first || (starting && start > over);
+            // Nothing to stop: on the first tick (nothing ran before the app started), and when a later start has just begun, or
+            // will when the list is there.
+            var moot = first || ((starting || held) && start > over);
             if (!moot && Busy())
             {
                 var action = Following();
@@ -191,7 +204,7 @@ public sealed class Scheduler : IDisposable
         WakeAtUtc = WakeTimer.Request(wake, _queue.Clock.GetUtcNow().UtcDateTime);
 
         // Saved, so that a run survives a restart of Windows.
-        if (s.RunOpen != (_run is not null)) (s.RunOpen, changed) = (_run is not null, true);
+        if (!held && s.RunOpen != (_run is not null)) (s.RunOpen, changed) = (_run is not null, true);
         if (changed) _save();
     }
 

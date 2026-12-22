@@ -9,6 +9,31 @@ command line), MINOR for new features, PATCH for fixes.
 
 ## [Unreleased]
 
+## [1.9.2] - 2026-12-22
+
+### Fixed
+
+- **A file in use no longer costs a download** (Windows app and Node.js engine). When another program, such
+  as a virus scanner or a backup, held a download's progress file at the wrong moment, the download started
+  over from the beginning, and in rare cases the finished file was wrong although it said it was complete.
+  Now the app tries again for two seconds. If that doesn't help, the download stops, says why, and keeps
+  everything: resume it to go on. It starts over only when you ask for that.
+- If a download started over by itself in an earlier version and you need to be sure of the file, compare
+  its checksum with the one on the website, or download it again.
+- **The download list and the settings are never replaced by empty ones** (both). A list or settings file
+  that can't be read is left as it is. The Windows app says so, reads it as soon as it can, and keeps what
+  you add meanwhile. The Node.js engine doesn't start until its list can be read. A damaged file is kept
+  under another name.
+- **A list that can't be saved when the Windows app closes** is kept in a file of its own, and the next start
+  uses it.
+- **Downloads that started over after a pause** (both). When a connection had not received anything yet, or
+  (Windows app) a range was split just as it was written, the next resume refused the saved progress. Such
+  downloads now continue, also those paused in an earlier version.
+- **A finished file gets a free name** (Windows app), also when the name was taken in the last moment, and
+  waits when another program holds the file.
+- **Cancel** (Node.js engine). Resuming, cancelling or removing a download while its files are still being
+  deleted always ends the way you asked last. A file in use there no longer stops the server.
+
 ## [1.9.1] - 2026-12-22
 
 ### Fixed

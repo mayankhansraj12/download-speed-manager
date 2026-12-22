@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using Dsm.Platform;
 
 namespace Dsm.Engine;
@@ -68,7 +71,26 @@ public sealed class DownloadQueue
 
     private bool _readingAgain;
     private string? _unsaved;                       // guarded by _flushGate: where this session keeps what was added while the list is unread
-    private readonly List<string> _merged = [];     // guarded by _flushGate: such files whose downloads are in the list, to delete once that is saved
+    private readonly List<string> _merged = [];     // guarded by _flushGate: files kept apart whose downloads are in the list, to delete once that is saved
+    private string _saved = "";                     // guarded by _flushGate: the Print of downloads.json as this session read or wrote it last; empty: there is none
+
+    /// <summary>The whole list of a session that had read downloads.json, but could not write it when the app closed
+    /// (downloads-whole-….json). It is newer than the downloads.json it was made for, and says what was removed since.</summary>
+    private sealed class WholeList
+    {
+        public string? Instead { get; set; }            // the Print of that downloads.json: a list written since then is newer than this one
+        public List<string> Holds { get; set; } = [];   // files kept apart whose downloads were in the list already, by name
+        public List<DownloadRecord> Downloads { get; set; } = [];
+    }
+
+    /// <summary>A file with downloads that aren't in downloads.json. <c>Whole</c>: null for downloads-unsaved-….json, which has only
+    /// what a session added that never read the list.</summary>
+    private sealed record Apart(string Path, List<DownloadRecord> Records, WholeList? Whole)
+    {
+        public string Name => System.IO.Path.GetFileName(Path);
+    }
+
+    private static string Print(string? text) => text is null ? "" : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
     private static string ListPath => Path.Join(AppPaths.DataDir, "downloads.json");
 
@@ -93,7 +115,14 @@ public sealed class DownloadQueue
             Unread = true;
             return;
         }
-        Merge(read.Value ?? [], KeptApart());
+        var (apart, held) = KeptApart(patient: false);
+        if (held is not null)
+        {
+            UnreadWhy = held;
+            Unread = true;
+            return;
+        }
+        Merge(read, apart);
     }
 
     /// <summary>Look at a list that couldn't be read once more, and take it in when it can be. The reading happens on a pool
@@ -104,23 +133,30 @@ public sealed class DownloadQueue
         _readingAgain = true;
         try
         {
-            var (read, copy, apart) = await Task.Run(async () =>
+            var (read, apart, held) = await Task.Run(async () =>
             {
                 var answer = await Json.ReadAsync<List<DownloadRecord>>(ListPath);
-                var aside = answer.State == ReadState.Damaged ? Json.SetAside(ListPath, Now) : null;
-                return (answer, aside, KeptApart());
+                var (files, problem) = KeptApart(patient: true);
+                return (answer, files, problem);
             });
             lock (_gate)
             {
-                if (_closing) return true; // the last save is under way: what this session has goes to its own file
+                // The last save is under way: what this session has goes to its own file. A damaged list stays where it is, so that
+                // the next start finds it and says so.
+                if (_closing) return true;
             }
-            if (read.State == ReadState.Unreadable || (read.State == ReadState.Damaged && copy is null))
+            var why = read.State == ReadState.Unreadable ? Json.Why(read.Error, "downloads.json") : held;
+            if (why is null && read.State == ReadState.Damaged)
             {
-                UnreadWhy = read.State == ReadState.Unreadable ? Json.Why(read.Error, "downloads.json") : "downloads.json is damaged and can't be moved out of the way.";
+                DamagedCopy = Json.SetAside(ListPath, Now);
+                if (DamagedCopy is null) why = "downloads.json is damaged and can't be moved out of the way.";
+            }
+            if (why is not null)
+            {
+                UnreadWhy = why;
                 return true;
             }
-            DamagedCopy = copy;
-            Merge(read.Value ?? [], apart);
+            Merge(read, apart);
             ListRead?.Invoke();
             return true;
         }
@@ -130,31 +166,53 @@ public sealed class DownloadQueue
         }
     }
 
-    /// <summary>The downloads of sessions that couldn't read the list, by file.</summary>
-    private List<(string Path, List<DownloadRecord> Records)> KeptApart()
+    /// <summary>The files with downloads that aren't in downloads.json, oldest first. <c>Held</c>, as a sentence: a whole list is in the
+    /// way of reading on, because it is newer than downloads.json and can't be read now.</summary>
+    /// <param name="patient">Try a whole list for a while, and put a damaged one away. False on the UI thread: one look.</param>
+    private (List<Apart> Files, string? Held) KeptApart(bool patient)
     {
-        var found = new List<(string, List<DownloadRecord>)>();
-        string[] files;
-        try { files = Directory.GetFiles(AppPaths.DataDir, "downloads-unsaved-*.json"); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return found; } // no data folder yet
-        foreach (var path in files.Order(StringComparer.Ordinal))
+        var found = new List<Apart>();
+        string? held = null;
+        foreach (var path in Files("downloads-whole-*.json"))
         {
-            var read = Json.TryRead<List<DownloadRecord>>(path);
-            if (read.Value is { } records) found.Add((path, records));
-            else if (read.State != ReadState.Missing) ErrorLog.Write(read.Error, "Reading " + Path.GetFileName(path)); // it stays: the next start tries again
+            var whole = patient ? Json.ReadBlocking<WholeList>(path) : Json.TryRead<WholeList>(path);
+            if (whole.Value is { } list) found.Add(new(path, list.Downloads ?? [], list));
+            else if (patient && whole.State == ReadState.Damaged && Json.SetAside(path, Now, like: ListPath) is not null) ErrorLog.Write(whole.Error, "Reading " + Path.GetFileName(path)); // downloads.json is what is left
+            else if (whole.State != ReadState.Missing) held ??= Json.Why(whole.Error, Path.GetFileName(path));
         }
-        return found;
+        foreach (var path in Files("downloads-unsaved-*.json"))
+        {
+            var added = Json.TryRead<List<DownloadRecord>>(path);
+            if (added.Value is { } records) found.Add(new(path, records, null));
+            else if (added.State != ReadState.Missing) ErrorLog.Write(added.Error, "Reading " + Path.GetFileName(path)); // it stays: the next start tries again
+        }
+        return (found, held);
+
+        static string[] Files(string pattern)
+        {
+            try { return [.. Directory.GetFiles(AppPaths.DataDir, pattern).Order(StringComparer.Ordinal)]; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return []; } // no data folder yet
+        }
     }
 
-    /// <summary>Put the saved downloads in front of what this session has, and go back to saving in the list itself.</summary>
-    private void Merge(List<DownloadRecord> list, List<(string Path, List<DownloadRecord> Records)> apart)
+    /// <summary>Put the saved downloads in front of what this session has, and go back to saving in the list itself.
+    /// A whole list stands in for the downloads.json it was made for. The other files only add what isn't known yet.</summary>
+    private void Merge(ReadResult<List<DownloadRecord>> read, List<Apart> apart)
     {
-        var plain = list.Any(r => r?.Headers?.Keys.Any(Secrets.IsSecret) == true);
+        bool plain;
         lock (_flushGate) // no save falls in between
         {
+            _saved = read.State == ReadState.Read ? Print(read.Text) : "";
+            // This session's own file says less than the session itself: a download can have been removed since it was written.
+            apart = [.. apart.Where(f => f.Path != _unsaved && !_merged.Contains(f.Path))];
+            var held = apart.SelectMany(f => f.Whole?.Holds ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var news = apart.Where(f => !held.Contains(f.Name)).ToList();
+            var whole = news.LastOrDefault(f => f.Whole?.Instead == _saved);
+            var list = whole?.Records ?? read.Value ?? [];
+            plain = list.Any(r => r?.Headers?.Keys.Any(Secrets.IsSecret) == true);
             var ids = Items.Select(i => i.Id).ToHashSet();
             var loaded = new List<DownloadItem>();
-            foreach (var record in list.Concat(apart.SelectMany(f => f.Records)))
+            foreach (var record in list.Concat(news.Where(f => f != whole).SelectMany(f => f.Records)))
             {
                 if (record is null || (!string.IsNullOrEmpty(record.Id) && !ids.Add(record.Id))) continue; // in this session already
                 // Interrupted downloads come back paused; their .part.dsm file knows where to resume.
@@ -388,7 +446,9 @@ public sealed class DownloadQueue
         _saveTimer.Change(Timeout.Infinite, Timeout.Infinite);
         // The last save. Another program may hold the list for a moment: try for a while before giving up.
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        while (!Flush() && clock.Elapsed < Json.Patience) await Task.Delay(Json.Step);
+        bool saved;
+        while (!(saved = Flush()) && clock.Elapsed < Json.Patience) await Task.Delay(Json.Step);
+        if (!saved) KeepWhole();
         KeepAwake.Set(false);
     }
 
@@ -405,9 +465,10 @@ public sealed class DownloadQueue
                     KeepApart(records);
                     return true;
                 }
-                Json.WriteAtomic(ListPath, records);
-                foreach (var path in _merged) TryDelete(path); // their downloads are in the list now
-                _merged.Clear();
+                var text = JsonSerializer.Serialize(records, Json.Options);
+                Json.WriteTextAtomic(ListPath, text);
+                _saved = Print(text);
+                _merged.RemoveAll(PutAway); // their downloads are in the list now
             }
             return true;
         }
@@ -426,7 +487,43 @@ public sealed class DownloadQueue
     private void KeepApart(List<DownloadRecord> records)
     {
         if (records.Count > 0) Json.WriteAtomic(_unsaved ??= Json.Free(ListPath, "unsaved", Now), records);
-        else if (_unsaved is { } empty) TryDelete(empty); // what was added is removed again
+        else if (_unsaved is { } empty) PutAway(empty); // what was added is removed again
+    }
+
+    /// <summary>The app closes and the list can't be written: keep all of it in a file of its own, which the next start takes in.</summary>
+    private void KeepWhole()
+    {
+        try
+        {
+            lock (_flushGate)
+            {
+                if (Unread) return; // then the file of what was added couldn't be written, and neither can this one
+                var records = Items.Select(i => i.ToRecord()).ToList();
+                if (_merged.Count == 0 && Print(JsonSerializer.Serialize(records, Json.Options)) == _saved) return; // the list says all of it
+                Json.WriteAtomic(Json.Free(ListPath, "whole", Now), new WholeList { Instead = _saved, Holds = [.. _merged.Select(p => Path.GetFileName(p))], Downloads = records });
+                _merged.RemoveAll(PutAway);
+            }
+        }
+        catch (Exception ex) { ErrorLog.Write(ex, "Keeping the download list in another file"); }
+    }
+
+    /// <summary>Delete a file whose downloads are saved elsewhere. False when it is still there: then it is emptied if possible, so
+    /// that a later start doesn't take in again what was removed since.</summary>
+    private static bool PutAway(string path)
+    {
+        try
+        {
+            Json.Remove(path);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* in use, or read-only: emptied below */ }
+        try
+        {
+            using var file = new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            file.Write(Path.GetFileName(path).StartsWith("downloads-whole-", StringComparison.Ordinal) ? "{}"u8 : "[]"u8);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* tried again at the next save */ }
+        return false;
     }
 
     private void ScheduleSave() => _saveTimer.Change(500, Timeout.Infinite);

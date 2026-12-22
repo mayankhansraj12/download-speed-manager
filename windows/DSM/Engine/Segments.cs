@@ -170,13 +170,12 @@ public static class Segments
             var next = end; // where the written part after the hole begins
             foreach (var range in written)
             {
-                if (range.End <= at) continue;
                 if (range.Start > at)
                 {
                     next = Math.Min(end, range.Start);
                     break;
                 }
-                at = range.End;
+                at = Math.Max(at, range.End);
                 if (at >= end) break;
             }
             if (at < end)
@@ -211,9 +210,9 @@ public static class Segments
     {
         if (segments is null || segments.Count == 0) return false;
         long expected = 0;
-        foreach (var s in segments.OrderBy(s => s.Start))
+        // An empty range is left out: its place in the order is a matter of chance, because it starts where the next one does.
+        foreach (var s in segments.OrderBy(s => s.Start).Where(s => !(IsEmpty(s) && s.Start >= 0 && s.Start <= size && s.Received is >= 0 and <= OneWrite)))
         {
-            if (IsEmpty(s) && s.Start >= 0 && s.Start <= size && s.Received is >= 0 and <= OneWrite) continue; // its place in the order is a matter of chance: it starts where the next one does
             var length = s.End - s.Start + 1;
             if (s.Start != expected || s.End < s.Start || s.Received < 0 || s.Received > length + OneWrite) return false;
             expected = s.End + 1;

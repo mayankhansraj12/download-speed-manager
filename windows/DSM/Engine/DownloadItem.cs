@@ -915,46 +915,61 @@ public sealed partial class DownloadItem
     private async Task StartAtZeroAsync(CancellationToken ct)
     {
         await _saveLock.WaitAsync(ct);
-        FileStream? part = null;
         try
         {
             lock (_sync) _segments.Clear(); // a save that waits for the lock finds nothing to write
-            // The old part first, held from here on: when it is in use, its progress must still be there afterwards.
-            if (await Json.TryPatientlyAsync(() =>
-                {
-                    try { part = new FileStream(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
-                    catch (FileNotFoundException) { /* no old part: it is made below */ }
-                    return Task.CompletedTask;
-                }, Json.Patience, ct) is { } held)
-                throw new DownloadError(CantReplace(held, "The part already downloaded can't be replaced"));
-            // The sidecar last: once it is gone, the old progress is.
-            if (await Json.TryPatientlyAsync(() =>
-                {
-                    Json.Remove(MetaPath + ".tmp");
-                    Json.Remove(MetaPath);
-                    return Task.CompletedTask;
-                }, Json.Patience, ct) is { } stuck)
-                throw new DownloadError(CantReplace(stuck, "The old progress file can't be removed"));
-            lock (_sync)
+            // The old part first, held until its progress is gone: when it is in use, its progress must still be there afterwards.
+            using (await HoldOldPartAsync(ct))
             {
-                _startOver = false; // done: there is nothing left to go back to
-                Received = 0;
-                _before = null;
+                // The sidecar last: once it is gone, the old progress is.
+                if (await Json.TryPatientlyAsync(() =>
+                    {
+                        Json.Remove(MetaPath + ".tmp");
+                        Json.Remove(MetaPath);
+                        return Task.CompletedTask;
+                    }, Json.Patience, ct) is { } stuck)
+                    throw new DownloadError(CantReplace(stuck, "The old progress file can't be removed"));
+                lock (_sync)
+                {
+                    _startOver = false; // done: there is nothing left to go back to
+                    Received = 0;
+                    _before = null;
+                }
             }
             // Opened again to empty it: shortening it to 0 through a handle that stays open leaves its old space "written" (OnlyWritten).
-            part?.Dispose();
-            if (await Json.TryPatientlyAsync(() =>
-                {
-                    part = new FileStream(PartPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
-                    return Task.CompletedTask;
-                }, Json.Patience, ct) is { } taken) ExceptionDispatchInfo.Throw(taken);
-            PreparePartFile(part!, Resumable ? Size : null, Folder);
+            using var part = await CreatePartAsync(ct);
+            PreparePartFile(part, Resumable ? Size : null, Folder);
         }
         finally
         {
-            part?.Dispose();
             _saveLock.Release();
         }
+    }
+
+    /// <summary>The part of an earlier run, opened so that nobody else can use it. Null: there is none.</summary>
+    private async Task<FileStream?> HoldOldPartAsync(CancellationToken ct)
+    {
+        FileStream? part = null;
+        if (await Json.TryPatientlyAsync(() =>
+            {
+                try { part = new FileStream(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+                catch (FileNotFoundException) { /* no old part: a new one is made */ }
+                return Task.CompletedTask;
+            }, Json.Patience, ct) is { } held)
+            throw new DownloadError(CantReplace(held, "The part already downloaded can't be replaced"));
+        return part;
+    }
+
+    /// <summary>A new, empty part, in place of the old one when there is one.</summary>
+    private async Task<FileStream> CreatePartAsync(CancellationToken ct)
+    {
+        FileStream? part = null;
+        if (await Json.TryPatientlyAsync(() =>
+            {
+                part = new FileStream(PartPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
+                return Task.CompletedTask;
+            }, Json.Patience, ct) is { } taken) ExceptionDispatchInfo.Throw(taken);
+        return part!;
     }
 
     private static string CantReplace(Exception problem, string what) =>

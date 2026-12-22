@@ -66,7 +66,7 @@ public sealed partial class DownloadItem
             lock (_sync) startOver = _startOver;
             // Asked before the server is: progress that can't be read, or is damaged, ends the run here.
             var found = FileName is null || startOver ? null : Trusted(await ReadProgressAsync(ct));
-            var saved = Got(found) > 0 ? new Expected(found!.Size, found.ETag, found.LastModified) : null;
+            var saved = found is not null && Got(found) > 0 ? new Expected(found.Size, found.ETag, found.LastModified) : null;
             var info = await ProbeWithPatienceAsync(saved, ct);
             FinalUrl = info.FinalUri;
             lock (_sync)

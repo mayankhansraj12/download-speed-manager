@@ -26,7 +26,7 @@ internal static class Program
         }
         if (command.Type == "exit") return 0; // nothing running, nothing to close
 
-        var settings = AppSettings.Load(); // before the start-up code: it only reads a file
+        var settings = AppSettings.Load(); // before the start-up code: it only reads a file, and may wait for it
         // Must come before ApplicationConfiguration.Initialize(): the first call decides, and Initialize() makes one for SystemAware.
         if (settings.StartDpiMode == HighDpiMode.PerMonitorV2) Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         ApplicationConfiguration.Initialize();
@@ -42,7 +42,8 @@ internal static class Program
         ApplyTheme(settings.Theme); // must happen before any window is created
         var queue = new DownloadQueue(settings);
         queue.Load();
-        if (settings.BrowserIntegration) TryRun(BrowserIntegration.Register); // keeps the host path current
+        // Settings that couldn't be read are the defaults for now: the user may have turned these off.
+        if (settings.BrowserIntegration && !settings.Unread) TryRun(BrowserIntegration.Register); // keeps the host path current
         if (settings.LaunchOnStartup) TryRun(() => Startup.Apply(true));
         NetworkWatch.Start(); // downloads waiting for the network look again as soon as Windows reports a change
 

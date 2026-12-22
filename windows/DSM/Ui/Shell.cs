@@ -65,7 +65,7 @@ internal sealed class Shell : ApplicationContext
         BuildTray();
         if (_clipboard is not null)
         {
-            _clipboard.Enabled = settings.MonitorClipboard;
+            _clipboard.Enabled = settings.MonitorClipboard && !settings.Unread; // it may have been turned off
             _clipboard.Filter.AlreadyInList = url =>
                 Queue.Items.Any(d => d.Url == url && d.Status != DownloadStatus.Cancelled);
             _clipboard.LinkCopied += url => ShowAddDialog(new AddRequest(url));
@@ -78,16 +78,69 @@ internal sealed class Shell : ApplicationContext
             foreach (var item in Queue.Items.Where(i => i.Status == DownloadStatus.Downloading)) SayNetworkChanges(item);
             // Windows' time zone may have been changed, and .NET keeps the old one until it is told. Once a minute costs half a millisecond.
             if (++_ticks % 60 == 0) TimeZoneInfo.ClearCachedData();
+            _ = ReadSettingsLateAsync(); // both return at once when their file was read at start-up
+            _ = ReadListLateAsync();
             // Once a second, on this thread, which also owns the settings: the schedule needs no lock and no timer of its own.
             try { _scheduler.Tick(); }
             catch (Exception ex) { ErrorLog.Write(ex, "Scheduler"); } // a timer must never take the app down
         };
         _trayTimer.Start();
         _updateTimer.Tick += async (_, _) => await AutoCheckForUpdatesAsync();
-        if (settings.CheckForUpdates) _updateTimer.Start();
+        if (settings.CheckForUpdates && !settings.Unread) _updateTimer.Start();
         Attach(_main);
         if (!Headless) SystemEvents.UserPreferenceChanged += OnPreferenceChanged; // a static event: removed again in Dispose
         if (!startHidden) ShowMain();
+    }
+
+    // ---- Files that couldn't be read at start-up ---------------------------------------------------
+
+    internal const string ListUnread = "Your download list can't be read right now";
+
+    internal static string ListUnreadHint(DownloadQueue queue) =>
+        $"{queue.UnreadWhy} The list appears as soon as it can be read, and what you add meanwhile is kept.";
+
+    private readonly HashSet<string> _fileTold = [];   // the notices about a file that were given: each is given once
+    private bool _optionsOpen;
+    private bool _resumePending;   // resume-after-update.json hasn't been dealt with yet
+
+    private void TellOnce(string title, string text)
+    {
+        if (_fileTold.Add(title)) Notice((title, text), ToolTipIcon.Warning);
+    }
+
+    private async Task ReadListLateAsync()
+    {
+        try
+        {
+            if (Queue.Unread)
+            {
+                if (!await Queue.ReadAgainAsync() || IsExiting) return;
+                if (Queue.Unread) TellOnce(ListUnread, ListUnreadHint(Queue)); // a moment's lock is over by now and needs no notice
+            }
+            if (Queue.DamagedCopy is { } copy) TellOnce("Your download list was damaged", $"It was kept as {copy} in the app's data folder. The list starts empty.");
+            if (_resumePending) ResumeAfterUpdate();
+        }
+        catch (Exception ex) { ErrorLog.Write(ex, "Reading the download list"); }
+    }
+
+    private async Task ReadSettingsLateAsync()
+    {
+        try
+        {
+            if (Settings.Unread)
+            {
+                // Not under an open Options window: its OK would write what it showed over what was just read.
+                var settled = await Settings.ReadAgainAsync(hold: () => _optionsOpen || IsExiting);
+                if (IsExiting) return;
+                if (settled) UseSettings();
+                else if (Settings.Unread)
+                    TellOnce("Your settings can't be read right now",
+                        $"{Settings.UnreadWhy} The app uses its default settings until it can be read. Changes to Options aren't saved until then.");
+            }
+            if (Settings.DamagedCopy is { } copy)
+                TellOnce("Your settings were damaged", $"They were kept as {copy} in the app's data folder. The app uses its default settings.");
+        }
+        catch (Exception ex) { ErrorLog.Write(ex, "Reading the settings"); }
     }
 
     // ---- Contrast themes and text size ------------------------------------------------------------
@@ -193,7 +246,7 @@ internal sealed class Shell : ApplicationContext
     {
         _updateTimer.Interval = CheckIntervalMs; // after the first check, 20 s after start
         _firstCheckDone = true;
-        if (!Settings.CheckForUpdates || _installingUpdate) return;
+        if (!Settings.CheckForUpdates || Settings.Unread || _installingUpdate) return;
         var check = await RunCheckAsync();
         if (check.State != UpdateState.Available) return;
         var portable = UpdateService.InstalledFolder() is null;
@@ -305,16 +358,23 @@ internal sealed class Shell : ApplicationContext
     private void SaveResumeList()
     {
         var ids = Queue.Items.Where(d => d.IsRunning || d.Status is DownloadStatus.Queued).Select(d => d.Id).ToList();
+        if (_resumePending && Json.TryRead<List<string>>(ResumeFile).Value is { } waiting) ids.AddRange(waiting); // from the update before this one
         try { Json.WriteAtomic(ResumeFile, ids); }
         catch { /* the downloads can still be resumed by hand */ }
     }
 
-    /// <summary>Called once at startup: continue downloads that were running when an update restarted the app.</summary>
+    /// <summary>Called at startup: continue downloads that were running when an update restarted the app. While this file or
+    /// the list can't be read it is kept, and looked at again once a second.</summary>
     public void ResumeAfterUpdate()
     {
-        if (!File.Exists(ResumeFile)) return;
+        _resumePending = true;
+        if (Queue.Unread) return;
+        var read = Json.TryRead<List<string>>(ResumeFile);
+        if (read.State == ReadState.Unreadable) return;
+        _resumePending = false;
+        if (read.State == ReadState.Missing) return;
         var recent = DateTime.Now - File.GetLastWriteTime(ResumeFile) < TimeSpan.FromHours(1);
-        var ids = Json.Read<List<string>>(ResumeFile) ?? [];
+        var ids = read.Value ?? [];
         try { File.Delete(ResumeFile); } catch { /* ignored */ }
         if (!recent) return;
         foreach (var id in ids)
@@ -557,7 +617,7 @@ internal sealed class Shell : ApplicationContext
     public async Task<RebindResult> RefreshAsync(DownloadItem item, NewAddress address, CancellationToken ct = default)
     {
         var result = await Queue.RebindAsync(item, address, resume: true, ct);
-        if (result.Ok) Announcer.Say($"Continuing {item.DisplayName} with the new address. {result.Message}", important: true);
+        if (result.Ok) Announcer.Say($"{(result.NeedsRestart ? "" : $"Continuing {item.DisplayName} with the new address. ")}{result.Message}", important: true);
         return result;
     }
 
@@ -693,14 +753,26 @@ internal sealed class Shell : ApplicationContext
     public void ShowOptions(OptionsTab tab = OptionsTab.General)
     {
         using var form = new OptionsForm(this, tab);
-        if (form.ShowDialog(_main.Visible ? _main : null) == DialogResult.OK) ApplySettings();
+        _optionsOpen = true;
+        try
+        {
+            if (form.ShowDialog(_main.Visible ? _main : null) == DialogResult.OK) ApplySettings();
+        }
+        finally { _optionsOpen = false; }
     }
 
     public void ApplySettings()
     {
         try { Settings.Save(); }
         catch (Exception ex) { ShowError("Couldn't save settings", ex.Message); }
+        UseSettings();
+    }
+
+    /// <summary>Everything that follows the settings, after they were changed or read late.</summary>
+    private void UseSettings()
+    {
         Queue.ApplySettings();
+        if (Settings.Unread) return; // the user may have turned the rest off
         if (_clipboard is not null) _clipboard.Enabled = Settings.MonitorClipboard;
         if (_firstCheckDone && _updateTimer.Interval != CheckIntervalMs) _updateTimer.Interval = CheckIntervalMs;
         if (Settings.CheckForUpdates) _updateTimer.Start();

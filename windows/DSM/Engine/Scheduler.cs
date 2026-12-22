@@ -67,6 +67,14 @@ public sealed class Scheduler : IDisposable
     {
         var s = _queue.Settings.Schedule;
         var now = Now;
+        if (_queue.Unread || _queue.Settings.Unread)
+        {
+            // The schedule, or the downloads it is about, can't be read yet. It waits, as if the app started later, so no start is
+            // noted as done and no run as ended. What was added since the app started keeps its own start time.
+            StartAtTheirTimes(now);
+            AfterTheLast();
+            return;
+        }
         var changed = false;
         // An edited schedule counts from now: nothing that was due before the edit runs because of the edit.
         var shape = $"{s.StartEnabled} {s.StartTime} {s.StopEnabled} {s.StopTime} {s.Days} {s.OnceOn}";
@@ -88,10 +96,7 @@ public sealed class Scheduler : IDisposable
         var stop = Schedule.StopDue(s, now) is { } stopAt && !(s.LastStop >= stopAt) ? stopAt : (DateTime?)null;
         var start = Schedule.StartDue(s, now) is { } startAt && !(s.LastStart >= startAt) ? startAt : (DateTime?)null;
 
-        // Downloads with a start time of their own. "Not before": one found late (the PC slept, the app wasn't running) starts now.
-        var started = _queue.Items.Where(i => i.StartAt <= now).ToList();
-        foreach (var item in started) _queue.Resume(item);
-        if (started.Count > 0) Say(started.Count == 1 ? $"Started {started[0].DisplayName} at its start time." : $"Started {started.Count} downloads at their start time.", true);
+        StartAtTheirTimes(now);
 
         var starting = false;
         if (start is { } due)
@@ -158,15 +163,7 @@ public sealed class Scheduler : IDisposable
             Say(rule is null ? "The scheduled speed limit has ended." : rule.BytesPerSecond == 0 ? "Scheduled: no speed limit now." : $"Scheduled speed limit: {Dsm.Ui.Format.Limit(rule.BytesPerSecond)}.", false);
         _limitTold = told;
 
-        // The last download ended by itself and nothing is left running or waiting for a slot.
-        if (Volatile.Read(ref _endedLast) == 1 && !Busy())
-        {
-            Volatile.Write(ref _endedLast, 0);
-            var action = Following();
-            _armed = WhenDone.Nothing;
-            _run = null;
-            if (action != WhenDone.Nothing) Due(action, "All downloads have finished.");
-        }
+        AfterTheLast();
 
         // A one-time schedule that is over unchecks itself.
         if (s.OnceOn is { } day)
@@ -196,6 +193,25 @@ public sealed class Scheduler : IDisposable
         // Saved, so that a run survives a restart of Windows.
         if (s.RunOpen != (_run is not null)) (s.RunOpen, changed) = (_run is not null, true);
         if (changed) _save();
+    }
+
+    /// <summary>Downloads with a start time of their own. "Not before": one found late (the PC slept, the app wasn't running) starts now.</summary>
+    private void StartAtTheirTimes(DateTime now)
+    {
+        var started = _queue.Items.Where(i => i.StartAt <= now).ToList();
+        foreach (var item in started) _queue.Resume(item);
+        if (started.Count > 0) Say(started.Count == 1 ? $"Started {started[0].DisplayName} at its start time." : $"Started {started.Count} downloads at their start time.", true);
+    }
+
+    /// <summary>The last download ended by itself and nothing is left running or waiting for a slot.</summary>
+    private void AfterTheLast()
+    {
+        if (Volatile.Read(ref _endedLast) != 1 || Busy()) return;
+        Volatile.Write(ref _endedLast, 0);
+        var action = Following();
+        _armed = WhenDone.Nothing;
+        _run = null;
+        if (action != WhenDone.Nothing) Due(action, "All downloads have finished.");
     }
 
     /// <summary>The app is exiting because the user said so: what is running is no longer "the schedule's", and the next

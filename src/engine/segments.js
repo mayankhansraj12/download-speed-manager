@@ -75,17 +75,25 @@ export function insertSegment(segments, piece) {
   return piece;
 }
 
-/** Plain data for persistence and the UI (drops runtime-only fields). */
-export const serializeSegments = (segments) => segments.map(({ start, end, received }) => ({ start, end, received }));
+/**
+ * Plain data for persistence and the UI: without the runtime-only fields, and without the empty ranges that a silent
+ * connection leaves behind when another one takes over everything it had.
+ */
+export const serializeSegments = (segments) =>
+  segments.filter((s) => s.end >= s.start).map(({ start, end, received }) => ({ start, end, received }));
 
-/** Validate segments loaded from a resume file against the expected size. */
+/**
+ * Validate segments loaded from a resume file against the expected size: they cover it, without a gap or an overlap.
+ * Versions before 1.9.2 also saved empty ranges (`end` just before `start`, nothing received): those say nothing.
+ */
 export function validSegments(segments, size) {
-  if (!Array.isArray(segments) || !segments.length) return false;
+  if (!Array.isArray(segments) || !segments.every((s) => [s.start, s.end, s.received].every(Number.isInteger))) return false;
+  const empty = (s) => s.end === s.start - 1 && s.received === 0 && s.start >= 0 && s.start <= size;
+  const ranges = segments.filter((s) => !empty(s)).sort((a, b) => a.start - b.start);
   let expected = 0;
-  for (const s of [...segments].sort((a, b) => a.start - b.start)) {
-    if (!Number.isInteger(s.start) || !Number.isInteger(s.end) || !Number.isInteger(s.received)) return false;
+  for (const s of ranges) {
     if (s.start !== expected || s.end < s.start || s.received < 0 || s.received > segmentLength(s)) return false;
     expected = s.end + 1;
   }
-  return expected === size;
+  return ranges.length > 0 && expected === size;
 }

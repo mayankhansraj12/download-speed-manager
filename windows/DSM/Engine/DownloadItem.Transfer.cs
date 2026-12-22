@@ -109,7 +109,7 @@ public sealed partial class DownloadItem
             }
             _thin = !Resumable || IsThin(PartPath);
 
-            using (var file = File.OpenHandle(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous))
+            using (var file = await OpenPartAsync(ct))
             {
                 if (Resumable)
                 {
@@ -726,6 +726,20 @@ public sealed partial class DownloadItem
 
     private TimeSpan Backoff(int failures) =>
         TimeSpan.FromMilliseconds(Math.Min(RetryCap.TotalMilliseconds, RetryBase.TotalMilliseconds * Math.Pow(2, failures)));
+
+    /// <summary>Open the part for the transfer. Others may read it, but not write. Tried again for a while: Properties, looking at the
+    /// progress, can have it open for a moment too.</summary>
+    private async Task<SafeFileHandle> OpenPartAsync(CancellationToken ct)
+    {
+        SafeFileHandle? file = null;
+        if (await Json.TryPatientlyAsync(() =>
+            {
+                file = File.OpenHandle(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous);
+                return Task.CompletedTask;
+            }, Json.Patience, ct) is { } problem)
+            throw new DownloadError($"{Json.Why(problem, "the part already downloaded")} Nothing was lost: resume to try again.");
+        return file!;
+    }
 
     /// <summary>Pre-size the empty .part as a sparse file when the size is known.
     /// Where sparse files don't exist (FAT32, exFAT) the whole length is allocated here, and a full drive shows at once.</summary>

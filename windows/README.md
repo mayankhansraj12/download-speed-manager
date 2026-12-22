@@ -349,6 +349,8 @@ The published build was checked with a binary analysis tool:
 ## Data locations
 
 - Settings and download list: `%APPDATA%\DownloadSpeedManager` (the list includes browser cookies for unfinished downloads, so they can resume, and a refreshed download's first address, without its query)
+- Downloads added while the list couldn't be read: `downloads-unsaved-<time>.json` in the same folder. They join the list as soon as it can be read, and the file is deleted
+- A list or settings file that was damaged: kept in the same folder as `downloads-damaged-<time>.json` or `settings-damaged-<time>.json`. The app doesn't read it again; delete it when you don't need it
 - Browser integration manifests: `%LOCALAPPDATA%\DownloadSpeedManager\native-messaging`
 - Crash details, if any: `%APPDATA%\DownloadSpeedManager\errors.log`
 - A downloaded update, until the next one replaces it: `%TEMP%\DownloadSpeedManager-Update` (or a folder beside it with a longer name, when that one was in use)

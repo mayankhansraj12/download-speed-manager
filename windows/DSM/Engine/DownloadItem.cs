@@ -65,13 +65,13 @@ internal sealed class ResumeState
 public sealed partial class DownloadItem
 {
     private const int MaxRetries = 8;
-    private const long SaveIntervalMs = 2000;
     private const double MinHelperSpeed = 32 * 1024;
     private const int FruitlessWaits = 3; // waits in a row after which nothing was written: the server answers, but the transfer can't work
 
     // Timing. Fields rather than constants so tests can shorten them; the app never changes them.
     internal TimeSpan RetryBase = TimeSpan.FromMilliseconds(500); // first wait after a failed attempt, doubled each time
     internal TimeSpan RetryCap = TimeSpan.FromSeconds(30);        // longest wait between attempts
+    internal long SaveIntervalMs = 2000; // a running download saves its progress this often
     internal long RecoverMs = 10_000;   // after a server refused connections, re-test one this often
     internal long DeadMs = 30_000;      // reconnect any connection that has been silent this long
     internal long QuietLimitMs = 120_000; // a connection out of options fails the file once nothing was written this long

@@ -1609,6 +1609,10 @@ test("the command line prints no control characters from its arguments", async (
     assert.equal(odd.code, 1);
     assert.match(odd.stderr, /Invalid size: 1\[2Kk/);
     assert.doesNotMatch(odd.stderr, /[\u001b\u202e]/);
+    // Node's own message about a missing value takes several lines, and keeps them.
+    const missing = await cli(["http://127.0.0.1:9/file", "-o", dir, "-l", "-5"]);
+    assert.equal(missing.code, 1);
+    assert.match(missing.stderr, /ambiguous\.\nDid you/);
   });
 });
 

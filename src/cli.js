@@ -193,7 +193,8 @@ async function main() {
 
 if (isMain(import.meta.url)) {
   main().catch((err) => {
-    console.error(printable(err.message));
+    // Line by line: Node's own message about a wrong option takes several.
+    for (const line of String(err.message).split("\n")) console.error(printable(line));
     process.exit(1);
   });
 }

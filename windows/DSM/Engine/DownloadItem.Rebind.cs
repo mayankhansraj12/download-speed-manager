@@ -251,5 +251,5 @@ public sealed partial class DownloadItem
     /// Reads a file: not for the UI thread.</summary>
     public (string? ETag, string? LastModified) Validators() =>
         ETag is not null || LastModified is not null ? (ETag, LastModified)
-        : LookAtProgress().Value is { } state && Got(state) > 0 ? (state.ETag, state.LastModified) : (null, null); // one try: the row then says "Not known yet"
+        : LookAtProgress().Value is { } state && Got(state) > 0 ? (state.ETag, state.LastModified) : (null, null); // one try: only shown, nothing depends on it
 }

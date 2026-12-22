@@ -208,20 +208,21 @@ export class DownloadManager extends EventEmitter {
   async rebind(id, { url, headers, resume = true } = {}) {
     const download = this.#require(id);
     parseLink(url); // a link that can't be used stops nothing
+    const { cancels } = download; // a cancel that comes from here on is the last word: nothing queues the download again
     const wasActive = download.isRunning || download.status === "queued"; // the pump must not start it during the check
     if (wasActive) await download.pause();
     let check;
     try {
       check = await download.rebind({ url, headers: pickHeaders(headers) });
     } catch (err) {
-      if (wasActive) {
+      if (wasActive && download.cancels === cancels) {
         download.queue();
         this.#pump();
       }
       throw err;
     }
     await this.flush(); // the new address and its sign-in are on disk before anything else happens
-    if (resume) {
+    if (resume && download.cancels === cancels) {
       download.queue();
       this.#pump();
     }
@@ -231,7 +232,9 @@ export class DownloadManager extends EventEmitter {
   /** Download again from the beginning, under the same name. What is on disk is discarded when the new run begins. */
   async restart(id) {
     const download = this.#require(id);
+    const { cancels } = download;
     if (download.isRunning) await download.pause();
+    if (download.cancels !== cancels) return download; // cancelled while it was being paused
     download.startOver(); // refuses a complete download
     download.queue();
     this.#pump();
@@ -243,10 +246,10 @@ export class DownloadManager extends EventEmitter {
     // Again when it was resumed meanwhile: a download that leaves the list doesn't go on running.
     do {
       if (download.status !== "completed") await download.cancel();
-    } while (download.isRunning);
+    } while (download.isRunning && download.status !== "completed"); // called by a listener, a complete one has not quite ended
     // Checked again: a download that finished while being cancelled is a complete file now.
     if (download.status === "completed" && deleteFile) await rm(download.targetPath, { force: true });
-    download.removeAllListeners();
+    for (const event of ["status", "details"]) download.removeAllListeners(event); // a file that can't be removed is still told
     this.#downloads.delete(id);
     this.#persist();
   }
@@ -375,7 +378,10 @@ export class DownloadManager extends EventEmitter {
   async shutdown() {
     this.#closing = true; // #pump starts nothing from here on; queued downloads stay queued
     for (const d of this.#downloads.values()) d.stopChecking(); // a check asked for by hand ends with the app
-    await Promise.all([...this.#downloads.values()].map((d) => (d.isRunning ? d.pause() : d.settled())));
+    await Promise.all([...this.#downloads.values()].map(async (d) => {
+      if (d.isRunning) await d.pause();
+      await d.settled();
+    }));
     await this.flush({ last: true });
   }
 

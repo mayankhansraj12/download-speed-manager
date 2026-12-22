@@ -58,7 +58,7 @@ public enum ReadState { Missing, Read, Damaged, Unreadable }
 /// <summary>The answer of <see cref="Json.TryRead"/>. Value is set for Read, Error for Damaged and Unreadable.</summary>
 public sealed record ReadResult<T>(ReadState State, T? Value = null, Exception? Error = null) where T : class
 {
-    internal string? Text { get; init; } // what a damaged file held: another text at the next look means someone is writing it
+    internal string? Text { get; init; } // what the file held, when it was read. A damaged one with another text at the next look is being written
 }
 
 public static class Json
@@ -82,9 +82,15 @@ public static class Json
     /// <summary>Write via a temporary file so a crash never leaves half a file behind.</summary>
     public static void WriteAtomic<T>(string path, T value)
     {
+        WriteTextAtomic(path, JsonSerializer.Serialize(value, Options));
+    }
+
+    /// <summary>The same for a text that is JSON already.</summary>
+    internal static void WriteTextAtomic(string path, string text)
+    {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var tmp = path + ".tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(value, Options));
+        File.WriteAllText(tmp, text);
         File.Move(tmp, path, overwrite: true);
     }
 
@@ -104,7 +110,7 @@ public static class Json
         catch (Exception ex) { return new(ReadState.Unreadable, Error: ex); }
         try
         {
-            if (JsonSerializer.Deserialize<T>(text, Options) is { } value && (sound is null || sound(value))) return new(ReadState.Read, value);
+            if (JsonSerializer.Deserialize<T>(text, Options) is { } value && (sound is null || sound(value))) return new(ReadState.Read, value) { Text = text };
             return new(ReadState.Damaged, Error: new InvalidDataException("The file doesn't hold what the app writes.")) { Text = text };
         }
         catch (Exception ex) { return new(ReadState.Damaged, Error: ex) { Text = text }; }
@@ -131,7 +137,7 @@ public static class Json
         }
     }
 
-    /// <summary>The same, blocking. For the settings only, which are read at start-up before any window exists.</summary>
+    /// <summary>The same, blocking. For the settings, which are read at start-up before any window exists, and for pool threads.</summary>
     public static ReadResult<T> ReadBlocking<T>(string path) where T : class
     {
         var judge = new Judge<T>();
@@ -193,11 +199,12 @@ public static class Json
     }
 
     /// <summary>Put a damaged file away under "name-damaged-time.json", so that nothing writes over it. Null when it can't be moved.</summary>
-    internal static string? SetAside(string path, DateTime now)
+    /// <param name="like">The file to take the name from, when that isn't <paramref name="path"/>.</param>
+    internal static string? SetAside(string path, DateTime now, string? like = null)
     {
         try
         {
-            var target = Free(path, "damaged", now);
+            var target = Free(like ?? path, "damaged", now);
             File.Move(path, target);
             return Path.GetFileName(target);
         }

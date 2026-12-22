@@ -260,6 +260,10 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a resume waits for a part that Properties has open for a moment", PartInUseBeforeTransfer),
     ("a drive that isn't connected says nothing about the files on it", DriveNotConnected),
     ("on a share the progress file is believed, whatever the server says about holes", HolesOnShares),
+    ("a list that can be read but never written is kept in another file, with what was changed and removed", ListNeverWritable),
+    ("a list kept in another file stands in only for the list it was made for, and nothing removed comes back", WholeListOutOfDate),
+    ("a download added and removed while the list couldn't be read stays removed", RemovedWhileUnread),
+    ("a damaged list is left for the next start when the app is closing", DamagedListAtExit),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -8261,6 +8265,157 @@ static async Task HolesOnShares()
         }
     });
 }
+
+/// <summary>An app started and closed again: load the list, do something, exit. Returns the ids it had after loading.</summary>
+static async Task<string> Session(string dir, Func<DownloadQueue, Task> run, bool wait = false)
+{
+    var queue = NewQueue(dir);
+    queue.Load();
+    if (wait) await queue.ReadAgainAsync();
+    var ids = string.Join(" ", queue.Items.Select(i => i.Id));
+    await run(queue);
+    await queue.ShutdownAsync();
+    return ids;
+}
+
+static AddRequest Later(string name) => new($"http://127.0.0.1:9/{name}.bin", StartNow: false);
+
+static Task ListNeverWritable() => WithData(dir => WithPatience(200, async () =>
+{
+    Json.WriteAtomic(ListFile(), SampleList(dir).ToList());
+    var saved = File.ReadAllText(ListFile());
+    string x = "", y = "", z = "";
+    var hold = Hold(ListFile(), reads: true); // it can be read, not replaced
+    try
+    {
+        await Session(dir, async queue =>
+        {
+            await queue.RemoveAsync(queue.Find("a2")!, false);
+            queue.SetOneNetwork(queue.Find("a3")!, true);
+            x = queue.Add(Later("x")).Id;
+        });
+        Check(File.ReadAllText(ListFile()) == saved && DataFiles("downloads-").Length == 1, "files after the first exit: " + string.Join(", ", DataFiles("downloads")));
+        // The list still can't be written: the second session goes on from the first one's list, and leaves its own.
+        var had = await Session(dir, async queue =>
+        {
+            Check(queue.Find("a3")!.OneNetwork, "a newer fact was lost");
+            await queue.RemoveAsync(queue.Find(x)!, false);
+            y = queue.Add(Later("y")).Id;
+        });
+        Check(had == $"a1 a3 a4 {x}", $"the second session had {had}");
+        Check(DataFiles("downloads-").Length == 1, "files after the second exit: " + string.Join(", ", DataFiles("downloads")));
+        // And a third one can't even read it.
+        hold.Dispose();
+        hold = Hold(ListFile());
+        had = await Session(dir, queue => Task.FromResult(z = queue.Add(Later("z")).Id));
+        Check(had == "", $"the third session had {had}");
+    }
+    finally { hold.Dispose(); }
+    var last = "";
+    for (var i = 0; i < 2; i++)
+    {
+        last = await Session(dir, queue => Task.FromResult(queue.Find("a3")!.OneNetwork ? 0 : throw new CheckFailed("a newer fact was lost")));
+        Check(last == $"a1 a3 a4 {y} {z}", $"the list in the end: {last}");
+        Check(DataFiles("downloads").SequenceEqual(["downloads.json"]), "files left: " + string.Join(", ", DataFiles("downloads")));
+    }
+}));
+
+static Task WholeListOutOfDate() => WithData(dir => WithPatience(200, async () =>
+{
+    string x = "", y = "";
+    async Task Unwritable(Func<DownloadQueue, Task> run)
+    {
+        using (Hold(ListFile(), reads: true)) await Session(dir, run);
+    }
+    void Fresh()
+    {
+        foreach (var file in DataFiles("downloads")) File.Delete(Path.Join(AppPaths.DataDir, file));
+        Json.WriteAtomic(ListFile(), SampleList(dir).ToList());
+    }
+
+    // The list was written since by a version that doesn't know the file: what it says wins, and what it lacks is added.
+    Fresh();
+    await Unwritable(queue =>
+    {
+        queue.SetOneNetwork(queue.Find("a3")!, true);
+        return Task.FromResult(x = queue.Add(Later("x")).Id);
+    });
+    Json.WriteAtomic(ListFile(), SampleList(dir).Skip(2).ToList());
+    var had = await Session(dir, queue => Task.FromResult(queue.Find("a3")!.OneNetwork ? throw new CheckFailed("an older fact won") : 0));
+    Check(had.Split(' ').Order().SequenceEqual(new[] { "a1", "a2", "a3", "a4", x }.Order()), $"a list written since: {had}");
+
+    // In use at the next start: the older downloads.json isn't taken for the list, and the session goes on when it can be read.
+    Fresh();
+    await Unwritable(queue => queue.RemoveAsync(queue.Find("a2")!, false));
+    var whole = Path.Join(AppPaths.DataDir, DataFiles("downloads-whole").Single());
+    var later = NewQueue(dir);
+    using (Hold(whole))
+    {
+        later.Load();
+        Check(later.Unread && later.Items.Count == 0 && later.UnreadWhy.Contains(Path.GetFileName(whole)), $"read past the newer list: {later.Items.Count} downloads, {later.UnreadWhy}");
+        await later.ReadAgainAsync();
+        Check(later.Unread, "still in use");
+    }
+    await later.ReadAgainAsync();
+    Check(!later.Unread && later.Items.Select(i => i.Id).SequenceEqual(["a1", "a3", "a4"]), "read later: " + string.Join(" ", later.Items.Select(i => i.Id)));
+    await later.ShutdownAsync();
+
+    // It was taken in and can't be deleted: nothing in it comes back once it was removed.
+    foreach (var kind in new[] { "whole", "unsaved" })
+    {
+        Fresh();
+        if (kind == "whole") await Unwritable(queue => Task.FromResult(y = queue.Add(Later("y")).Id));
+        else using (Hold(ListFile())) await Session(dir, queue => Task.FromResult(y = queue.Add(Later("y")).Id));
+        var file = Path.Join(AppPaths.DataDir, DataFiles("downloads-" + kind).Single());
+        using (Hold(file, reads: true)) had = await Session(dir, queue => queue.RemoveAsync(queue.Find(y)!, false));
+        Check(had == $"a1 a2 a3 a4 {y}", $"{kind}: {had}");
+        had = await Session(dir, _ => Task.CompletedTask);
+        Check(had == "a1 a2 a3 a4", $"{kind}: a removed download came back: {had}");
+        Check(DataFiles("downloads").SequenceEqual(["downloads.json"]), $"{kind}: files left: " + string.Join(", ", DataFiles("downloads")));
+    }
+
+    // Damaged: it is put away, and downloads.json is what is left.
+    Fresh();
+    File.WriteAllText(Path.Join(AppPaths.DataDir, "downloads-whole-20261222-184500.json"), "{ \"instead\": ");
+    had = await Session(dir, _ => Task.CompletedTask, wait: true);
+    Check(had == "a1 a2 a3 a4" && DataFiles("downloads-damaged").Length == 1 && DataFiles("downloads").Length == 2, $"damaged: {had}; {string.Join(", ", DataFiles("downloads"))}");
+}));
+
+static Task RemovedWhileUnread() => WithData(async dir =>
+{
+    Json.WriteAtomic(ListFile(), SampleList(dir).ToList());
+    var queue = NewQueue(dir);
+    DownloadItem added;
+    using (Hold(ListFile()))
+    {
+        queue.Load();
+        added = queue.Add(Later("x"));
+        await WaitUntil(() => DataFiles("downloads-unsaved").Length == 1, "the added download on disk");
+        await queue.RemoveAsync(added, false); // the file still has it for half a second
+    }
+    await queue.ReadAgainAsync();
+    var ids = string.Join(" ", queue.Items.Select(i => i.Id));
+    await queue.ShutdownAsync();
+    Check(ids == "a1 a2 a3 a4", $"a removed download came back from this session's own file: {ids}");
+    Check(DataFiles("downloads").SequenceEqual(["downloads.json"]), "files left: " + string.Join(", ", DataFiles("downloads")));
+});
+
+static Task DamagedListAtExit() => WithData(async dir =>
+{
+    const string Broken = "[ { \"id\": \"a1\", \"url\": \"http://exa";
+    File.WriteAllText(ListFile(), Broken);
+    var queue = NewQueue(dir);
+    queue.Load();
+    var look = queue.ReadAgainAsync(); // takes three looks before it says "damaged"
+    await queue.ShutdownAsync();
+    await look;
+    Check(File.ReadAllText(ListFile()) == Broken && DataFiles("downloads").Length == 1, "put away while the app was closing, and nobody was told: " + string.Join(", ", DataFiles("downloads")));
+    var next = NewQueue(dir);
+    next.Load();
+    await next.ReadAgainAsync();
+    Check(next.DamagedCopy is not null && DataFiles("downloads-damaged").SequenceEqual([next.DamagedCopy]), "the next start puts it away and can say so");
+    await next.ShutdownAsync();
+});
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

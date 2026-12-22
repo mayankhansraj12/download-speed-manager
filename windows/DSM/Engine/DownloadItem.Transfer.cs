@@ -148,7 +148,7 @@ public sealed partial class DownloadItem
             var source = (FinalUrl ?? new Uri(Url)).AbsoluteUri;
             Headers.TryGetValue("referer", out var referrer);
             var stamp = MarkOfTheWeb.Stamp(PartPath, [Url, source, referrer, FirstAddress], source, referrer);
-            MoveIntoPlace();
+            await MoveIntoPlaceAsync(ct);
 
             Checking = true;
             var (blocked, result) = await MarkOfTheWeb.CheckAsync(TargetPath!, source, referrer, ct);
@@ -783,14 +783,27 @@ public sealed partial class DownloadItem
         for (var i = 1; i < 1000; i++) yield return $"{stem} ({i}){ext}";
     }
 
-    private void MoveIntoPlace()
+    /// <summary>Give the finished part its real name, or the next free one when that was taken meanwhile. The download has the new
+    /// name only once the file has it: until then the part and its progress are found under the old one.</summary>
+    private async Task MoveIntoPlaceAsync(CancellationToken ct)
     {
-        var part = PartPath;
-        var meta = MetaPath;
-        if (File.Exists(TargetPath))
-            FileName = Candidates(FileName!).First(c => !File.Exists(Path.Join(Folder, c)));
-        File.Move(part, TargetPath!);
+        var (part, meta, name) = (PartPath, MetaPath, FileName!);
+        if (await Json.TryPatientlyAsync(() =>
+            {
+                name = Candidates(FileName!).FirstOrDefault(IsFree) ?? throw new DownloadError($"No free file name for {FileName}");
+                File.Move(part, Path.Join(Folder, name)); // never over another file: a name taken in this moment is another try
+                return Task.CompletedTask;
+            }, Json.Patience, ct) is { } problem)
+            throw new DownloadError($"The finished file can't get its name{(Json.InUse(problem) ? " because another program is using it." : $": {Json.Reason(problem)}")} {(Resumable ? "Nothing was lost: resume to try again." : "Resume to download it again: the server can't continue a download.")}");
+        FileName = name;
         TryDelete(meta);
+
+        // A name with a part or a progress file belongs to another download, except this one's own.
+        bool IsFree(string candidate)
+        {
+            var target = Path.Join(Folder, candidate);
+            return !Path.Exists(target) && (candidate == FileName || (!Path.Exists(target + ".part") && !Path.Exists(target + ".part.dsm")));
+        }
     }
 
     /// <summary>Disposes each of its items.</summary>

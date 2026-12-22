@@ -266,6 +266,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a damaged list is left for the next start when the app is closing", DamagedListAtExit),
     ("while the list can't be read the schedule still stops, limits and wakes; a start waits for the list and happens once", ScheduleWithoutList),
     ("a file of kept downloads never gets a name that was used before", KeptNamesUsedOnce),
+    ("two unfinished downloads never share a part, whatever file their entries come from", NoSharedParts),
+    ("the exit waits for a kept file whose downloads were removed, so they don't come back", KeptFilePutAwayAtExit),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -8540,6 +8542,87 @@ static Task KeptNamesUsedOnce() => WithData(dir => WithPatience(100, async () =>
     var late = Path.GetFileName(Json.Fresh(ListFile(), "whole", clock.Local.AddMilliseconds(1)));
     Check(string.CompareOrdinal(early, late) < 0 && Regex.IsMatch(early, "^downloads-whole-20261222-184500-000-[a-z0-9]{6}\\.json$"), $"{early}, {late}");
 }));
+
+static Task NoSharedParts() => WithData(dir => WithPatience(200, async () =>
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    async Task<DownloadItem> Part(DownloadQueue queue)
+    {
+        var d = queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: "x.bin", Folder: dir));
+        await WaitUntil(() => d.Received > 2 * MB, "bytes");
+        await d.PauseAsync();
+        return d;
+    }
+    foreach (var kind in new[] { "whole", "unsaved" })
+    {
+        foreach (var file in DataFiles("downloads")) File.Delete(Path.Join(AppPaths.DataDir, file));
+        Json.WriteAtomic(ListFile(), new List<DownloadRecord>());
+        using (Hold(ListFile(), reads: kind == "whole")) await Session(dir, async queue => await Part(queue));
+        var kept = Path.Join(AppPaths.DataDir, DataFiles("downloads-" + kind).Single());
+        var second = "";
+        using (new FileStream(kept, FileMode.Open, FileAccess.Read, FileShare.Read)) // it can be neither deleted nor emptied
+            await Session(dir, async queue =>
+            {
+                await queue.RemoveAsync(queue.Items.Single(), false);
+                var d = await Part(queue); // the same link again: the name is free
+                Check(d.FileName == "x.bin", $"{kind}: {d.FileName}");
+                second = d.Id;
+            });
+        await Session(dir, async queue =>
+        {
+            Check(queue.Items.Count == 2, $"{kind}: {queue.Items.Count} entries"); // the file couldn't be told that the first was removed
+            var d = queue.Find(second)!;
+            var ghost = queue.Items.Single(i => i != d);
+            Check(ghost is { FileName: null, Received: 0, DisplayName: "x.bin" } && d.FileName == "x.bin", $"{kind}: both have {ghost.FileName}, {ghost.Received} bytes");
+            var disk = OnDisk(d);
+            await queue.RemoveAsync(ghost, false);
+            Check(OnDisk(d) == disk && disk.Split('\n').All(f => f != "none"), $"{kind}: removing one deleted the other's part");
+            var sent = server.BytesServed;
+            var had = d.Received;
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!) && server.BytesServed - sent < body.Length - had + 2 * MB, $"{kind}: {d.Status}, {d.Error}");
+        });
+        File.Delete(Path.Join(dir, "x.bin"));
+    }
+
+    // Who keeps the name: a finished download and an unfinished one can both have it, and a cancelled one has no part.
+    var folder = dir.ToUpperInvariant() + Path.DirectorySeparatorChar;
+    DownloadRecord Entry(string id, string name, DownloadStatus status, string? at = null) =>
+        new() { Id = id, Url = "http://127.0.0.1:9/" + id, FileName = name, Folder = at ?? dir, Status = status, Size = 10, Received = 5 };
+    Json.WriteAtomic(ListFile(), new List<DownloadRecord> { Entry("l1", "done.bin", DownloadStatus.Completed), Entry("l2", "part.bin", DownloadStatus.Error), Entry("l3", "gone.bin", DownloadStatus.Cancelled) });
+    Json.WriteAtomic(Path.Join(AppPaths.DataDir, "downloads-unsaved-20261222-184500.json"), new List<DownloadRecord>
+    {
+        Entry("k1", "done.bin", DownloadStatus.Paused), Entry("k2", "PART.bin", DownloadStatus.Paused, folder), Entry("k3", "gone.bin", DownloadStatus.Paused), Entry("k4", "own.bin", DownloadStatus.Paused),
+    });
+    await Session(dir, queue =>
+    {
+        var names = string.Join(" ", queue.Items.Select(i => $"{i.Id}:{i.FileName ?? "-"}:{i.Received}"));
+        Check(names == "l1:done.bin:5 l2:part.bin:5 l3:-:0 k1:done.bin:5 k2:-:0 k3:gone.bin:5 k4:own.bin:5", names);
+        return Task.CompletedTask;
+    });
+}));
+
+static Task KeptFilePutAwayAtExit() => WithData(async dir =>
+{
+    // In use until the app closes: the exit waits for it, or the next start would bring back what was removed.
+    Json.WriteAtomic(ListFile(), new List<DownloadRecord>());
+    var kept = Path.Join(AppPaths.DataDir, "downloads-unsaved-20261222-184500.json");
+    Json.WriteAtomic(kept, SampleList(dir).Take(1).ToList());
+    Task exit;
+    using (new FileStream(kept, FileMode.Open, FileAccess.Read, FileShare.Read))
+    {
+        var queue = NewQueue(dir);
+        queue.Load();
+        await queue.RemoveAsync(queue.Items.Single(), false);
+        exit = queue.ShutdownAsync();
+        await Task.WhenAny(exit, Task.Delay(300)); // an exit that doesn't wait is over by now
+        Check(!exit.IsCompleted, "the app closed while the file was in use");
+    }
+    await exit;
+    Check(DataFiles("downloads").SequenceEqual(["downloads.json"]), "files left: " + string.Join(", ", DataFiles("downloads")));
+    Check(await Session(dir, _ => Task.CompletedTask) == "", "a removed download came back");
+});
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

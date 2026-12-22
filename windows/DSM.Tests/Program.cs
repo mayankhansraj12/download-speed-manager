@@ -257,6 +257,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a silent connection whose whole range another one took over costs no progress", SilentConnectionHandedOver),
     ("progress with empty ranges, as 1.9.1 could save it, is continued", EmptyRangesOfOldVersion),
     ("a finished file in use keeps its name and progress until it can be moved, and takes no other download's name", FinishedFileInUse),
+    ("a resume waits for a part that Properties has open for a moment", PartInUseBeforeTransfer),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -8147,6 +8148,41 @@ static async Task FinishedFileInUse()
         await run;
         Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!) && Names(dir).Length == 1, $"{d.Status}: {d.Error}");
     });
+}
+
+static async Task PartInUseBeforeTransfer()
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    // As Properties opens it while it looks at the progress: the part can be read, but not taken over for writing.
+    static Microsoft.Win32.SafeHandles.SafeFileHandle Look(DownloadItem d) =>
+        File.OpenHandle(d.TargetPath + ".part", FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+    await WithTemp(async dir =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        var (had, sent, asked) = (d.Received, server.BytesServed, server.Requests);
+        Task run;
+        using (Look(d))
+        {
+            run = d.StartAsync();
+            await WaitUntil(() => run.IsCompleted || server.Requests > asked, "the first request");
+            await Task.WhenAny(run, Task.Delay(500)); // a run that doesn't wait is over by now
+            Check(!run.IsCompleted, $"given up at once: {d.Status}, {d.Error}");
+        }
+        await run;
+        Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
+        Check(server.BytesServed - sent < body.Length - had + 2 * MB, "what was on disk was downloaded again");
+    });
+    await WithTemp(dir => WithPatience(300, async () =>
+    {
+        var d = await PausedDownload(server, dir, 5 * MB);
+        var (had, disk) = (d.Received, OnDisk(d));
+        using (Look(d)) await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error == "Another program is using the part already downloaded. Nothing was lost: resume to try again.", $"{d.Status}: {d.Error}");
+        Check(OnDisk(d) == disk && d.Received == had, "a run that never began changed something");
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
+    }));
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

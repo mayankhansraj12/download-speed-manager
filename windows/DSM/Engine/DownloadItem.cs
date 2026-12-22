@@ -845,7 +845,7 @@ public sealed partial class DownloadItem
             state.Segments = OnlyWritten(part, state);
             return read;
         }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        catch (Exception ex) when (Json.IsMissing(ex, PartPath))
         {
             return new(ReadState.Missing); // no part: whatever a sidecar says, there is nothing to continue
         }
@@ -861,6 +861,7 @@ public sealed partial class DownloadItem
     /// answer, the progress stays as it was saved: a strange file system must not cost anything.</summary>
     private List<SegmentState> OnlyWritten(SafeFileHandle part, ResumeState state)
     {
+        if (!Native.IsLocal(PartPath)) return state.Segments; // some servers call zeros that were written a hole
         try
         {
             var kind = File.GetAttributes(part);

@@ -264,6 +264,17 @@ internal static partial class Native
         return found;
     }
 
+    /// <summary>Is this path on a drive of this PC? False for a share, a network drive, and when Windows doesn't say.</summary>
+    public static bool IsLocal(string path)
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(path));
+            return root is [_, ':', ..] && new DriveInfo(root).DriveType is DriveType.Fixed or DriveType.Removable or DriveType.Ram;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException) { return false; } // no answer
+    }
+
     /// <summary>Can the volume this file is on hold alternate data streams (FAT32 and exFAT can't)? True when Windows won't say.</summary>
     public static bool SupportsNamedStreams(SafeFileHandle file) =>
         !GetVolumeInformationByHandleW(file, 0, 0, out _, out _, out var flags, 0, 0) || (flags & FileNamedStreams) != 0;

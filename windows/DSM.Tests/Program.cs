@@ -258,6 +258,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("progress with empty ranges, as 1.9.1 could save it, is continued", EmptyRangesOfOldVersion),
     ("a finished file in use keeps its name and progress until it can be moved, and takes no other download's name", FinishedFileInUse),
     ("a resume waits for a part that Properties has open for a moment", PartInUseBeforeTransfer),
+    ("a drive that isn't connected says nothing about the files on it", DriveNotConnected),
+    ("on a share the progress file is believed, whatever the server says about holes", HolesOnShares),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -8183,6 +8185,69 @@ static async Task PartInUseBeforeTransfer()
         await d.StartAsync();
         Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
     }));
+}
+
+static async Task DriveNotConnected()
+{
+    var letter = "ZYXWVUTSRQPONM".First(c => DriveInfo.GetDrives().All(d => d.Name[0] != c));
+    var file = $@"{letter}:\AppData\downloads.json";
+    Check(Json.TryRead<List<string>>(file) is { State: ReadState.Unreadable, Error: DirectoryNotFoundException }, "a drive that isn't there says nothing about the file");
+    var kept = "";
+    try { Json.Remove(file); }
+    catch (DirectoryNotFoundException) { kept = "not confirmed"; }
+    Check(kept == "not confirmed", "a file on a drive that isn't there counts as removed");
+    var root = Path.GetPathRoot(Path.GetTempPath())!;
+    Check(Json.TryRead<List<string>>(Path.Join(root, "no such folder", Path.GetRandomFileName(), "downloads.json")).State == ReadState.Missing, "a folder that isn't there, on a drive that is");
+
+    // A download whose drive is unplugged: nothing is asked, and what the list shows stays.
+    using var server = new RangeServer(new byte[MB]);
+    await WithPatience(300, async () =>
+    {
+        var d = new DownloadItem(new DownloadRecord { Url = server.BaseUrl + "/file", Folder = $@"{letter}:\Downloads", FileName = "a.bin", Size = MB, Received = MB / 2, Resumable = true, Status = DownloadStatus.Paused });
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Error && d.Error!.StartsWith("The part already downloaded can't be read", StringComparison.Ordinal) && d.Error.EndsWith("Nothing was lost: resume to try again.", StringComparison.Ordinal), $"{d.Status}: {d.Error}");
+        Check(server.Requests == 0 && d.Received == MB / 2, $"{server.Requests} requests, and the download shows {d.Received} bytes");
+    });
+}
+
+static async Task HolesOnShares()
+{
+    Check(Native.IsLocal(Path.GetTempPath()), "the drive of the temporary folder");
+    Check(!Native.IsLocal(@"\\server\share\a.part") && !Native.IsLocal(@"\\?\UNC\server\share\a.part"), "a share");
+    var letter = "ZYXWVUTSRQPONM".First(c => DriveInfo.GetDrives().All(d => d.Name[0] != c));
+    Check(!Native.IsLocal($@"{letter}:\a.part"), "a drive that isn't there");
+
+    await WithTemp(async dir =>
+    {
+        // The same folder as a share on this PC. Windows offers that to administrators only.
+        var share = $@"\\127.0.0.1\{dir[0]}${dir[2..]}";
+        if (!Directory.Exists(share))
+        {
+            Console.WriteLine("      (no share to try the rest of this test with)");
+            return;
+        }
+        // Zeros that were received, and a part that says they were never written: on a drive of this PC that is believed, on a share not.
+        var body = new byte[4 * MB];
+        using var server = new RangeServer(body) { DelayFor = _ => 5 };
+        foreach (var (folder, begins) in new[] { (dir, 0L), (share, 3L * MB) })
+        {
+            var part = Path.Join(dir, "a.bin.part");
+            using (var file = new FileStream(part, FileMode.Create, FileAccess.ReadWrite))
+            {
+                Native.TryMarkSparse(file.SafeFileHandle);
+                file.SetLength(body.Length);
+            }
+            Check(File.GetAttributes(part).HasFlag(FileAttributes.SparseFile), "this test needs a drive with sparse files");
+            Json.WriteAtomic(part + ".dsm", new ResumeState { Url = server.BaseUrl + "/file", Size = body.Length, ETag = "\"v1\"", Segments = [new(0, body.Length - 1, 3 * MB)] });
+            var d = New(server.BaseUrl + "/file", folder, 1, fileName: "a.bin");
+            long first = -1;
+            d.StatusChanged += i => { if (i.Status == DownloadStatus.Downloading) first = i.Received; };
+            await d.StartAsync();
+            Check(d.Status == DownloadStatus.Completed && Same(body, Path.Join(dir, "a.bin")), $"{folder}: {d.Status}, {d.Error}");
+            Check(first == begins, $"{folder}: the transfer began at {first} instead of {begins}");
+            File.Delete(Path.Join(dir, "a.bin"));
+        }
+    });
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

@@ -351,4 +351,4 @@ The published build was checked with a binary analysis tool:
 - Settings and download list: `%APPDATA%\DownloadSpeedManager` (the list includes browser cookies for unfinished downloads, so they can resume, and a refreshed download's first address, without its query)
 - Browser integration manifests: `%LOCALAPPDATA%\DownloadSpeedManager\native-messaging`
 - Crash details, if any: `%APPDATA%\DownloadSpeedManager\errors.log`
-- A downloaded update, until the next one replaces it: `%TEMP%\DownloadSpeedManager-Update`
+- A downloaded update, until the next one replaces it: `%TEMP%\DownloadSpeedManager-Update` (or a folder beside it with a longer name, when that one was in use)

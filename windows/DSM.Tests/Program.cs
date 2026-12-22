@@ -7475,13 +7475,22 @@ static async Task StartOverWithReader()
             Check(OnDisk(d) == disk, $"{end} in use: something on disk changed");
             Check(d.Received == had && d.Size == body.Length, $"the download shows {d.Received} of {d.Size} bytes instead of {had}");
         }
-        var kept = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName); // the app was restarted: the old progress is still good
+        // The old progress is still good: a copy of it is continued, as after a restart of the app.
+        await WithTemp(async copy =>
+        {
+            foreach (var end in new[] { ".part.dsm", ".part" }) File.Copy(d.TargetPath + end, Path.Join(copy, d.FileName + end));
+            var (had, before) = (d.Received, server.BytesServed);
+            var kept = New(server.BaseUrl + "/file", copy, 4, fileName: d.FileName);
+            await kept.StartAsync();
+            Check(kept.Status == DownloadStatus.Completed && Same(body, kept.TargetPath!), $"the old progress continued: {kept.Status}, {kept.Error}");
+            Check(server.BytesServed - before < body.Length - had + 2 * MB, $"{had} bytes were kept, yet {server.BytesServed - before} were downloaded");
+        });
         var sent = server.BytesServed;
         await d.StartAsync(); // the same object still starts over, as it was told to
         Check(d.Status == DownloadStatus.Completed, d.Error);
         Check(Same(body, d.TargetPath!), "content differs");
         Check(server.BytesServed - sent >= body.Length, "the download was to start from the beginning");
-        Check(kept.TargetPath == d.TargetPath && Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
+        Check(d.FileName == "test file.bin" && Names(dir).SequenceEqual(["test file.bin"]), "leftover files: " + string.Join(", ", Names(dir)));
     }));
     await WithTemp(dir => WithPatience(300, async () =>
     {
@@ -7660,14 +7669,17 @@ static async Task PauseSavesThroughALock()
     await WithTemp(async dir =>
     {
         var d = New(server.BaseUrl + "/file", dir, 4);
+        d.SaveIntervalMs = long.MaxValue; // no save while it runs: the one that is seen below is the pause's own
         var run = d.StartAsync();
         await WaitUntil(() => d.Received >= 4 * MB, "4 MB");
         var sidecar = d.TargetPath + ".part.dsm";
+        Check(!File.Exists(sidecar + ".tmp"), "a save before the pause");
         Task pause;
         using (Hold(sidecar, reads: true))
         {
             pause = d.PauseAsync();
             await WaitUntil(() => File.Exists(sidecar + ".tmp"), "the save that finds the file in use");
+            Check(!pause.IsCompleted, "the pause gave up on its save at once");
         }
         await pause;
         await run;

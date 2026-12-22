@@ -20,6 +20,7 @@ import {
 import { asRoot, notWindows, whileInUse } from "./in-use.js";
 
 const MB = 1024 * 1024;
+const SLOW = 256 * 1024; // a limit that keeps a download running until another process has its file, also on a busy computer
 const sha = (buf) => createHash("sha256").update(buf).digest("hex");
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Short retry waits, connection recovery and looks while waiting, so failure tests take seconds instead of minutes.
@@ -2176,7 +2177,7 @@ test("cancelling a download whose files are in use ends it with a warning, not w
       manager.on("warning", (err) => warnings.push(err.message));
       const d = manager.add({ url: `${srv.base}/file` }); // the queue starts it and waits for nothing
       d.tuning.fileTryMs = 300;
-      d.setSpeedLimit(MB); // still running when the file is held
+      d.setSpeedLimit(SLOW);
       await waitFor(() => d.received > 512 * 1024, "some progress");
       await whileInUse(d.metaPath, { reader: true }, async () => {
         await manager.cancel(d.id);
@@ -2379,7 +2380,7 @@ test("a cancelled download that is resumed at once runs, and nothing removes its
         manager.on("warning", () => {});
         const d = manager.add({ url: `${srv.base}/file` });
         d.tuning.fileTryMs = 60_000; // the removal is still trying when it is resumed
-        d.setSpeedLimit(MB);
+        d.setSpeedLimit(SLOW);
         await waitFor(() => d.received > 512 * 1024, "some progress");
         if (state === "paused") await manager.pause(d.id);
         const statuses = [];
@@ -2514,7 +2515,7 @@ test("a cancelled download gives its name up: removing it leaves the files of th
 test("the save at a pause waits for a progress file that is in use for a moment", { skip: asRoot }, async () => {
   await withUnfinished(async (dir, srv, d) => {
     d.tuning.saveTryMs = 30_000;
-    d.setSpeedLimit(MB);
+    d.setSpeedLimit(SLOW);
     const run = d.start();
     const from = d.received;
     await waitFor(() => d.status === "downloading", "the run");
@@ -2543,7 +2544,7 @@ test("the last word counts: a cancel after a resume that found no free place can
         await waitFor(() => d.received > 256 * 1024, "some progress");
         await manager.pause(d.id);
         const other = manager.add({ url: `${srv.base}/file`, fileName: "other.bin" }); // takes the only place
-        other.setSpeedLimit(MB);
+        other.setSpeedLimit(SLOW);
         await waitFor(() => other.isRunning, "the other download");
         await whileInUse(d.partPath, { reader: true }, async (release) => {
           const first = manager.cancel(d.id);

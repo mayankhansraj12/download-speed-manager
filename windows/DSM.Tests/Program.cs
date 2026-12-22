@@ -256,6 +256,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("the list, settings and progress that 1.9.1 wrote still load and resume", FilesOfOldVersion),
     ("a silent connection whose whole range another one took over costs no progress", SilentConnectionHandedOver),
     ("progress with empty ranges, as 1.9.1 could save it, is continued", EmptyRangesOfOldVersion),
+    ("a finished file in use keeps its name and progress until it can be moved, and takes no other download's name", FinishedFileInUse),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -8095,6 +8096,56 @@ static async Task EmptyRangesOfOldVersion()
         Check(resumed.Status == DownloadStatus.Completed, $"{resumed.Status}: {resumed.Error}");
         Check(Same(body, resumed.TargetPath!), "content differs");
         Check(server.BytesServed - sent < body.Length - had + 2 * MB, $"{had} bytes were on disk, yet {server.BytesServed - sent} were downloaded");
+    });
+}
+
+static async Task FinishedFileInUse()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = SlowServer(body);
+    await WithTemp(dir => WithPatience(300, async () =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received > 256 * KB, "some bytes");
+        // Another download of the same name, paused: it holds "test file (1).bin".
+        var other = New(server.BaseUrl + "/file", dir, 4);
+        var second = other.StartAsync();
+        await WaitUntil(() => other.Received > 256 * KB, "some bytes of the other download");
+        await other.PauseAsync();
+        await second;
+        Check(!run.IsCompleted && other.FileName == "test file (1).bin", $"the test came too late: {other.FileName}");
+        var disk = OnDisk(other);
+        File.WriteAllText(d.TargetPath!, "someone else's"); // the name is taken before the end
+        using (Hold(d.TargetPath + ".part", reads: true)) await run; // it can be written, not renamed
+        Check(d.Status == DownloadStatus.Error && d.Error == "The finished file can't get its name because another program is using it. Nothing was lost: resume to try again.", $"{d.Status}: {d.Error}");
+        Check(d.FileName == "test file.bin", $"the file is still test file.bin.part, and the download is called {d.FileName}");
+        Check(OnDisk(other) == disk, "the other download's part was touched");
+
+        var sent = server.BytesServed;
+        var again = New(server.BaseUrl + "/file", dir, 4, fileName: d.FileName); // the app was restarted
+        await again.StartAsync();
+        Check(again.Status == DownloadStatus.Completed && Same(body, again.TargetPath!), $"{again.Status}: {again.Error}");
+        Check(server.BytesServed - sent < 256 * KB, $"{server.BytesServed - sent} bytes of a finished part were downloaded again");
+        Check(again.FileName == "test file (2).bin" && File.ReadAllText(d.TargetPath!) == "someone else's", $"the name {again.FileName}");
+        Check(OnDisk(other) == disk, "the other download's part was touched");
+        await other.StartAsync();
+        Check(other.Status == DownloadStatus.Completed && other.FileName == "test file (1).bin" && Same(body, other.TargetPath!), $"{other.Status}: {other.Error}");
+        Check(Names(dir).SequenceEqual(["test file (1).bin", "test file (2).bin", "test file.bin"]), "files: " + string.Join(", ", Names(dir)));
+    }));
+    await WithTemp(async dir =>
+    {
+        var d = New(server.BaseUrl + "/file", dir, 4);
+        var run = d.StartAsync();
+        await WaitUntil(() => d.Received > 256 * KB, "some bytes");
+        using (Hold(d.TargetPath + ".part", reads: true))
+        {
+            await WaitUntil(() => run.IsCompleted || d.Received == body.Length, "the last byte");
+            await Task.WhenAny(run, Task.Delay(500)); // a run that doesn't wait is over at once
+            Check(!run.IsCompleted, $"given up at once: {d.Status}, {d.Error}");
+        }
+        await run;
+        Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!) && Names(dir).Length == 1, $"{d.Status}: {d.Error}");
     });
 }
 

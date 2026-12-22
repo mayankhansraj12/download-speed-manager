@@ -211,23 +211,54 @@ public sealed class DownloadQueue
             var list = whole?.Records ?? read.Value ?? [];
             plain = list.Any(r => r?.Headers?.Keys.Any(Secrets.IsSecret) == true);
             var ids = Items.Select(i => i.Id).ToHashSet();
-            var loaded = new List<DownloadItem>();
+            var loaded = new List<DownloadRecord>();
+            // The entry that each part belongs to; null: one of this session's.
+            var parts = new Dictionary<string, DownloadRecord?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in Items)
+                if (item.Status != DownloadStatus.Completed && item.FileName is { } name) parts[PartKey(item.Folder, name)] = null;
             foreach (var record in list.Concat(news.Where(f => f != whole).SelectMany(f => f.Records)))
             {
                 if (record is null || (!string.IsNullOrEmpty(record.Id) && !ids.Add(record.Id))) continue; // in this session already
                 // Interrupted downloads come back paused; their .part.dsm file knows where to resume.
                 if (record.Status is not (DownloadStatus.Completed or DownloadStatus.Error or DownloadStatus.Cancelled))
                     record.Status = DownloadStatus.Paused;
-                loaded.Add(new DownloadItem(record, _global, Settings.FolderFor));
+                loaded.Add(record);
+                if (record.Status == DownloadStatus.Completed || record.FileName is not { } file) continue;
+                var part = PartKey(record.Folder, file);
+                if (parts.TryAdd(part, record)) continue;
+                // Two unfinished downloads must never share a part: removing one would delete the other's. The later one claims a new
+                // name when it starts, except beside a cancelled one, which has no part.
+                if (parts[part] is { Status: DownloadStatus.Cancelled } empty && record.Status != DownloadStatus.Cancelled)
+                {
+                    GiveUpName(empty);
+                    parts[part] = record;
+                }
+                else
+                {
+                    GiveUpName(record);
+                }
             }
-            for (var i = 0; i < loaded.Count; i++) Track(loaded[i], at: i);
+            for (var i = 0; i < loaded.Count; i++) Track(new DownloadItem(loaded[i], _global, Settings.FolderFor), at: i);
             _merged.AddRange(apart.Select(f => f.Path));
-            if (_unsaved is { } own && !_merged.Contains(own)) _merged.Add(own);
+            if (_unsaved is { } mine && !_merged.Contains(mine)) _merged.Add(mine);
             _unsaved = null;
             Unread = false;
         }
         // Now, not at the next change: a list from before 1.3.0 has readable cookies in it, and downloads kept apart belong in the list.
         if (plain || _merged.Count > 0 || DamagedCopy is not null) Flush();
+
+        static string PartKey(string? folder, string name)
+        {
+            var path = Path.Join(folder, name);
+            try { return folder is { Length: > 0 } ? Path.GetFullPath(path) : path; }
+            catch (ArgumentException) { return path; } // no path Windows would take
+        }
+
+        static void GiveUpName(DownloadRecord record)
+        {
+            record.SuggestedName ??= record.FileName;
+            (record.FileName, record.Received) = (null, 0);
+        }
     }
 
     public DownloadItem Add(AddRequest request)
@@ -447,9 +478,15 @@ public sealed class DownloadQueue
         // The last save. Another program may hold the list for a moment: try for a while before giving up.
         var clock = System.Diagnostics.Stopwatch.StartNew();
         bool saved;
-        while (!(saved = Flush()) && clock.Elapsed < Json.Patience) await Task.Delay(Json.Step);
+        while ((!(saved = Flush()) || Waiting()) && clock.Elapsed < Json.Patience) await Task.Delay(Json.Step);
         if (!saved) KeepWhole();
         KeepAwake.Set(false);
+
+        // A file kept apart is still there although its downloads are saved, or removed: the next start would take them in again.
+        bool Waiting()
+        {
+            lock (_flushGate) return _merged.Count > 0 || (_unsaved is not null && Items.Count == 0);
+        }
     }
 
     /// <summary>Save the list now. False when it couldn't be saved: it is tried again after two seconds.</summary>
@@ -487,7 +524,7 @@ public sealed class DownloadQueue
     private void KeepApart(List<DownloadRecord> records)
     {
         if (records.Count > 0) Json.WriteAtomic(_unsaved ??= Json.Fresh(ListPath, "unsaved", Now), records);
-        else if (_unsaved is { } empty) PutAway(empty); // what was added is removed again
+        else if (_unsaved is { } empty && PutAway(empty)) _unsaved = null; // what was added is removed again
     }
 
     /// <summary>The app closes and the list can't be written: keep all of it in a file of its own, which the next start takes in.</summary>

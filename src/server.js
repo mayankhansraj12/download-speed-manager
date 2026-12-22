@@ -80,8 +80,8 @@ export async function startServer({
   downloadDir = process.env.DSM_DOWNLOAD_DIR ?? join(homedir(), "Downloads"),
 } = {}) {
   const manager = new DownloadManager({ dataDir, downloadDir });
-  await manager.load();
   manager.on("warning", (err) => console.warn("[dsm]", err.message));
+  await manager.load(); // throws when the saved list can't be read: then nothing starts, and nothing is written over it
 
   const clients = new Set();
   let actualPort = port;
@@ -239,7 +239,7 @@ if (isMain(import.meta.url)) {
   } catch (err) {
     if (err.code === "EADDRINUSE") {
       console.error("Port already in use. Is Download Speed Manager already running? Set DSM_PORT to pick another port.");
-    } else console.error(err);
+    } else console.error(err.code === "DSM_LIST_UNREADABLE" ? err.message : err);
     process.exit(1);
   }
 }

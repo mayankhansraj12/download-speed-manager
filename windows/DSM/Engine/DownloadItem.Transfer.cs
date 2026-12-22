@@ -565,9 +565,10 @@ public sealed partial class DownloadItem
                         await RandomAccess.WriteAsync(file, buffer.AsMemory(0, count), position, CancellationToken.None);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw DiskSpace.WriteFailed(ex, Folder); }
-                    finally { lock (_sync) seg.Inflight = 0; }
                     lock (_sync)
                     {
+                        // Together: a split in between would hand over bytes that are written already, and they would count twice.
+                        seg.Inflight = 0;
                         seg.Received += count;
                         seg.WindowBytes += count;
                         seg.LastDataAt = Environment.TickCount64;
@@ -587,6 +588,7 @@ public sealed partial class DownloadItem
             ArrayPool<byte>.Shared.Return(buffer);
             lock (_sync)
             {
+                seg.Inflight = 0; // a write that failed
                 if (seg.Attempt == attempt) seg.Attempt = null;
             }
         }

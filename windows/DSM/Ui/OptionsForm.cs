@@ -196,9 +196,14 @@ internal sealed class OptionsForm : Form
         _schedDays.Value = schedule.Days;
         if (schedule.OnceOn is not null) _schedDays.Once = true;
         var (canSleep, canHibernate) = PowerActions.Can();
+        bool Able(WhenDone action) => action switch
+        {
+            WhenDone.Sleep => canSleep,
+            WhenDone.Hibernate => canHibernate,
+            _ => true,
+        };
         // Only what this PC can do, and whatever is set already (settings can come from another PC).
-        bool Offered(WhenDone action) => schedule.WhenDone == action
-            || !((action == WhenDone.Sleep && !canSleep) || (action == WhenDone.Hibernate && !canHibernate));
+        bool Offered(WhenDone action) => schedule.WhenDone == action || Able(action);
         foreach (var action in Enum.GetValues<WhenDone>().Where(Offered))
         {
             _whenDoneChoices.Add(action);

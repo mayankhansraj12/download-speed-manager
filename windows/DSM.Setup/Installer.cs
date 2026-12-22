@@ -116,20 +116,22 @@ internal static class Installer
         {
             // Older copies may not understand --exit; they are closed below.
         }
-        foreach (var found in running)
+        foreach (var process in running)
         {
-            using var process = found;
-            try
+            using (process)
             {
-                if (!process.WaitForExit(10_000))
+                try
                 {
-                    process.Kill();
-                    process.WaitForExit(5000);
+                    if (!process.WaitForExit(10_000))
+                    {
+                        process.Kill();
+                        process.WaitForExit(5000);
+                    }
                 }
-            }
-            catch
-            {
-                // Already gone.
+                catch
+                {
+                    // Already gone.
+                }
             }
         }
     }

@@ -2398,6 +2398,8 @@ test("a cancelled download that is resumed at once runs, and nothing removes its
         assert.equal(d.status, "completed", `${state}: ${d.error}`);
         assert.equal(sha(await readFile(d.targetPath)), sha(body));
         assert.ok(!statuses.slice(statuses.indexOf("connecting")).includes("cancelled"), `${state}: ${statuses}`);
+        await d.settled();
+        assert.deepEqual(await readdir(files), ["test file (1).bin"], `${state}: the cancelled .part was left behind`);
         await manager.shutdown();
       });
     } finally {
@@ -2525,4 +2527,186 @@ test("the save at a pause waits for a progress file that is in use for a moment"
     const { segments } = JSON.parse(await readFile(d.metaPath, "utf8"));
     assert.equal(segments.reduce((sum, s) => sum + s.received, 0), d.received, "the last progress was not saved");
   });
+});
+
+test("the last word counts: a cancel after a resume that found no free place cancels", { skip: notWindows }, async () => {
+  const srv = await serve(randomBytes(8 * MB), { delayFor: () => 25 });
+  try {
+    for (const between of [[], ["pause"]]) {
+      await withTemp(async (dir) => {
+        const manager = new DownloadManager({ dataDir: join(dir, "data"), downloadDir: join(dir, "files"), settings: { maxConcurrent: 1, connections: 2 } });
+        manager.on("warning", () => {});
+        const d = manager.add({ url: `${srv.base}/file` });
+        d.tuning.fileTryMs = 60_000;
+        await waitFor(() => d.received > 256 * 1024, "some progress");
+        await manager.pause(d.id);
+        const other = manager.add({ url: `${srv.base}/file`, fileName: "other.bin" }); // takes the only place
+        other.setSpeedLimit(MB);
+        await waitFor(() => other.isRunning, "the other download");
+        await whileInUse(d.partPath, { reader: true }, async (release) => {
+          const first = manager.cancel(d.id);
+          await waitFor(() => d.received === 0, "the removal");
+          manager.resume(d.id);
+          assert.equal(d.status, "queued");
+          for (const action of between) await manager[action](d.id);
+          const second = manager.cancel(d.id);
+          await release();
+          await Promise.all([first, second]);
+        });
+        assert.equal(d.status, "cancelled", `with ${between}`);
+        await manager.cancel(other.id);
+        assert.equal(d.isRunning, false, "it was started when the place was free");
+        await manager.shutdown();
+      });
+    }
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a file that can't be removed is told also when its download was resumed and taken off the list", { skip: notWindows }, async () => {
+  const srv = await serve(randomBytes(8 * MB), { delayFor: () => 25 });
+  try {
+    await withTemp(async (dir) => {
+      const manager = new DownloadManager({ dataDir: join(dir, "data"), downloadDir: join(dir, "files"), settings: { connections: 2 } });
+      const warnings = [];
+      manager.on("warning", (err) => warnings.push(err.message));
+      const d = manager.add({ url: `${srv.base}/file` });
+      d.tuning.fileTryMs = 1500;
+      await waitFor(() => d.received > 256 * 1024, "some progress");
+      await manager.pause(d.id);
+      const { partPath } = d;
+      await whileInUse(partPath, { reader: true }, async () => {
+        const cancel = manager.cancel(d.id);
+        await waitFor(() => d.received === 0, "the removal");
+        manager.resume(d.id);
+        await cancel;
+        await manager.remove(d.id);
+        assert.deepEqual(warnings, []);
+        await waitFor(() => warnings.length > 0, "the warning");
+      });
+      assert.ok(warnings[0].startsWith(`${partPath} is no longer needed but can't be removed`), warnings[0]);
+      await manager.shutdown();
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a cancel while the progress is read for a new address is told as that, not as a fault", async () => {
+  await withUnfinished(async (dir, srv, d) => {
+    // The cancel comes at the worst moment: when the .part is looked at, before the progress file is.
+    const { partPath } = d;
+    let cancel = null;
+    Object.defineProperty(d, "partPath", {
+      get() {
+        cancel ??= Promise.resolve().then(() => d.cancel());
+        return partPath;
+      },
+    });
+    await assert.rejects(d.rebind({ url: `${srv.base}/file?new` }), { status: 409, reason: "busy" });
+    await cancel;
+    assert.equal(d.status, "cancelled");
+    assert.deepEqual(await readdir(dir), []);
+  });
+});
+
+test("a cancel during the check of a new address, or during a restart, is not undone by it", async () => {
+  for (const what of ["a check that fails", "the save after a check", "a restart"]) {
+    let held = null;
+    const srv = await serve(randomBytes(8 * MB), { delayFor: () => 25, holdFor: (r) => (r.path.includes("new") ? held : null) });
+    try {
+      await withTemp(async (dir) => {
+        const manager = new DownloadManager({ dataDir: join(dir, "data"), downloadDir: join(dir, "files"), settings: { connections: 2 } });
+        const d = manager.add({ url: `${srv.base}/file` });
+        await waitFor(() => d.received > 256 * 1024, "some progress");
+        let going;
+        let cancel = null;
+        if (what === "a restart") {
+          going = manager.restart(d.id); // it is pausing
+          cancel = manager.cancel(d.id);
+        } else {
+          let answer = () => {};
+          if (what === "a check that fails") held = new Promise((resolve) => (answer = resolve));
+          else {
+            const flush = manager.flush.bind(manager);
+            manager.flush = (...args) => {
+              if (d.refreshedAt) cancel ??= manager.cancel(d.id); // the save of the new address, not one that came before
+              return flush(...args);
+            };
+          }
+          going = manager.rebind(d.id, { url: `${srv.base}/file?new` }).then(() => null, (err) => err);
+          if (held) {
+            await waitFor(() => srv.stats.log.some((r) => r.path.includes("new")), "the check");
+            await (cancel = manager.cancel(d.id));
+          }
+          answer();
+        }
+        const err = await going;
+        assert.ok(cancel, what);
+        await cancel;
+        if (what === "a check that fails") assert.equal(err?.reason, "busy");
+        assert.equal(d.status, "cancelled", what);
+        assert.equal(d.isRunning, false, what);
+        await manager.shutdown();
+        assert.deepEqual(await readdir(join(dir, "files")), [], what);
+      });
+    } finally {
+      await srv.close();
+    }
+  }
+});
+
+const REMOVER = `
+  import { DownloadManager } from ${JSON.stringify(new URL("../src/engine/manager.js", import.meta.url).href)};
+  const [url, dir] = process.argv.slice(1);
+  const manager = new DownloadManager({ dataDir: dir + "/data", downloadDir: dir });
+  const d = manager.add({ url });
+  d.on("status", (status) => {
+    if (status === "completed") manager.remove(d.id).then(() => { console.log("removed", manager.list().length); process.exit(0); });
+  });`;
+
+test("a download can be taken off the list by whoever hears that it is complete", async () => {
+  const srv = await serve(randomBytes(MB));
+  try {
+    await withTemp(async (dir) => {
+      // In a process of its own: a loop that never ends would stop this one, its timers included.
+      const child = spawn(process.execPath, ["--input-type=module", "-e", REMOVER, `${srv.base}/file`, dir], { stdio: ["ignore", "pipe", "inherit"] });
+      let said = "";
+      child.stdout.on("data", (chunk) => (said += chunk));
+      const ended = new Promise((resolve) => child.once("close", resolve));
+      const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+      await ended;
+      clearTimeout(timer);
+      assert.equal(said.trim(), "removed 0", "it never ended");
+      assert.ok(existsSync(join(dir, "test file.bin")));
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a new download doesn't take the name of a file that appeared while it was claiming it", { skip: notWindows }, async () => {
+  const body = randomBytes(MB);
+  const srv = await serve(body);
+  try {
+    await withTemp(async (dir) => {
+      const orphan = join(dir, "test file.bin.part.dsm");
+      await writeFile(orphan, "left behind");
+      const d = new Download({ url: `${srv.base}/file`, dir }, { tuning: { ...TUNED.tuning, fileTryMs: 60_000 } });
+      await whileInUse(orphan, { reader: true }, async (release) => {
+        const run = d.start();
+        await waitFor(() => existsSync(join(dir, "test file.bin.part")), "the claim"); // it waits for the old progress file now
+        await writeFile(join(dir, "test file.bin"), "another download's");
+        await release();
+        await run;
+      });
+      assert.equal(d.status, "completed", d.error);
+      assert.equal(d.fileName, "test file (1).bin");
+      assert.equal(await readFile(join(dir, "test file.bin"), "utf8"), "another download's");
+      assert.deepEqual((await readdir(dir)).sort(), ["test file (1).bin", "test file.bin"]);
+    });
+  } finally {
+    await srv.close();
+  }
 });

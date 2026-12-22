@@ -1536,8 +1536,8 @@ function cli(args) {
 }
 
 /** An unfinished download in `dir`, as the command line leaves it after Ctrl+C: the same engine, the same files. */
-async function unfinished(url, dir) {
-  const d = new Download({ url, dir, connections: 4 }, TUNED);
+async function unfinished(url, dir, speedLimit = 0) {
+  const d = new Download({ url, dir, connections: 4, speedLimit }, TUNED);
   const run = d.start();
   await waitFor(() => d.received >= 2 * MB, "about 2 MiB");
   await d.pause();
@@ -2490,7 +2490,8 @@ test("a cancelled download gives its name up: removing it leaves the files of th
   await withUnfinished(async (dir, srv, d, body) => {
     const list = join(dir, "data");
     await d.cancel();
-    const next = await unfinished(d.url, dir);
+    const next = await unfinished(d.url, dir, 4 * MB); // the server is fast by now: without a limit it could finish first
+    assert.equal(next.status, "paused");
     assert.equal(next.fileName, "test file.bin", "the name was free");
     const before = await onDisk(next);
     assert.equal(d.toJSON().fileName, "test file.bin", "the list still shows it");
@@ -2505,6 +2506,7 @@ test("a cancelled download gives its name up: removing it leaves the files of th
     await manager.remove(d.id);
     await manager.shutdown();
     assert.deepEqual(await onDisk(next), before);
+    next.setSpeedLimit(0);
     await continuesTo(next, srv, body);
   });
 });

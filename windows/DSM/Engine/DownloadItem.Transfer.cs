@@ -19,6 +19,8 @@ public sealed partial class DownloadItem
         lock (_sync)
         {
             _finishing = false;
+            _owned = false;
+            _before = null;
             _netChangedAt = 0;
             _poke = new(TaskCreationOptions.RunContinuationsAsynchronously); // a nudge from an earlier run says nothing now
         }
@@ -37,6 +39,22 @@ public sealed partial class DownloadItem
         }
     }
 
+    private sealed record Before(long Received, long? Size, bool Resumable, string? ETag, string? LastModified);
+
+    private Before? _before; // guarded by _sync: what the download showed before this run asked the server, until the run takes the part over
+
+    /// <summary>The run failed before it touched the part: what is on disk is still the old progress, so show that again.</summary>
+    private void PutBack()
+    {
+        lock (_sync)
+        {
+            if (_before is not { } old) return;
+            Received = old.Received;
+            // After a failed start over the server's new values would describe another file than the part that is still there.
+            if (_startOver && FileName is not null) (Size, Resumable, ETag, LastModified) = (old.Size, old.Resumable, old.ETag, old.LastModified);
+        }
+    }
+
     private async Task TransferAsync(CancellationToken ct)
     {
         try
@@ -46,13 +64,20 @@ public sealed partial class DownloadItem
             _saveLock.Release();
             bool startOver;
             lock (_sync) startOver = _startOver;
-            var saved = FileName is null || startOver ? null : ReadSaved();
+            // Asked before the server is: progress that can't be read, or is damaged, ends the run here.
+            var found = FileName is null || startOver ? null : Trusted(await ReadProgressAsync(ct));
+            var saved = Got(found) > 0 ? new Expected(found!.Size, found.ETag, found.LastModified) : null;
             var info = await ProbeWithPatienceAsync(saved, ct);
             FinalUrl = info.FinalUri;
-            Size = info.Size;
-            Resumable = info.Resumable && info.Size is not null;
-            ETag = info.ETag;
-            LastModified = info.LastModified;
+            lock (_sync)
+            {
+                _before = new Before(Received, Size, Resumable, ETag, LastModified);
+                if (saved is null && !startOver) _segments.Clear(); // nothing is on disk: what this object remembers belongs to nothing
+                Size = info.Size;
+                Resumable = info.Resumable && info.Size is not null;
+                ETag = info.ETag;
+                LastModified = info.LastModified;
+            }
             _validator = ETag is { } etag && !etag.StartsWith("W/", StringComparison.Ordinal) ? etag : LastModified;
             Adopt(info.Digest, info.DigestSite is null ? ChecksumFrom.Server : ChecksumFrom.Site, info.DigestSite ?? info.FinalUri.Host);
 
@@ -66,7 +91,7 @@ public sealed partial class DownloadItem
 
             List<Segment>? segments = null;
             var fresh = FileName is null;
-            if (!fresh && Resumable && !startOver) segments = LoadSegments();
+            if (!fresh && !startOver) segments = Fit(Trusted(await ReadProgressAsync(ct))); // read again: the first request can have taken a day
             // Before a name is claimed or a byte of the body is requested: will it fit?
             var onDisk = segments is null ? 0 : Segments.ReceivedBytes(segments);
             var needed = Size is not long size ? 0
@@ -80,16 +105,8 @@ public sealed partial class DownloadItem
             if (fresh) FileName = ClaimName(Folder, Http.FitToFolder(Folder, name));
             if (segments is null)
             {
-                if (!fresh)
-                {
-                    // The old progress must never describe the new part file. The sidecar goes first, then what this object remembers.
-                    TryDelete(MetaPath);
-                    TryDelete(MetaPath + ".tmp");
-                    lock (_sync) _segments.Clear();
-                }
-                PreparePartFile(PartPath, Resumable ? Size : null, Folder);
+                await StartAtZeroAsync(ct);
             }
-            lock (_sync) _startOver = false; // consumed once the old progress is really gone
             _thin = !Resumable || IsThin(PartPath);
 
             using (var file = File.OpenHandle(PartPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, FileOptions.Asynchronous))
@@ -102,6 +119,8 @@ public sealed partial class DownloadItem
                         _segments.Clear();
                         _segments.AddRange(segments);
                         Received = Segments.ReceivedBytes(_segments);
+                        _owned = true; // from here on the progress is this run's to save
+                        _before = null;
                     }
                     SetStatus(DownloadStatus.Downloading);
                     await SaveStateAsync(force: true);
@@ -152,6 +171,7 @@ public sealed partial class DownloadItem
         catch (Exception ex)
         {
             Checking = false;
+            PutBack();
             var stopped = ct.IsCancellationRequested;
             if (!stopped)
             {
@@ -707,11 +727,10 @@ public sealed partial class DownloadItem
     private TimeSpan Backoff(int failures) =>
         TimeSpan.FromMilliseconds(Math.Min(RetryCap.TotalMilliseconds, RetryBase.TotalMilliseconds * Math.Pow(2, failures)));
 
-    /// <summary>Create (or truncate) the .part file; pre-size it as a sparse file when the size is known.
+    /// <summary>Pre-size the empty .part as a sparse file when the size is known.
     /// Where sparse files don't exist (FAT32, exFAT) the whole length is allocated here, and a full drive shows at once.</summary>
-    private static void PreparePartFile(string path, long? size, string folder)
+    private static void PreparePartFile(FileStream stream, long? size, string folder)
     {
-        using var stream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
         if (size is > 0)
         {
             Native.TryMarkSparse(stream.SafeFileHandle);
@@ -737,11 +756,20 @@ public sealed partial class DownloadItem
             try
             {
                 using (new FileStream(target + ".part", FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
-                return candidate;
             }
             catch (IOException) when (File.Exists(target + ".part"))
             {
                 // Someone else holds this name; try the next one.
+                continue;
+            }
+            try
+            {
+                Json.Remove(target + ".part.dsm"); // left behind by a part that is gone: it must never describe the new one
+                return candidate;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                TryDelete(target + ".part"); // it can't be removed now: leave the name to it
             }
         }
         throw new DownloadError($"No free file name for {name}");

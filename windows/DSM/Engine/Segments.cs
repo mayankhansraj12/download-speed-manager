@@ -150,6 +150,46 @@ public static class Segments
         return picks;
     }
 
+    /// <summary>The smallest piece of a sparse file that Windows can tell was written.</summary>
+    private const long Unit = 64 * 1024;
+
+    /// <summary>What a sparse part really holds: a "received" range with a place in it that was never written belongs to other
+    /// data (1.9.1 could leave the progress of a part it had emptied), and is received only up to there. The last unit before
+    /// that place may be half written, so it doesn't count either, and neither does the last unit of the other ranges.
+    /// The same list when every received byte was written.</summary>
+    /// <param name="written">The ranges that were written, in order, [Start, End).</param>
+    /// <param name="isEmpty">Is a place really empty (start, length)? When it holds data after all, the file system's answer
+    /// can't be used, and nothing is taken away.</param>
+    public static List<SegmentState> OnlyWritten(List<SegmentState> segments, IReadOnlyList<(long Start, long End)> written, Func<long, int, bool> isEmpty)
+    {
+        var ends = new List<long>();
+        var holes = false;
+        foreach (var s in segments)
+        {
+            var (at, end) = (s.Start, s.Start + s.Received);
+            var next = end; // where the written part after the hole begins
+            foreach (var range in written)
+            {
+                if (range.End <= at) continue;
+                if (range.Start > at)
+                {
+                    next = Math.Min(end, range.Start);
+                    break;
+                }
+                at = range.End;
+                if (at >= end) break;
+            }
+            if (at < end)
+            {
+                if (!isEmpty(at, (int)Math.Min(Unit, next - at))) return segments;
+                holes = true;
+            }
+            ends.Add(Math.Min(at, end));
+        }
+        if (!holes) return segments;
+        return [.. segments.Select((s, i) => s.Received == 0 ? s : s with { Received = Math.Max(0, (ends[i] - 1) / Unit * Unit - s.Start) })];
+    }
+
     public static long ReceivedBytes(IEnumerable<Segment> segments) =>
         segments.Sum(s => Math.Min(s.Received, s.Length));
 

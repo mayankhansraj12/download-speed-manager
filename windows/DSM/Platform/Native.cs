@@ -6,6 +6,8 @@ namespace Dsm.Platform;
 internal static partial class Native
 {
     private const uint FsctlSetSparse = 0x000900C4;
+    private const uint FsctlQueryAllocatedRanges = 0x000940CF;
+    private const int ErrorMoreData = 234;
     private const uint FileNamedStreams = 0x00040000;
     private static readonly Guid DownloadsFolder = new("374DE290-123F-4565-9164-39C4925E467B");
 
@@ -229,6 +231,37 @@ internal static partial class Native
     public static void TryMarkSparse(SafeFileHandle handle)
     {
         try { DeviceIoControl(handle, FsctlSetSparse, 0, 0, 0, 0, out _, 0); } catch { /* not supported */ }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AllocatedRange // FILE_ALLOCATED_RANGE_BUFFER
+    {
+        public long Offset;
+        public long Length;
+    }
+
+    /// <summary>The parts of a sparse file that were ever written, in order, [Start, End): zeros that were written count, in units
+    /// of 64 KB. Null when the file system doesn't say. Needs a synchronous handle.</summary>
+    public static unsafe List<(long Start, long End)>? WrittenRanges(SafeFileHandle file, long length)
+    {
+        var found = new List<(long Start, long End)>();
+        var answer = new AllocatedRange[512];
+        for (long from = 0; from < length;)
+        {
+            var ask = new AllocatedRange { Offset = from, Length = length - from };
+            bool ok;
+            uint bytes;
+            fixed (AllocatedRange* into = answer)
+                ok = DeviceIoControl(file, FsctlQueryAllocatedRanges, (nint)(&ask), (uint)sizeof(AllocatedRange),
+                    (nint)into, (uint)(answer.Length * sizeof(AllocatedRange)), out bytes, 0);
+            if (!ok && Marshal.GetLastPInvokeError() != ErrorMoreData) return null;
+            var count = (int)(bytes / sizeof(AllocatedRange));
+            for (var i = 0; i < count; i++) found.Add((answer[i].Offset, answer[i].Offset + answer[i].Length));
+            if (ok) break;
+            if (count == 0 || found[^1].End <= from) return null; // "there is more", and nothing new: no use asking on
+            from = found[^1].End;
+        }
+        return found;
     }
 
     /// <summary>Can the volume this file is on hold alternate data streams (FAT32 and exFAT can't)? True when Windows won't say.</summary>

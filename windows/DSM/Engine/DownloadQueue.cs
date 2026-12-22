@@ -214,11 +214,11 @@ public sealed class DownloadQueue
             var loaded = new List<DownloadRecord>();
             // The entry that each part belongs to; null: one of this session's.
             var parts = new Dictionary<string, DownloadRecord?>(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in Items)
-                if (item.Status != DownloadStatus.Completed && item.FileName is { } name) parts[PartKey(item.Folder, name)] = null;
-            foreach (var record in list.Concat(news.Where(f => f != whole).SelectMany(f => f.Records)))
+            foreach (var item in Items.Where(i => i.Status != DownloadStatus.Completed && i.FileName is not null))
+                parts[PartKey(item.Folder, item.FileName!)] = null;
+            foreach (var record in list.Concat(news.Where(f => f != whole).SelectMany(f => f.Records))
+                .Where(r => r is not null && (string.IsNullOrEmpty(r.Id) || ids.Add(r.Id)))) // else in this session already
             {
-                if (record is null || (!string.IsNullOrEmpty(record.Id) && !ids.Add(record.Id))) continue; // in this session already
                 // Interrupted downloads come back paused; their .part.dsm file knows where to resume.
                 if (record.Status is not (DownloadStatus.Completed or DownloadStatus.Error or DownloadStatus.Cancelled))
                     record.Status = DownloadStatus.Paused;

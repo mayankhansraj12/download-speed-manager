@@ -215,7 +215,7 @@ public static class Json
             File.Move(path, target);
             return Path.GetFileName(target);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             ErrorLog.Write(ex, "Setting a damaged file aside");
             return null;

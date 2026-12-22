@@ -7753,8 +7753,7 @@ static Task ListLockedAtStart() => WithData(async dir =>
     var saved = File.ReadAllText(ListFile());
     for (var session = 1; session <= 2; session++) // twice in a row: the first one's downloads are not lost to the second
     {
-        var hold = Hold(ListFile());
-        try
+        using (var hold = Hold(ListFile()))
         {
             var queue = NewQueue(dir);
             queue.Load();
@@ -7767,7 +7766,6 @@ static Task ListLockedAtStart() => WithData(async dir =>
             Check(added.StartAt is null, "what was added meanwhile keeps its own start time");
             await queue.ShutdownAsync();
         }
-        finally { hold.Dispose(); }
         Check(File.ReadAllText(ListFile()) == saved, $"session {session}: the list was written over by a session that never read it");
     }
     var again = NewQueue(dir);
@@ -7783,14 +7781,14 @@ static Task ListLockedAtStart() => WithData(async dir =>
 
 static async Task ListReadLater()
 {
-    FileStream? hold = null;
+    using var hold = new Held();
     var told = new List<(string Title, string Text)>();
     Shell.Noticed = (title, text) => told.Add((title, text));
     try
     {
         await WithPatience(300, () => OnUiFrom(_ =>
         {
-            hold = Hold(ListFile());
+            hold.Take(ListFile());
             return null;
         }, async (shell, queue, _) =>
         {
@@ -7802,7 +7800,7 @@ static async Task ListReadLater()
             var added = queue.Add(new AddRequest("http://127.0.0.1:9/added.bin", StartNow: false));
             await WaitUntil(() => list.Items.Count == 1, "the added download in the window");
             await WaitUntil(() => DataFiles("downloads-unsaved").Length == 1, "the added download on disk");
-            hold!.Dispose();
+            hold.Dispose();
             await WaitUntil(() => list.Items.Count == 5, "the list in the window");
             Check(!queue.Unread, "the list was read");
             Check(queue.Items.Select(i => i.Id).SequenceEqual(["a1", "a2", "a3", "a4", added.Id]), "the saved downloads come first: " + string.Join(" ", queue.Items.Select(i => i.Id)));
@@ -7811,11 +7809,7 @@ static async Task ListReadLater()
             Check(told.Count == 1, "said more than once: " + string.Join("; ", told));
         }, SampleList()));
     }
-    finally
-    {
-        Shell.Noticed = null;
-        hold?.Dispose();
-    }
+    finally { Shell.Noticed = null; }
 }
 
 static async Task ListDamaged()
@@ -7872,27 +7866,23 @@ static async Task ResumeAfterUpdateWaits()
 {
     var body = RandomNumberGenerator.GetBytes(MB);
     using var server = new RangeServer(body);
-    FileStream? hold = null;
+    using var hold = new Held();
     string Resume() => Path.Join(AppPaths.DataDir, "resume-after-update.json");
-    try
+    await WithPatience(300, () => OnUiFrom(dir =>
     {
-        await WithPatience(300, () => OnUiFrom(dir =>
-        {
-            Json.WriteAtomic(ListFile(), new List<DownloadRecord> { new() { Id = "u1", Url = server.BaseUrl + "/file", Folder = dir, Status = DownloadStatus.Paused } });
-            Json.WriteAtomic(Resume(), new List<string> { "u1" });
-            hold = Hold(ListFile());
-            return null;
-        }, async (shell, queue, _) =>
-        {
-            shell.ResumeAfterUpdate();
-            Check(File.Exists(Resume()), "forgotten while the list couldn't be read");
-            hold!.Dispose();
-            await WaitUntil(() => queue.Find("u1") is not null, "the list");
-            await WaitUntil(() => queue.Find("u1")!.Status == DownloadStatus.Completed, "the download that the update interrupted");
-            Check(!File.Exists(Resume()), "used once");
-        }));
-    }
-    finally { hold?.Dispose(); }
+        Json.WriteAtomic(ListFile(), new List<DownloadRecord> { new() { Id = "u1", Url = server.BaseUrl + "/file", Folder = dir, Status = DownloadStatus.Paused } });
+        Json.WriteAtomic(Resume(), new List<string> { "u1" });
+        hold.Take(ListFile());
+        return null;
+    }, async (shell, queue, _) =>
+    {
+        shell.ResumeAfterUpdate();
+        Check(File.Exists(Resume()), "forgotten while the list couldn't be read");
+        hold.Dispose();
+        await WaitUntil(() => queue.Find("u1") is not null, "the list");
+        await WaitUntil(() => queue.Find("u1")!.Status == DownloadStatus.Completed, "the download that the update interrupted");
+        Check(!File.Exists(Resume()), "used once");
+    }));
 }
 
 /// <summary>Settings unlike the defaults in every kind of value.</summary>
@@ -7949,7 +7939,7 @@ static Task SettingsLockedAtStart() => WithData(async dir =>
 
 static async Task SettingsReadLater()
 {
-    FileStream? hold = null;
+    using var hold = new Held();
     var told = new List<(string Title, string Text)>();
     Shell.Noticed = (title, text) => told.Add((title, text));
     try
@@ -7957,7 +7947,7 @@ static async Task SettingsReadLater()
         await WithPatience(300, () => OnUiFrom(dir =>
         {
             OddSettings(dir).Save();
-            hold = Hold(SettingsFile());
+            hold.Take(SettingsFile());
             return AppSettings.Load();
         }, async (shell, queue, _) =>
         {
@@ -7966,7 +7956,7 @@ static async Task SettingsReadLater()
             Check(told[0] is ("Your settings can't be read right now", "Another program is using settings.json. The app uses its default settings until it can be read. Changes to Options aren't saved until then."), $"{told[0]}");
             shell.Scheduler.Tick();
             Check(queue.SpeedLimit == 0 && shell.Scheduler.Status() == "", "the defaults meanwhile");
-            hold!.Dispose();
+            hold.Dispose();
             await WaitUntil(() => !shell.Settings.Unread, "the settings");
             Check(queue.SpeedLimit == 12345 * KB && queue.Settings.MaxConcurrent == 7, $"the limit in force is {queue.SpeedLimit}");
             await WaitUntil(() => shell.Scheduler.Status().StartsWith("Next start", StringComparison.Ordinal), "the schedule");
@@ -7978,7 +7968,6 @@ static async Task SettingsReadLater()
     finally
     {
         Shell.Noticed = null;
-        hold?.Dispose();
         Http.PreferIPv4 = true; // the odd settings were in force for a moment
         (NetLinks.Chosen, MarkOfTheWeb.Enabled, ChecksumFiles.Enabled) = ([], false, false);
     }
@@ -8301,8 +8290,7 @@ static Task ListNeverWritable() => WithData(dir => WithPatience(200, async () =>
     Json.WriteAtomic(ListFile(), SampleList(dir).ToList());
     var saved = File.ReadAllText(ListFile());
     string x = "", y = "", z = "";
-    var hold = Hold(ListFile(), reads: true); // it can be read, not replaced
-    try
+    using (Hold(ListFile(), reads: true)) // it can be read, not replaced
     {
         await Session(dir, async queue =>
         {
@@ -8320,13 +8308,13 @@ static Task ListNeverWritable() => WithData(dir => WithPatience(200, async () =>
         });
         Check(had == $"a1 a3 a4 {x}", $"the second session had {had}");
         Check(DataFiles("downloads-").Length == 1, "files after the second exit: " + string.Join(", ", DataFiles("downloads")));
-        // And a third one can't even read it.
-        hold.Dispose();
-        hold = Hold(ListFile());
-        had = await Session(dir, queue => Task.FromResult(z = queue.Add(Later("z")).Id));
+    }
+    // And a third one can't even read it.
+    using (Hold(ListFile()))
+    {
+        var had = await Session(dir, queue => Task.FromResult(z = queue.Add(Later("z")).Id));
         Check(had == "", $"the third session had {had}");
     }
-    finally { hold.Dispose(); }
     var last = "";
     for (var i = 0; i < 2; i++)
     {
@@ -8445,25 +8433,21 @@ static Task ScheduleWithoutList() => WithData(async dir =>
         Json.WriteAtomic(ListFile(), new List<DownloadRecord> { new() { Id = "s1", Url = server.BaseUrl + "/file", Folder = dir, SpeedLimit = 200 * KB, Status = DownloadStatus.Paused } });
         var clock = new ManualClock(begins);
         var queue = new DownloadQueue(new AppSettings { DownloadFolder = dir, SortByCategory = false, KeepAwake = false, Schedule = schedule }, clock);
-        var hold = Hold(ListFile());
+        using var hold = Hold(ListFile());
         var said = new List<string>();
-        try
+        queue.Load();
+        using var scheduler = new Scheduler(queue);
+        scheduler.Said += (text, _) => said.Add(text);
+        scheduler.Tick();
+        await run(clock, queue, scheduler, said, async () =>
         {
-            queue.Load();
-            using var scheduler = new Scheduler(queue);
-            scheduler.Said += (text, _) => said.Add(text);
+            hold.Dispose();
+            await queue.ReadAgainAsync();
+            Check(!queue.Unread, "the list was read");
             scheduler.Tick();
-            await run(clock, queue, scheduler, said, async () =>
-            {
-                hold.Dispose();
-                await queue.ReadAgainAsync();
-                Check(!queue.Unread, "the list was read");
-                scheduler.Tick();
-                return queue.Find("s1")!;
-            });
-            await queue.ShutdownAsync();
-        }
-        finally { hold.Dispose(); }
+            return queue.Find("s1")!;
+        });
+        await queue.ShutdownAsync();
     }
 
     // A stop, a limit and the wake timer need no list.
@@ -8662,6 +8646,16 @@ static async Task EveryByteCountsOnce()
             Check(d.Received == body.Length, $"round {round}: {d.Received} bytes counted for a file of {body.Length}");
         }
     });
+}
+
+/// <summary>A file held from inside a callback (see Hold), and let go at the end of the test at the latest.</summary>
+internal sealed class Held : IDisposable
+{
+    private FileStream? _file;
+
+    public void Take(string path) => _file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+
+    public void Dispose() => _file?.Dispose();
 }
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

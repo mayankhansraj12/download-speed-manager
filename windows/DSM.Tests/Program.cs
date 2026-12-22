@@ -265,6 +265,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a download added and removed while the list couldn't be read stays removed", RemovedWhileUnread),
     ("a damaged list is left for the next start when the app is closing", DamagedListAtExit),
     ("while the list can't be read the schedule still stops, limits and wakes; a start waits for the list and happens once", ScheduleWithoutList),
+    ("a file of kept downloads never gets a name that was used before", KeptNamesUsedOnce),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -8512,6 +8513,33 @@ static Task ScheduleWithoutList() => WithData(async dir =>
             Check(scheduler.Running == !over && queue.Settings.Schedule.RunOpen == !over && saved.Status == DownloadStatus.Paused == over, $"stop passed: {over}; {saved.Status}, {string.Join("; ", said)}");
         });
 });
+
+static Task KeptNamesUsedOnce() => WithData(dir => WithPatience(100, async () =>
+{
+    // The clock stands still, as in one second: the name of a file that was taken in and deleted must not be used again.
+    var clock = new ManualClock(new DateTime(2026, 12, 22, 18, 45, 0));
+    async Task<string> Run(Func<DownloadQueue, Task> run)
+    {
+        var queue = new DownloadQueue(new AppSettings { DownloadFolder = dir, SortByCategory = false, KeepAwake = false }, clock);
+        queue.Load();
+        var had = string.Join(" ", queue.Items.Select(i => i.Id));
+        await run(queue);
+        await queue.ShutdownAsync();
+        return had;
+    }
+    string x = "", y = "";
+    Json.WriteAtomic(ListFile(), new List<DownloadRecord>());
+    using (Hold(ListFile())) await Run(queue => Task.FromResult(x = queue.Add(Later("x")).Id));
+    var first = DataFiles("downloads-unsaved").Single();
+    using (Hold(ListFile(), reads: true)) Check(await Run(_ => Task.CompletedTask) == x, "the second session"); // its whole list holds the first file
+    using (Hold(ListFile())) await Run(queue => Task.FromResult(y = queue.Add(Later("y")).Id));
+    Check(DataFiles("downloads-unsaved").Single() != first, "a name was used twice: " + first);
+    var had = await Run(_ => Task.CompletedTask);
+    Check(had == $"{x} {y}", $"added in a session that couldn't read the list, and lost: {had} instead of {x} {y}");
+    var early = Path.GetFileName(Json.Fresh(ListFile(), "whole", clock.Local));
+    var late = Path.GetFileName(Json.Fresh(ListFile(), "whole", clock.Local.AddMilliseconds(1)));
+    Check(string.CompareOrdinal(early, late) < 0 && Regex.IsMatch(early, "^downloads-whole-20261222-184500-000-[a-z0-9]{6}\\.json$"), $"{early}, {late}");
+}));
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

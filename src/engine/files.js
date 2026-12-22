@@ -12,16 +12,19 @@ export const isMissing = (err) => err?.code === "ENOENT" || err?.code === "ENOTD
 /** Another program has the file open in a way that keeps everyone else out (a sharing violation on Windows). */
 export const isInUse = (err) => err?.code === "EBUSY";
 
-/** Do `action` until it works, for about `forMs`; then its last error. A stop (`signal`) ends the tries at once. */
-export async function withTries(action, { signal, forMs = TRY_MS } = {}) {
+/**
+ * Do `action` until it works, for about `forMs`; then its last error. A stop (`signal`) ends the tries after the one
+ * that is running. `onRetry` is called when a try failed and another one follows.
+ */
+export async function withTries(action, { signal, forMs = TRY_MS, onRetry } = {}) {
   const until = performance.now() + forMs;
   for (;;) {
-    signal?.throwIfAborted();
     try {
       return await action();
     } catch (err) {
       if (performance.now() >= until) throw err;
     }
+    onRetry?.();
     await sleep(EVERY_MS, signal);
   }
 }
@@ -68,13 +71,20 @@ export async function readJson(path, { valid = () => true, signal, forMs = TRY_M
   }
 }
 
-/** Remove a file and make sure it is gone; one that isn't there is. Rejects with the reason when it stays. */
+/**
+ * Remove a file and make sure it is gone; one that isn't there is. Rejects with the reason when it stays. It is removed
+ * once: whatever has the name after that may be somebody's new file, so from then on this only waits.
+ */
 export function removeFile(path, options) {
+  let removed = false;
   return withTries(async () => {
-    try {
-      await unlink(path);
-    } catch (err) {
-      if (!isMissing(err)) throw err;
+    if (!removed) {
+      try {
+        await unlink(path);
+      } catch (err) {
+        if (!isMissing(err)) throw err;
+      }
+      removed = true;
     }
     // On Windows a name can outlive its removal while another program has the file open.
     const left = await lstat(path).then(() => new Error("It is still there."), (err) => (isMissing(err) ? null : err));

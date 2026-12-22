@@ -3,7 +3,7 @@ import { EventEmitter, setMaxListeners } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename, stat, writeFile } from "node:fs/promises";
 import * as fsp from "node:fs/promises"; // a namespace import: a Node without statfs must still load this module
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { formatBytes } from "../../public/format.js";
 import {
   HttpError, RangeReplyError, checkRange, compareValidators, describe, fileNameFrom, fitToDir, isNoRoute, isRetryable, isTransport,
@@ -40,6 +40,7 @@ const TUNING = {
   rebindRetryMs: 500, // pause before such a try
   rebindTimeoutMs: 20_000, // one check request may be silent this long
   fileTryMs: 2000, // a progress file that can't be read or removed is tried again this long
+  saveTryMs: 500, // and a save that must not be missed (a pause, a wait, the end of a run) this long
 };
 export const FILE_CHANGED =
   "The file on the server changed while it was downloading. Refresh the address if the link expired, or restart the download from the beginning.";
@@ -81,6 +82,9 @@ const progressStuck = (err) =>
     : `The old progress file can't be removed: ${sentence(describe(err))} Nothing was changed: resume to try again.`;
 /** Whether a progress file holds what we write: a size, and ranges that cover it. */
 export const validProgress = (saved) => Number.isInteger(saved.size) && saved.size > 0 && validSegments(saved.segments, saved.size);
+/** Names whose old files are being removed right now. No new download takes one, so the removal never meets its files. */
+const tidying = new Set();
+const nameKey = (path) => (process.platform === "linux" ? resolve(path) : resolve(path).toLowerCase());
 const hasProgress = (saved) => !!saved && receivedBytes(saved.segments) > 0;
 const isWebPageReply = (info) => /^text\/html\b/i.test(info.contentType ?? "");
 const gaveUp = (reason, last, tuning) =>
@@ -190,6 +194,11 @@ export class Download extends EventEmitter {
   #checkStop = null;
   #verifyDone = 0;
   #verifyTotal = 0;
+  #asked = 0; // counts start() and queue(): a cancel that was slower than either says nothing any more
+  #cancelling = null; // a cancel on its way, which a second one joins
+  #after = null; // what to do when a cancelled run has ended
+  #discarding = null; // the removal of a cancelled download's files: no run begins before it has ended
+  #discardStop = null;
   #epoch = 0; // counts start(), cancel() and startOver(): a check of a new address applies only if none came since
   #rebinding = false; // a new address is being checked
   #startOver = false; // the next run ignores the progress on disk
@@ -210,6 +219,7 @@ export class Download extends EventEmitter {
     this.limiter = new Throttle(options.speedLimit ?? 0);
     this.globalThrottle = globalThrottle;
     this.status = options.status ?? "queued";
+    if (this.status === "cancelled") this.#giveUpName();
     this.size = options.size ?? null;
     this.received = options.received ?? 0;
     this.resumable = options.resumable ?? false;
@@ -247,10 +257,14 @@ export class Download extends EventEmitter {
   get isRunning() { return this.#running !== null; }
 
   start() {
+    if (this.#ending) return this.#next(() => this.start());
     if (this.#running) return this.#running;
     if (this.status === "completed") return Promise.resolve();
     this.#epoch++;
+    this.#asked++;
     this.#cancelRequested = false;
+    this.#cancelling = null;
+    this.#discardStop?.abort(); // #run waits for it to end
     this.error = null;
     this.linkExpired = false;
     this.#abort = new AbortController();
@@ -258,12 +272,30 @@ export class Download extends EventEmitter {
     return this.#running;
   }
 
+  /** A cancelled run is on its way out: what is asked of the download now comes after it. */
+  get #ending() { return this.#running !== null && this.#cancelRequested; }
+
+  /** Do `action` once the cancelled run has ended, unless a cancel, a pause or another request comes first. */
+  #next(action) {
+    this.#discardStop?.abort();
+    this.#after = action;
+    return this.#running.then(() => {
+      if (this.#after !== action) return undefined;
+      this.#after = null;
+      return action();
+    });
+  }
+
   /** Mark as waiting for a free slot; the manager starts queued downloads in order. */
   queue() {
-    if (!this.#running && this.status !== "completed") this.#setStatus("queued");
+    if (this.#ending) this.#next(() => this.queue());
+    if (this.#running || this.status === "completed") return;
+    this.#asked++;
+    this.#setStatus("queued");
   }
 
   async pause() {
+    this.#after = null;
     if (this.#running) {
       this.#abort.abort();
       await this.#running;
@@ -272,37 +304,79 @@ export class Download extends EventEmitter {
     }
   }
 
-  /** Stop, delete the partial file and forget the progress. A completed file is left alone. */
-  async cancel() {
-    if (this.status === "completed") return;
+  /**
+   * Stop, delete the partial file and forget the progress. A completed file is left alone. Resolves when that is done, or
+   * when the download was queued or started again meanwhile, which counts more.
+   */
+  cancel() {
+    if (this.status === "completed") return Promise.resolve();
     this.#epoch++;
+    this.#after = null;
     this.#cancelRequested = true;
-    if (this.#running) {
-      this.#abort.abort();
-      await this.#running;
+    if (!this.#cancelling) {
+      const cancelling = this.#cancel().finally(() => {
+        if (this.#cancelling === cancelling) this.#cancelling = null;
+      });
+      this.#cancelling = cancelling;
     }
-    if (this.status === "completed") return; // it finished before the cancel landed: keep the file
-    await this.#discard();
-    this.#setStatus("cancelled");
+    return this.#cancelling;
   }
 
-  /** Delete the partial files and forget the progress. Safe to call twice; a file that can't be removed stays, with a warning. */
-  async #discard() {
+  async #cancel() {
+    const asked = this.#asked;
+    if (this.#running) {
+      this.#abort.abort();
+      await this.#running; // it discards by itself, unless it was over already
+      if (this.#asked !== asked || this.status === "completed" || this.status === "cancelled") return;
+    }
+    if (this.status === "queued") this.#setStatus("paused"); // the queue must not start it now
+    await this.#discard();
+    if (this.#asked === asked) this.#setStatus("cancelled");
+  }
+
+  /** Resolves when a cancel on its way, if any, is done. */
+  async settled() {
+    await this.#cancelling;
+  }
+
+  /**
+   * Delete the partial files and forget the progress. A file that can't be removed stays, with a warning. The name is
+   * given up at once: the next run takes a free one, so nothing of this download ever meets the files of another.
+   */
+  #discard() {
     this.#tracking = false; // no later save: there is nothing left to save
     this.segments = [];
     this.received = 0;
     this.speed = 0;
     this.error = null;
-    await this.#saving; // a save in flight must not re-create the sidecar
-    if (this.fileName) {
-      await Promise.all([this.partPath, this.metaPath, `${this.metaPath}.tmp`].map((path) => this.#tidy(path)));
-    }
+    if (!this.fileName) return Promise.resolve();
+    const { targetPath, partPath, metaPath } = this;
+    this.#giveUpName();
+    tidying.add(nameKey(targetPath)); // from now on, not only once the save in flight has ended
+    this.#discardStop = new AbortController();
+    const { signal } = this.#discardStop;
+    this.#discarding = this.#saving // a save in flight must not re-create the sidecar
+      .then(() => this.#tidy(targetPath, [partPath, metaPath, `${metaPath}.tmp`], { signal }));
+    return this.#discarding;
   }
 
-  /** Remove a file that is no longer needed. One that can't be removed fails nothing: no new .part starts while it is there. */
-  #tidy(path) {
-    return removeFile(path, { forMs: this.tuning.fileTryMs })
-      .catch((err) => this.emit("warning", new Error(`${path} is no longer needed but can't be removed: ${describe(err)}`)));
+  #giveUpName() {
+    this.suggestedName = this.fileName ?? this.suggestedName;
+    this.fileName = null;
+  }
+
+  /** Remove files of `target` that are no longer needed. One that can't be removed fails nothing: it stays, with a warning. */
+  async #tidy(target, paths, options) {
+    const key = nameKey(target);
+    tidying.add(key);
+    try {
+      await Promise.all(paths.map((path) =>
+        removeFile(path, { forMs: this.tuning.fileTryMs, ...options }).catch((err) => {
+          if (!options?.signal?.aborted) this.emit("warning", new Error(`${path} is no longer needed but can't be removed: ${describe(err)}`));
+        })));
+    } finally {
+      tidying.delete(key);
+    }
   }
 
   setSpeedLimit(bytesPerSecond) {
@@ -508,7 +582,7 @@ export class Download extends EventEmitter {
   async rebind({ url, headers = {} } = {}) {
     const link = parseLink(url);
     if (this.status === "completed") throw refuse("completed", "The download is complete: it needs no new address.");
-    if (this.#running || this.#rebinding) throw refuse("busy", "The download is running. Pause it before changing its address.");
+    if (this.#running || this.#rebinding || this.#cancelling) throw refuse("busy", "The download is running. Pause it before changing its address.");
     const epoch = this.#epoch;
     // A run that started, or a cancel or a restart that came, while the address was checked: the answer no longer fits.
     const idle = () => {
@@ -672,11 +746,8 @@ export class Download extends EventEmitter {
 
   /** Write the sidecar through the save chain, atomically; the caller hears of a failure. */
   #writeSaved(saved) {
-    const tmp = `${this.metaPath}.tmp`;
-    const write = this.#saving.then(async () => {
-      await writeFile(tmp, JSON.stringify(saved));
-      await rename(tmp, this.metaPath);
-    });
+    const { metaPath } = this;
+    const write = this.#saving.then(() => replaceFile(metaPath, JSON.stringify(saved), { forMs: this.tuning.saveTryMs }));
     this.#saving = write.catch(() => {});
     return write;
   }
@@ -691,6 +762,8 @@ export class Download extends EventEmitter {
     const ticker = setInterval(() => this.#tick(), 1000);
     try {
       this.#setStatus("connecting");
+      await this.#discarding; // it was told to end: what a cancel removes is never what this run writes
+      signal.throwIfAborted();
       await this.#saving; // a new address being written (rebind) is read whole
       const fresh = this.#startOver; // asked to start over: the progress on disk is neither read nor continued
       const onDisk = fresh ? null : await this.#progressOnDisk(signal); // before the server is asked: without it no reply can be judged
@@ -760,7 +833,8 @@ export class Download extends EventEmitter {
       await this.#saving;
       await this.#verifyFinished(signal); // while the file still has its .part name
       await rename(this.partPath, this.targetPath);
-      await this.#tidy(this.metaPath); // the file is complete, whatever becomes of its progress file
+      // The file is complete, whatever becomes of its progress file: one try, and the others in the background.
+      await new Promise((done) => { this.#tidy(this.targetPath, [this.metaPath], { onRetry: done }).then(done); });
       this.checked = Object.keys(this.hashes).length ? await fileStamp(this.targetPath) : null;
       this.headers = withoutSecrets(this.headers); // a finished download needs no sign-in: gone from memory and the next save
       this.completedAt = Date.now();
@@ -770,10 +844,11 @@ export class Download extends EventEmitter {
         this.error = describe(err);
         this.linkExpired = linkTrouble(err);
       }
+      const cancelled = () => signal.aborted && this.#cancelRequested;
+      if (!cancelled()) await this.#saveState(true);
       // Discard before the status event, so listeners and the saved list see the reset values.
-      if (signal.aborted && this.#cancelRequested) await this.#discard();
-      else await this.#saveState(true);
-      this.#setStatus(signal.aborted ? (this.#cancelRequested ? "cancelled" : "paused") : "error");
+      if (cancelled()) await this.#discard();
+      this.#setStatus(cancelled() ? "cancelled" : signal.aborted ? "paused" : "error");
     } finally {
       clearInterval(ticker);
       this.speed = 0;
@@ -1116,7 +1191,7 @@ export class Download extends EventEmitter {
     if (state === "unreadable") return unreadable(error);
     if (state === "damaged") return { state, saved: null, message: PROGRESS_DAMAGED };
     if (state === "missing" || value.size !== size) return { state: "none", saved: null };
-    return { state, saved: { ...value, etag: value.etag ?? null, lastModified: value.lastModified ?? null } };
+    return { state, saved: { ...value, segments: serializeSegments(value.segments), etag: value.etag ?? null, lastModified: value.lastModified ?? null } };
   }
 
   /** The progress a run can continue, or null when there is none. Progress that can't be used ends the run, never the progress. */
@@ -1133,7 +1208,10 @@ export class Download extends EventEmitter {
   async #forgetProgress(signal, before) {
     await this.#saving;
     try {
-      for (const path of [`${this.metaPath}.tmp`, this.metaPath]) await removeFile(path, { signal, forMs: this.tuning.fileTryMs });
+      for (const path of [`${this.metaPath}.tmp`, this.metaPath]) {
+        signal.throwIfAborted();
+        await removeFile(path, { signal, forMs: this.tuning.fileTryMs });
+      }
     } catch (err) {
       Object.assign(this, before); // the size of the file on disk, not of the one that was not begun
       throw signal.aborted ? err : fail(progressStuck(err), false);
@@ -1256,7 +1334,7 @@ export class Download extends EventEmitter {
   /** The ranges to go on with, or null to begin at zero. Read again: the server may have been waited for a long time. */
   async #loadSegments(signal) {
     const saved = await this.#progressOnDisk(signal);
-    if (saved && continues(saved, this)) return serializeSegments(saved.segments).sort((a, b) => a.start - b.start);
+    if (saved && continues(saved, this)) return saved.segments.sort((a, b) => a.start - b.start);
     if (hasProgress(saved)) throw fail(ADDRESS_CHANGED, false); // kept: only startOver() throws progress away
     return null;
   }
@@ -1270,12 +1348,9 @@ export class Download extends EventEmitter {
       version: 1, url: this.url, size: this.size, etag: this.etag, lastModified: this.lastModified,
       segments: serializeSegments(this.segments),
     });
-    const tmp = `${this.metaPath}.tmp`;
+    const { metaPath } = this;
     this.#saving = this.#saving
-      .then(async () => {
-        await writeFile(tmp, data);
-        await rename(tmp, this.metaPath);
-      })
+      .then(() => replaceFile(metaPath, data, { forMs: force ? this.tuning.saveTryMs : 0 }))
       .catch((err) => this.emit("warning", err));
     return this.#saving;
   }
@@ -1392,6 +1467,13 @@ export class Download extends EventEmitter {
   }
 }
 
+/** Write a file whole or not at all. */
+const replaceFile = (path, data, tries) =>
+  withTries(async () => {
+    await writeFile(`${path}.tmp`, data);
+    await rename(`${path}.tmp`, path);
+  }, tries);
+
 /**
  * Reserve "name.ext", then "name (1).ext", … by creating the .part file exclusively. A progress file left behind under
  * that name is removed; a name whose old progress file can't be removed is not used. The .part comes first: only who
@@ -1405,6 +1487,8 @@ async function claimName(dir, name, tries) {
     const candidate = i === 0 ? name : `${stem} (${i})${ext}`;
     if (await exists(join(dir, candidate))) continue;
     const part = join(dir, `${candidate}.part`);
+    const key = nameKey(join(dir, candidate));
+    if (tidying.has(key)) continue; // the files of an older download of that name are being removed
     let fh;
     try {
       fh = await open(part, "wx+");
@@ -1413,6 +1497,7 @@ async function claimName(dir, name, tries) {
       continue;
     }
     try {
+      if (tidying.has(key)) throw new Error("Its old files are being removed"); // that began while the .part was created
       for (const path of [`${part}.dsm.tmp`, `${part}.dsm`]) await removeFile(path, tries);
       return { name: candidate, fh };
     } catch (err) {

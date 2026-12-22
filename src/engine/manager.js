@@ -77,8 +77,10 @@ export class DownloadManager extends EventEmitter {
     const { state, value: data, error } = await readJson(this.file, { valid: isList });
     if (state === "unreadable") throw this.#cantRead(error);
     if (state === "damaged") await this.#setAside();
-    this.#unread = false;
-    if (state !== "read") return;
+    if (state !== "read") {
+      this.#unread = false;
+      return;
+    }
     if (data.settings) {
       try {
         this.updateSettings(data.settings, { persist: false });
@@ -103,6 +105,7 @@ export class DownloadManager extends EventEmitter {
       }
       this.#track(new Download({ ...record, status, received, headers }, { globalThrottle: this.throttle }));
     }
+    this.#unread = false; // everything in the file was taken in: from here on it may be written
     if (changed) await this.flush(); // write the list back without them now, not at the next change
   }
 
@@ -112,6 +115,13 @@ export class DownloadManager extends EventEmitter {
       code: "DSM_LIST_UNREADABLE",
       cause: err,
     });
+  }
+
+  #cantSave(err) {
+    return Object.assign(
+      new Error(`Your download list could NOT be saved: ${this.file} can't be written (${err.message}). What changed since it was last saved is lost.`),
+      { code: "DSM_LIST_UNSAVED", cause: err },
+    );
   }
 
   /** Keep a damaged list as downloads-damaged-<time>.json, never over another file. */
@@ -230,7 +240,10 @@ export class DownloadManager extends EventEmitter {
 
   async remove(id, { deleteFile = false } = {}) {
     const download = this.#require(id);
-    if (download.status !== "completed") await download.cancel();
+    // Again when it was resumed meanwhile: a download that leaves the list doesn't go on running.
+    do {
+      if (download.status !== "completed") await download.cancel();
+    } while (download.isRunning);
     // Checked again: a download that finished while being cancelled is a complete file now.
     if (download.status === "completed" && deleteFile) await rm(download.targetPath, { force: true });
     download.removeAllListeners();
@@ -362,11 +375,12 @@ export class DownloadManager extends EventEmitter {
   async shutdown() {
     this.#closing = true; // #pump starts nothing from here on; queued downloads stay queued
     for (const d of this.#downloads.values()) d.stopChecking(); // a check asked for by hand ends with the app
-    await Promise.all([...this.#downloads.values()].filter((d) => d.isRunning).map((d) => d.pause()));
-    await this.flush();
+    await Promise.all([...this.#downloads.values()].map((d) => (d.isRunning ? d.pause() : d.settled())));
+    await this.flush({ last: true });
   }
 
-  flush() {
+  /** Write the list. `last`: nothing comes after it, so it is tried for two seconds, and a failure says what it means. */
+  flush({ last = false } = {}) {
     clearTimeout(this.#saveTimer);
     if (this.#unread) return this.#saving; // what is on disk was never seen: it stays
     const data = JSON.stringify(
@@ -375,15 +389,16 @@ export class DownloadManager extends EventEmitter {
       2,
     );
     const tmp = `${this.file}.tmp`;
+    const write = async () => {
+      // Readable by its owner only (Linux and macOS; on Windows the folder's own permissions apply).
+      await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+      await writeFile(tmp, data, { mode: 0o600 });
+      await chmod(tmp, 0o600).catch(() => {}); // the mode above applies only when the file is created
+      await rename(tmp, this.file);
+    };
     this.#saving = this.#saving
-      .then(async () => {
-        // Readable by its owner only (Linux and macOS; on Windows the folder's own permissions apply).
-        await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
-        await writeFile(tmp, data, { mode: 0o600 });
-        await chmod(tmp, 0o600).catch(() => {}); // the mode above applies only when the file is created
-        await rename(tmp, this.file);
-      })
-      .catch((err) => this.emit("warning", err));
+      .then(() => withTries(write, { forMs: last ? undefined : 0 }))
+      .catch((err) => this.emit("warning", last ? this.#cantSave(err) : err));
     return this.#saving;
   }
 

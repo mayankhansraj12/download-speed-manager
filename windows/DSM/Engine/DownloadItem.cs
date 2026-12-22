@@ -385,7 +385,7 @@ public sealed partial class DownloadItem
     }
 
     /// <summary>The ranges as they are saved and shown. The caller holds <see cref="_sync"/>.</summary>
-    private List<SegmentState> States() => Segments.WithoutEmpty(_segments.Select(s => new SegmentState(s.Start, s.End, s.Received)));
+    private List<SegmentState> States() => Segments.Tidy(_segments.Select(s => new SegmentState(s.Start, s.End, s.Received)));
 
     public ConnectionInfo[] SnapshotConnections()
     {
@@ -841,7 +841,7 @@ public sealed partial class DownloadItem
             var read = Json.TryRead<ResumeState>(MetaPath, s => s.Size > 0 && Segments.AreValid(s.Segments, s.Size));
             if (read.Value is not { } state) return read;
             if (RandomAccess.GetLength(part) != state.Size) return new(ReadState.Missing); // the part was emptied or replaced: no progress is left
-            state.Segments = Segments.WithoutEmpty(state.Segments);
+            state.Segments = Segments.Tidy(state.Segments);
             state.Segments = OnlyWritten(part, state);
             return read;
         }

@@ -268,6 +268,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a file of kept downloads never gets a name that was used before", KeptNamesUsedOnce),
     ("two unfinished downloads never share a part, whatever file their entries come from", NoSharedParts),
     ("the exit waits for a kept file whose downloads were removed, so they don't come back", KeptFilePutAwayAtExit),
+    ("every byte counts once, also when a range is split in the moment it is written", EveryByteCountsOnce),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -8095,12 +8096,16 @@ static async Task EmptyRangesOfOldVersion()
     List<SegmentState> plain = [new(0, 99, 99), new(100, 199, 100), new(200, 299, 0)];
     List<SegmentState> odd = [Empty(0), Empty(0), plain[0], Empty(100), plain[1], plain[2], Empty(200), Empty(300)];
     Check(Segments.AreValid(odd, 300), "ranges without a byte say nothing wrong");
-    Check(Segments.WithoutEmpty(odd).SequenceEqual(plain), "without them: " + string.Join(" ", Segments.WithoutEmpty(odd)));
+    Check(Segments.Tidy(odd).SequenceEqual(plain), "without them: " + string.Join(" ", Segments.Tidy(odd)));
     Check(!Segments.AreValid([Empty(0)], 300) && !Segments.AreValid([Empty(0), Empty(300)], 300), "nothing but empty ranges");
     Check(!Segments.AreValid([new(0, 99, 0), Empty(100), new(150, 299, 0)], 300), "a gap behind an empty range");
     Check(!Segments.AreValid([new(0, 199, 0), Empty(100), new(100, 299, 0)], 300), "an overlap beside an empty range");
-    Check(!Segments.AreValid([new(0, 299, 0), new(100, 98, 0)], 300) && !Segments.AreValid([new(0, 299, 0), new(100, 99, 1)], 300)
+    Check(!Segments.AreValid([new(0, 299, 0), new(100, 98, 0)], 300) && !Segments.AreValid([new(0, 299, 0), new(100, 99, -1)], 300)
         && !Segments.AreValid([new(0, 299, 0), Empty(301)], 300) && !Segments.AreValid([Empty(-1), new(0, 299, 0)], 300), "ranges that no version wrote");
+    // It could also count the last write of a range that had just handed it over.
+    List<SegmentState> twice = [new(0, 99, 100 + 64 * KB), new(100, 99, 64 * KB), new(100, 299, 7)];
+    Check(Segments.AreValid(twice, 300) && Segments.Tidy(twice).SequenceEqual([new(0, 99, 100), new(100, 299, 7)]), "a little more than its length: " + string.Join(" ", Segments.Tidy(twice)));
+    Check(!Segments.AreValid([new(0, 99, 101 + 64 * KB), new(100, 299, 7)], 300), "much more than its length");
     Check(Segments.SamplePlan(odd, 8, 16, _ => 0).SequenceEqual(Segments.SamplePlan(plain, 8, 16, _ => 0)), "the bytes compared with another address");
     Check(Segments.OnlyWritten(odd, [(0, 300)], (_, _) => true).SequenceEqual(odd), "no hole");
 
@@ -8129,6 +8134,7 @@ static async Task FinishedFileInUse()
     await WithTemp(dir => WithPatience(300, async () =>
     {
         var d = New(server.BaseUrl + "/file", dir, 4);
+        d.SetSpeedLimit(512 * KB); // not finished before everything is in place
         var run = d.StartAsync();
         await WaitUntil(() => d.Received > 256 * KB, "some bytes");
         // Another download of the same name, paused: it holds "test file (1).bin".
@@ -8140,7 +8146,11 @@ static async Task FinishedFileInUse()
         Check(!run.IsCompleted && other.FileName == "test file (1).bin", $"the test came too late: {other.FileName}");
         var disk = OnDisk(other);
         File.WriteAllText(d.TargetPath!, "someone else's"); // the name is taken before the end
-        using (Hold(d.TargetPath + ".part", reads: true)) await run; // it can be written, not renamed
+        using (Hold(d.TargetPath + ".part", reads: true)) // it can be written, not renamed
+        {
+            d.SetSpeedLimit(0);
+            await run;
+        }
         Check(d.Status == DownloadStatus.Error && d.Error == "The finished file can't get its name because another program is using it. Nothing was lost: resume to try again.", $"{d.Status}: {d.Error}");
         Check(d.FileName == "test file.bin", $"the file is still test file.bin.part, and the download is called {d.FileName}");
         Check(OnDisk(other) == disk, "the other download's part was touched");
@@ -8159,10 +8169,12 @@ static async Task FinishedFileInUse()
     await WithTemp(async dir =>
     {
         var d = New(server.BaseUrl + "/file", dir, 4);
+        d.SetSpeedLimit(512 * KB);
         var run = d.StartAsync();
         await WaitUntil(() => d.Received > 256 * KB, "some bytes");
         using (Hold(d.TargetPath + ".part", reads: true))
         {
+            d.SetSpeedLimit(0);
             await WaitUntil(() => run.IsCompleted || d.Received == body.Length, "the last byte");
             await Task.WhenAny(run, Task.Delay(500)); // a run that doesn't wait is over at once
             Check(!run.IsCompleted, $"given up at once: {d.Status}, {d.Error}");
@@ -8623,6 +8635,34 @@ static Task KeptFilePutAwayAtExit() => WithData(async dir =>
     Check(DataFiles("downloads").SequenceEqual(["downloads.json"]), "files left: " + string.Join(", ", DataFiles("downloads")));
     Check(await Session(dir, _ => Task.CompletedTask) == "", "a removed download came back");
 });
+
+static async Task EveryByteCountsOnce()
+{
+    // A range is split again and again while its connection writes, so that a split meets every moment of a write.
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = new RangeServer(body);
+    await WithTemp(async dir =>
+    {
+        for (var round = 0; round < 30; round++)
+        {
+            var d = New(server.BaseUrl + "/file", Path.Join(dir, round.ToString(CultureInfo.InvariantCulture)), 1);
+            d.SetSpeedLimit(64 * MB);
+            var run = d.StartAsync();
+            var more = Task.Run(() =>
+            {
+                while (!run.IsCompleted && d.Received == 0) Thread.Yield();
+                for (var count = 2; count <= 32 && !run.IsCompleted; count++)
+                {
+                    d.SetConnections(count); // each of them takes a part of what the others have left
+                    for (var i = 0; i < 200; i++) d.SnapshotConnections(); // keeps the lock busy: the writers have to wait for it
+                }
+            });
+            await Task.WhenAll(run, more);
+            Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
+            Check(d.Received == body.Length, $"round {round}: {d.Received} bytes counted for a file of {body.Length}");
+        }
+    });
+}
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>
 internal sealed class CheckFailed(string message) : Exception(message);

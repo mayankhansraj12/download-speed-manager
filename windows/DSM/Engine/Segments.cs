@@ -192,24 +192,30 @@ public static class Segments
 
     /// <summary>A range without a byte in it: a connection that had received nothing handed over all of it (<see cref="SplitForHelper"/>).
     /// It says nothing about the file. 1.9.1 saved such ranges.</summary>
-    private static bool IsEmpty(SegmentState s) => s.End == s.Start - 1 && s.Received == 0;
+    private static bool IsEmpty(SegmentState s) => s.End == s.Start - 1;
 
-    /// <summary>The ranges that have a length: what is saved and shown.</summary>
-    public static List<SegmentState> WithoutEmpty(IEnumerable<SegmentState> segments) => [.. segments.Where(s => !IsEmpty(s))];
+    /// <summary>1.9.1 could hand over the end of a range just after it was written. The range then says that it received more than its
+    /// length, by at most one write. Those bytes are in the file, and the range after it counts them itself.</summary>
+    private const long OneWrite = 64 * 1024;
+
+    /// <summary>The ranges that have a length, with no more received than that: what is saved, shown and continued.</summary>
+    public static List<SegmentState> Tidy(IEnumerable<SegmentState> segments) =>
+        [.. segments.Where(s => !IsEmpty(s)).Select(s => s.Received > s.End - s.Start + 1 ? s with { Received = s.End - s.Start + 1 } : s)];
 
     public static long ReceivedBytes(IEnumerable<Segment> segments) =>
         segments.Sum(s => Math.Min(s.Received, s.Length));
 
-    /// <summary>Segments loaded from a resume file must tile [0, size) exactly. Empty ranges between them don't matter.</summary>
+    /// <summary>Segments loaded from a resume file must tile [0, size) exactly. Empty ranges between them don't matter,
+    /// and one may have received a little more than its length (<see cref="Tidy"/>).</summary>
     public static bool AreValid(IReadOnlyList<SegmentState>? segments, long size)
     {
         if (segments is null || segments.Count == 0) return false;
         long expected = 0;
         foreach (var s in segments.OrderBy(s => s.Start))
         {
-            if (IsEmpty(s) && s.Start >= 0 && s.Start <= size) continue; // its place in the order is a matter of chance: it starts where the next one does
+            if (IsEmpty(s) && s.Start >= 0 && s.Start <= size && s.Received is >= 0 and <= OneWrite) continue; // its place in the order is a matter of chance: it starts where the next one does
             var length = s.End - s.Start + 1;
-            if (s.Start != expected || s.End < s.Start || s.Received < 0 || s.Received > length) return false;
+            if (s.Start != expected || s.End < s.Start || s.Received < 0 || s.Received > length + OneWrite) return false;
             expected = s.End + 1;
         }
         return expected == size;

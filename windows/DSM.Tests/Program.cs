@@ -264,6 +264,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a list kept in another file stands in only for the list it was made for, and nothing removed comes back", WholeListOutOfDate),
     ("a download added and removed while the list couldn't be read stays removed", RemovedWhileUnread),
     ("a damaged list is left for the next start when the app is closing", DamagedListAtExit),
+    ("while the list can't be read the schedule still stops, limits and wakes; a start waits for the list and happens once", ScheduleWithoutList),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -8415,6 +8416,101 @@ static Task DamagedListAtExit() => WithData(async dir =>
     await next.ReadAgainAsync();
     Check(next.DamagedCopy is not null && DataFiles("downloads-damaged").SequenceEqual([next.DamagedCopy]), "the next start puts it away and can say so");
     await next.ShutdownAsync();
+});
+
+static Task ScheduleWithoutList() => WithData(async dir =>
+{
+    var body = RandomNumberGenerator.GetBytes(8 * MB);
+    using var server = SlowServer(body);
+    static DateTime At(int hour, int minute, int second = 0) => new(2026, 12, 22, hour, minute, second);
+
+    // The app starts at a time with a list in use that has one paused download, and ticks once.
+    async Task Case(DateTime begins, ScheduleSettings schedule, Func<ManualClock, DownloadQueue, Scheduler, List<string>, Func<Task<DownloadItem>>, Task> run)
+    {
+        Json.WriteAtomic(ListFile(), new List<DownloadRecord> { new() { Id = "s1", Url = server.BaseUrl + "/file", Folder = dir, SpeedLimit = 200 * KB, Status = DownloadStatus.Paused } });
+        var clock = new ManualClock(begins);
+        var queue = new DownloadQueue(new AppSettings { DownloadFolder = dir, SortByCategory = false, KeepAwake = false, Schedule = schedule }, clock);
+        var hold = Hold(ListFile());
+        var said = new List<string>();
+        try
+        {
+            queue.Load();
+            using var scheduler = new Scheduler(queue);
+            scheduler.Said += (text, _) => said.Add(text);
+            scheduler.Tick();
+            await run(clock, queue, scheduler, said, async () =>
+            {
+                hold.Dispose();
+                await queue.ReadAgainAsync();
+                Check(!queue.Unread, "the list was read");
+                scheduler.Tick();
+                return queue.Find("s1")!;
+            });
+            await queue.ShutdownAsync();
+        }
+        finally { hold.Dispose(); }
+    }
+
+    // A stop, a limit and the wake timer need no list.
+    await Case(At(6, 59, 50), new() { StartEnabled = true, StartTime = new(1, 0), LastStart = At(1, 0), StopEnabled = true, StopTime = new(7, 0), LastStop = At(7, 0).AddDays(-1), Wake = true,
+        Limits = [new() { From = new(6, 0), To = new(6, 59, 55), BytesPerSecond = 300 * KB }, new() { From = new(6, 59, 55), To = new(8, 0), BytesPerSecond = 400 * KB }] }, async (clock, queue, scheduler, said, read) =>
+    {
+        Check(queue.SpeedLimit == 300 * KB, $"the limit of the hour: {queue.SpeedLimit}");
+        Check(scheduler.WakeAtUtc == At(1, 0).AddDays(1) - Scheduler.WakeLead, $"the PC is woken at {scheduler.WakeAtUtc}");
+        var added = queue.Add(new AddRequest(server.BaseUrl + "/file", FileName: "added.bin"));
+        await WaitUntil(() => added.Received > 0, "bytes of the added download");
+        clock.Set(At(7, 0, 5));
+        scheduler.Tick();
+        Check(queue.SpeedLimit == 400 * KB, $"the limit of the next hour: {queue.SpeedLimit}");
+        await WaitUntil(() => added.Status == DownloadStatus.Paused, "the scheduled stop");
+        Check(said.Contains("Scheduled stop: the downloads are paused."), string.Join("; ", said));
+        var saved = await read();
+        clock.Set(At(7, 0, 6));
+        scheduler.Tick();
+        Check(saved.Status == DownloadStatus.Paused && added.Status == DownloadStatus.Paused && !scheduler.Running, $"after the list was read: {saved.Status}, {added.Status}");
+        Check(said.Count(t => t.StartsWith("Scheduled stop", StringComparison.Ordinal)) == 1, "stopped twice: " + string.Join("; ", said));
+    });
+
+    // A start waits for the list, and happens once.
+    await Case(At(0, 59, 50), new() { StartEnabled = true, StartTime = new(1, 0), StopEnabled = true, StopTime = new(7, 0), LastStop = At(0, 0), LastStart = At(0, 0) }, async (clock, queue, scheduler, said, read) =>
+    {
+        clock.Set(At(1, 0, 5));
+        scheduler.Tick();
+        Check(queue.Settings.Schedule.LastStart == At(0, 0) && said.Count == 0, $"a start without a list was noted as done: {queue.Settings.Schedule.LastStart}, {string.Join("; ", said)}");
+        clock.Set(At(1, 40));
+        var saved = await read();
+        Check(scheduler.Running && saved.Status != DownloadStatus.Paused && queue.Settings.Schedule.LastStart == At(1, 0), $"the start that waited: {saved.Status}, {string.Join("; ", said)}");
+        await WaitUntil(() => saved.Received > 0, "bytes");
+        await saved.PauseAsync();
+        clock.Set(At(1, 41));
+        scheduler.Tick();
+        Check(saved.Status == DownloadStatus.Paused && said.Count == 1, $"started twice: {saved.Status}, {string.Join("; ", said)}");
+    });
+
+    // Its stop has passed too when the list is there: it is over.
+    await Case(At(0, 59, 50), new() { StartEnabled = true, StartTime = new(1, 0), StopEnabled = true, StopTime = new(1, 30), LastStop = At(0, 0), LastStart = At(0, 0) }, async (clock, queue, scheduler, said, read) =>
+    {
+        foreach (var time in new[] { At(1, 0, 5), At(1, 30, 5) })
+        {
+            clock.Set(time);
+            scheduler.Tick();
+        }
+        var saved = await read();
+        Check(saved.Status == DownloadStatus.Paused && !scheduler.Running, $"started after its stop: {saved.Status}");
+        Check(said is [var one] && one.EndsWith("was missed: the download list couldn't be read.", StringComparison.Ordinal), string.Join("; ", said));
+    });
+
+    // A run that a restart of Windows cut short continues when the list is there, unless its stop has passed meanwhile.
+    foreach (var over in new[] { false, true })
+        await Case(At(6, 0), new() { StartEnabled = true, StartTime = new(1, 0), StopEnabled = true, StopTime = new(7, 0), LastStop = At(0, 0), LastStart = At(1, 0), RunOpen = true }, async (clock, queue, scheduler, said, read) =>
+        {
+            Check(queue.Settings.Schedule.RunOpen && !scheduler.Running, "the run was ended before its downloads were known");
+            clock.Set(over ? At(7, 0, 5) : At(6, 1));
+            scheduler.Tick();
+            Check(queue.Settings.Schedule.RunOpen, "the run was ended before its downloads were known");
+            var saved = await read();
+            Check(scheduler.Running == !over && queue.Settings.Schedule.RunOpen == !over && saved.Status == DownloadStatus.Paused == over, $"stop passed: {over}; {saved.Status}, {string.Join("; ", said)}");
+        });
 });
 
 /// <summary>A check in a test that did not hold: its message says what was found instead.</summary>

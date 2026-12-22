@@ -99,6 +99,7 @@ internal sealed partial class MainForm : Form
         queue.ItemRemoved += OnQueueChanged;
         queue.ItemChanged += OnQueueChanged;
         queue.ItemDetailsChanged += OnQueueChanged;
+        queue.ListRead += MarkDirty;
         _refresh.Tick += (_, _) => RefreshView();
         _refresh.Start();
     }
@@ -129,6 +130,7 @@ internal sealed partial class MainForm : Form
             _shell.Queue.ItemRemoved -= OnQueueChanged;
             _shell.Queue.ItemChanged -= OnQueueChanged;
             _shell.Queue.ItemDetailsChanged -= OnQueueChanged;
+            _shell.Queue.ListRead -= MarkDirty;
             _refresh.Dispose();
             _searchSettled.Dispose();
         }
@@ -510,6 +512,7 @@ internal sealed partial class MainForm : Form
         var (glyph, title, hint) =
             query.Length > 0 ? (Glyphs.Search, $"No downloads match \"{query}\"",
                 _filter == "All" ? "Try another part of the file name." : "Try another part of the file name, or choose All downloads.")
+            : total == 0 && _shell.Queue.Unread ? (Glyphs.Clock, Shell.ListUnread, Shell.ListUnreadHint(_shell.Queue))
             : total == 0 ? (Glyphs.Download, "No downloads yet", "Click Add URL or press Ctrl+N to download a file.\nYou can also drop a link here.")
             : _filter switch
             {

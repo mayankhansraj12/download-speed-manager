@@ -244,6 +244,16 @@ var tests = new (string Name, Func<Task> Run)[]
     ("a new download doesn't take a name whose old progress file can't be removed", OrphanSidecar),
     ("a new address is refused while the progress can't be read, and says when it is damaged", RebindWithLockedProgress),
     ("a pause saves the progress although the file is in use for a moment", PauseSavesThroughALock),
+    ("files are told apart: missing, readable, damaged, or in use", FileStates),
+    ("a download list in use at start-up is never written over; what is added is kept and joins it later", ListLockedAtStart),
+    ("a download list that can be read again appears in the window, with what was added", ListReadLater),
+    ("a damaged download list is kept under another name, and the app says so", ListDamaged),
+    ("a list that couldn't be saved is saved again by itself, and when the app exits", ListSaveRetried),
+    ("downloads an update interrupted continue once the list can be read", ResumeAfterUpdateWaits),
+    ("settings in use at start-up are waited for, then left alone", SettingsLockedAtStart),
+    ("settings that can be read again replace the defaults everywhere", SettingsReadLater),
+    ("damaged settings are kept under another name, and the app says so", SettingsDamaged),
+    ("the list, settings and progress that 1.9.1 wrote still load and resume", FilesOfOldVersion),
     // Run only when asked for by name: dotnet run --project windows/DSM.Tests -c Release -- STRESS
     ("STRESS-drops: twelve drops of three kinds in one download", StressDrops),
     ("STRESS-stops: pauses and cancels right after a drop", StressStops),
@@ -4282,7 +4292,11 @@ static async Task WithTemp(Func<string, Task> run)
 /// Run with the app's shell on a thread that may own windows (single-threaded apartment), on a private data folder,
 /// without a notification-area icon or a clipboard listener. The thread pumps messages until <paramref name="run"/> ends.
 /// </summary>
-static Task OnUi(Func<Shell, DownloadQueue, string, Task> run, params DownloadRecord[] seed) => WithTemp(dir =>
+static Task OnUi(Func<Shell, DownloadQueue, string, Task> run, params DownloadRecord[] seed) => OnUiFrom(null, run, seed);
+
+/// <summary>The same with a start-up of its own: <paramref name="start"/> runs once the data folder and the list are there,
+/// just before the list is loaded, and may return the settings to use.</summary>
+static Task OnUiFrom(Func<string, AppSettings?>? start, Func<Shell, DownloadQueue, string, Task> run, params DownloadRecord[] seed) => WithTemp(dir =>
 {
     var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var thread = new Thread(() =>
@@ -4295,7 +4309,7 @@ static Task OnUi(Func<Shell, DownloadQueue, string, Task> run, params DownloadRe
             Json.WriteAtomic(Path.Join(AppPaths.DataDir, "downloads.json"), seed.ToList());
             Shell.Headless = true;
             Theme.Use(false);
-            var settings = new AppSettings
+            var settings = start?.Invoke(dir) ?? new AppSettings
             {
                 DownloadFolder = dir, SortByCategory = false, DefaultConnections = 2, ShowCompletionDialog = false, ShowProgressWindow = false,
                 MonitorClipboard = false, CheckForUpdates = false, BrowserIntegration = false, KeepAwake = false, MarkDownloads = false,
@@ -7653,6 +7667,363 @@ static async Task PauseSavesThroughALock()
         await run;
         var saved = JsonDocument.Parse(File.ReadAllText(sidecar)).RootElement.GetProperty("segments").EnumerateArray().Sum(s => s.GetProperty("received").GetInt64());
         Check(saved == d.Received, $"{d.Received} bytes are on disk, and the progress file says {saved}");
+    });
+}
+
+static async Task FileStates()
+{
+    await WithTemp(async dir =>
+    {
+        var file = Path.Join(dir, "some.json");
+        Check(Json.TryRead<List<string>>(file).State == ReadState.Missing, "no such file");
+        Check(Json.TryRead<List<string>>(Path.Join(dir, "none", "some.json")).State == ReadState.Missing, "no such folder");
+        Check(Json.TryRead<List<string>>(dir).State == ReadState.Unreadable, "a folder can't be read as a file, and isn't missing");
+        File.WriteAllText(file, "[\"a\"]");
+        Check(Json.TryRead<List<string>>(file) is { State: ReadState.Read, Value: ["a"] }, "a file like the app's own");
+        using (Hold(file, reads: true)) Check(Json.TryRead<List<string>>(file).State == ReadState.Read, "an ordinary reader gets in nobody's way");
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite)) Check(Json.TryRead<List<string>>(file).State == ReadState.Read, "nor does a writer that shares");
+        foreach (var bad in new[] { "", "null", "[\"a\"", "{}", "\0\0\0\0" })
+        {
+            File.WriteAllText(file, bad);
+            Check(Json.TryRead<List<string>>(file) is { State: ReadState.Damaged, Error: not null }, $"'{bad}' is not what the app writes");
+        }
+        await WithPatience(300, async () =>
+        {
+            using var held = Hold(file);
+            var read = await Json.ReadAsync<List<string>>(file);
+            Check(read.State == ReadState.Unreadable && Json.InUse(read.Error), $"in use: {read.State}, {read.Error}");
+            Check(Json.Why(read.Error, "some.json") == "Another program is using some.json.", Json.Why(read.Error, "some.json"));
+        });
+        // Another program writes the file: what is half written is never called damaged.
+        var looks = 0;
+        var written = await Json.PatientlyAsync(() => new ReadResult<List<string>>(++looks < 5 ? ReadState.Damaged : ReadState.Read) { Text = new string('x', looks) });
+        Check(written.State == ReadState.Read && looks == 5, $"a file being written: {written.State} after {looks} looks");
+        looks = 0;
+        var broken = await Json.PatientlyAsync(() => new ReadResult<List<string>>(ReadState.Damaged) { Text = ++looks == 1 ? "x" : "y" });
+        Check(broken.State == ReadState.Damaged && looks == 4, $"three equal answers: {broken.State} after {looks} looks");
+    });
+}
+
+/// <summary>Run with a data folder of its own, as an app that was just started finds it.</summary>
+static Task WithData(Func<string, Task> run) => WithTemp(async dir =>
+{
+    var before = AppPaths.DataDir;
+    AppPaths.DataDir = Path.Join(dir, "data");
+    Directory.CreateDirectory(AppPaths.DataDir);
+    try { await run(dir); }
+    finally { AppPaths.DataDir = before; }
+});
+
+static string ListFile() => Path.Join(AppPaths.DataDir, "downloads.json");
+
+static string[] DataFiles(string start) => [.. Names(AppPaths.DataDir).Where(n => n.StartsWith(start, StringComparison.Ordinal) && n.EndsWith(".json", StringComparison.Ordinal))];
+
+static DownloadQueue NewQueue(string dir) => new(new AppSettings { DownloadFolder = dir, SortByCategory = false, KeepAwake = false });
+
+static Task ListLockedAtStart() => WithData(async dir =>
+{
+    Json.WriteAtomic(ListFile(), SampleList(dir).ToList());
+    var saved = File.ReadAllText(ListFile());
+    for (var session = 1; session <= 2; session++) // twice in a row: the first one's downloads are not lost to the second
+    {
+        var hold = Hold(ListFile());
+        try
+        {
+            var queue = NewQueue(dir);
+            queue.Load();
+            if (session == 1) hold.Dispose(); // free again by the time the app saves: it still hasn't read the list
+            var added = queue.Add(new AddRequest($"http://127.0.0.1:9/added{session}.bin", StartNow: false, StartAt: DateTime.Now.AddMinutes(-1)));
+            // The schedule waits for the list: a run that Windows cut short is not taken for one that is over.
+            (queue.Settings.Schedule.RunOpen, queue.Settings.Schedule.LastStart) = (true, DateTime.Now);
+            using (var scheduler = new Scheduler(queue)) scheduler.Tick();
+            Check(queue.Settings.Schedule.RunOpen, "the scheduled run was ended before its downloads were known");
+            Check(added.StartAt is null, "what was added meanwhile keeps its own start time");
+            await queue.ShutdownAsync();
+        }
+        finally { hold.Dispose(); }
+        Check(File.ReadAllText(ListFile()) == saved, $"session {session}: the list was written over by a session that never read it");
+    }
+    var again = NewQueue(dir);
+    again.Load();
+    Check(again.Items.Count == 6, $"{again.Items.Count} downloads instead of 4 and the 2 that were added");
+    Check(again.Items.Take(4).Select(i => i.Id).SequenceEqual(["a1", "a2", "a3", "a4"]), "the saved downloads come first");
+    await again.ShutdownAsync();
+    Check(DataFiles("downloads").SequenceEqual(["downloads.json"]), "files left: " + string.Join(", ", DataFiles("downloads")));
+    var last = NewQueue(dir);
+    last.Load();
+    Check(last.Items.Select(i => i.Id).SequenceEqual(again.Items.Select(i => i.Id)), "the added downloads are in the list for good");
+});
+
+static async Task ListReadLater()
+{
+    FileStream? hold = null;
+    var told = new List<(string Title, string Text)>();
+    Shell.Noticed = (title, text) => told.Add((title, text));
+    try
+    {
+        await WithPatience(300, () => OnUiFrom(_ =>
+        {
+            hold = Hold(ListFile());
+            return null;
+        }, async (shell, queue, _) =>
+        {
+            Check(queue.Items.Count == 0, "the list is in use");
+            var list = Only<ListView>(shell.MainWindow);
+            await WaitUntil(() => told.Count > 0, "the notice");
+            Check(told[0] is ("Your download list can't be read right now", "Another program is using downloads.json. The list appears as soon as it can be read, and what you add meanwhile is kept."), $"{told[0]}");
+            await WaitUntil(() => list.AccessibleDescription == $"{told[0].Title}. {told[0].Text}", "the empty list to say why");
+            var added = queue.Add(new AddRequest("http://127.0.0.1:9/added.bin", StartNow: false));
+            await WaitUntil(() => list.Items.Count == 1, "the added download in the window");
+            await WaitUntil(() => DataFiles("downloads-unsaved").Length == 1, "the added download on disk");
+            hold!.Dispose();
+            await WaitUntil(() => list.Items.Count == 5, "the list in the window");
+            Check(!queue.Unread, "the list was read");
+            Check(queue.Items.Select(i => i.Id).SequenceEqual(["a1", "a2", "a3", "a4", added.Id]), "the saved downloads come first: " + string.Join(" ", queue.Items.Select(i => i.Id)));
+            Check(DataFiles("downloads").SequenceEqual(["downloads.json"]), "files left: " + string.Join(", ", DataFiles("downloads")));
+            Check(Json.Read<List<DownloadRecord>>(ListFile())!.Count == 5, "the whole list is saved");
+            Check(told.Count == 1, "said more than once: " + string.Join("; ", told));
+        }, SampleList()));
+    }
+    finally
+    {
+        Shell.Noticed = null;
+        hold?.Dispose();
+    }
+}
+
+static async Task ListDamaged()
+{
+    const string Broken = "[ { \"id\": \"a1\", \"url\": \"http://exa";
+    var told = new List<(string Title, string Text)>();
+    Shell.Noticed = (title, text) => told.Add((title, text));
+    try
+    {
+        await OnUiFrom(_ =>
+        {
+            File.WriteAllText(ListFile(), Broken);
+            return null;
+        }, async (shell, queue, _) =>
+        {
+            queue.Add(new AddRequest("http://127.0.0.1:9/added.bin", StartNow: false));
+            await WaitUntil(() => told.Count > 0, "the notice");
+            var kept = DataFiles("downloads-damaged");
+            Check(kept.Length == 1 && File.ReadAllText(Path.Join(AppPaths.DataDir, kept[0])) == Broken, "the damaged list was not kept as it was");
+            Check(told.SequenceEqual([("Your download list was damaged", $"It was kept as {kept[0]} in the app's data folder. The list starts empty.")]), string.Join("; ", told));
+            Check(queue.Items.Count == 1 && !queue.Unread, "the session goes on with what was added");
+            Check(Json.Read<List<DownloadRecord>>(ListFile())!.Count == 1 && DataFiles("downloads").Length == 2, "files: " + string.Join(", ", DataFiles("downloads")));
+        });
+    }
+    finally { Shell.Noticed = null; }
+}
+
+static Task ListSaveRetried() => WithData(async dir =>
+{
+    bool Saved(int count) => Json.TryRead<List<DownloadRecord>>(ListFile()).Value?.Count == count;
+    Json.WriteAtomic(ListFile(), new List<DownloadRecord>());
+    var queue = NewQueue(dir);
+    queue.Load();
+    using (Hold(ListFile(), reads: true)) // it can be read, not replaced
+    {
+        queue.Add(new AddRequest("http://127.0.0.1:9/one.bin", StartNow: false));
+        await WaitUntil(() => File.Exists(ListFile() + ".tmp"), "the save that finds the list in use");
+    }
+    await WaitUntil(() => Saved(1), "the next try", 6);
+
+    Task exit;
+    File.Delete(ListFile() + ".tmp");
+    using (Hold(ListFile(), reads: true))
+    {
+        queue.Add(new AddRequest("http://127.0.0.1:9/two.bin", StartNow: false));
+        exit = queue.ShutdownAsync();
+        await WaitUntil(() => File.Exists(ListFile() + ".tmp"), "the last save that finds the list in use");
+    }
+    await exit;
+    Check(Saved(2), "the last download was lost at exit");
+});
+
+static async Task ResumeAfterUpdateWaits()
+{
+    var body = RandomNumberGenerator.GetBytes(MB);
+    using var server = new RangeServer(body);
+    FileStream? hold = null;
+    string Resume() => Path.Join(AppPaths.DataDir, "resume-after-update.json");
+    try
+    {
+        await WithPatience(300, () => OnUiFrom(dir =>
+        {
+            Json.WriteAtomic(ListFile(), new List<DownloadRecord> { new() { Id = "u1", Url = server.BaseUrl + "/file", Folder = dir, Status = DownloadStatus.Paused } });
+            Json.WriteAtomic(Resume(), new List<string> { "u1" });
+            hold = Hold(ListFile());
+            return null;
+        }, async (shell, queue, _) =>
+        {
+            shell.ResumeAfterUpdate();
+            Check(File.Exists(Resume()), "forgotten while the list couldn't be read");
+            hold!.Dispose();
+            await WaitUntil(() => queue.Find("u1") is not null, "the list");
+            await WaitUntil(() => queue.Find("u1")!.Status == DownloadStatus.Completed, "the download that the update interrupted");
+            Check(!File.Exists(Resume()), "used once");
+        }));
+    }
+    finally { hold?.Dispose(); }
+}
+
+/// <summary>Settings unlike the defaults in every kind of value.</summary>
+static AppSettings OddSettings(string dir) => new()
+{
+    DownloadFolder = dir, SortByCategory = false, DefaultConnections = 5, MaxConcurrent = 7, GlobalSpeedLimit = 12345 * KB, PreferIPv4 = false,
+    OtherNetworks = ["x"], MarkDownloads = false, FindChecksums = false, MonitorClipboard = false, ShowProgressWindow = false,
+    ShowCompletionDialog = false, CloseToTray = false, KeepAwake = false, BrowserIntegration = false, Theme = "Light", CheckForUpdates = false,
+    AutoInstallUpdates = true, UpdateCheckHours = 24, LastUpdateCheck = new DateTime(2026, 12, 1, 10, 0, 0), DpiMode = "PerMonitorV2",
+    Schedule = new() { StartEnabled = true, StartTime = new(3, 15), LateStartMinutes = 5, LastStart = DateTime.Now, Wake = false },
+};
+
+static string SettingsFile() => Path.Join(AppPaths.DataDir, "settings.json");
+
+static Task SettingsLockedAtStart() => WithData(async dir =>
+{
+    OddSettings(dir).Save();
+    var saved = File.ReadAllText(SettingsFile());
+    // In use for a moment: waited for.
+    Task<AppSettings> load;
+    using (Hold(SettingsFile()))
+    {
+        load = Task.Run(AppSettings.Load);
+        await Task.WhenAny(load, Task.Delay(300)); // a start that doesn't wait is over at once
+        Check(!load.IsCompleted, "the settings were given up on at once");
+    }
+    var settings = await load;
+    Check(settings is { MaxConcurrent: 7, Unread: false } && JsonSerializer.Serialize(settings, Json.Options) == saved, "the settings after a short wait");
+
+    // In use for longer: the defaults, which are never saved over the file.
+    await WithPatience(300, async () =>
+    {
+        using (Hold(SettingsFile()))
+        {
+            settings = AppSettings.Load();
+            Check(settings is { Unread: true, MaxConcurrent: 3 }, "the defaults while the file is in use");
+            Check(!await settings.ReadAgainAsync(() => false) && settings.Unread, "still in use");
+        }
+        settings.MaxConcurrent = 1; // changed meanwhile, and refused
+        var refused = "";
+        try { settings.Save(); }
+        catch (IOException ex) { refused = ex.Message; }
+        Check(refused == "Another program is using settings.json. Changes to Options aren't saved until it can be read.", $"refused with '{refused}'");
+        Check(File.ReadAllText(SettingsFile()) == saved, "the settings were written over");
+        Check(!await settings.ReadAgainAsync(() => true) && settings is { Unread: true, MaxConcurrent: 1 }, "nothing changes under an open Options window");
+        var schedule = settings.Schedule;
+        Check(await settings.ReadAgainAsync(() => false) && !settings.Unread, "read as soon as it can be");
+        Check(JsonSerializer.Serialize(settings, Json.Options) == saved, "every setting is the file's:\n" + JsonSerializer.Serialize(settings, Json.Options));
+        Check(!ReferenceEquals(settings.Schedule, schedule), "the schedule is the file's");
+        settings.Save();
+        Check(File.ReadAllText(SettingsFile()) == saved, "saved again as they were");
+    });
+});
+
+static async Task SettingsReadLater()
+{
+    FileStream? hold = null;
+    var told = new List<(string Title, string Text)>();
+    Shell.Noticed = (title, text) => told.Add((title, text));
+    try
+    {
+        await WithPatience(300, () => OnUiFrom(dir =>
+        {
+            OddSettings(dir).Save();
+            hold = Hold(SettingsFile());
+            return AppSettings.Load();
+        }, async (shell, queue, _) =>
+        {
+            Check(shell.Settings.MaxConcurrent == 3, "the settings are in use");
+            await WaitUntil(() => told.Count > 0, "the notice");
+            Check(told[0] is ("Your settings can't be read right now", "Another program is using settings.json. The app uses its default settings until it can be read. Changes to Options aren't saved until then."), $"{told[0]}");
+            shell.Scheduler.Tick();
+            Check(queue.SpeedLimit == 0 && shell.Scheduler.Status() == "", "the defaults meanwhile");
+            hold!.Dispose();
+            await WaitUntil(() => !shell.Settings.Unread, "the settings");
+            Check(queue.SpeedLimit == 12345 * KB && queue.Settings.MaxConcurrent == 7, $"the limit in force is {queue.SpeedLimit}");
+            await WaitUntil(() => shell.Scheduler.Status().StartsWith("Next start", StringComparison.Ordinal), "the schedule");
+            Check(new OptionsForm(shell, OptionsTab.Scheduler) is { } options && AllControls(options).OfType<TimeBox>().First().Value == new TimeOnly(3, 15), "Options shows the file's schedule");
+            Check(Json.Read<AppSettings>(SettingsFile()) is { MaxConcurrent: 7, Schedule.StartEnabled: true }, "the file kept its values");
+            Check(told.Count == 1, "said more than once: " + string.Join("; ", told));
+        }));
+    }
+    finally
+    {
+        Shell.Noticed = null;
+        hold?.Dispose();
+        Http.PreferIPv4 = true; // the odd settings were in force for a moment
+        (NetLinks.Chosen, MarkOfTheWeb.Enabled, ChecksumFiles.Enabled) = ([], false, false);
+    }
+}
+
+static async Task SettingsDamaged()
+{
+    const string Broken = "{ \"maxConcurrent\": 7, ";
+    var told = new List<(string Title, string Text)>();
+    Shell.Noticed = (title, text) => told.Add((title, text));
+    try
+    {
+        await OnUiFrom(dir =>
+        {
+            File.WriteAllText(SettingsFile(), Broken);
+            var settings = AppSettings.Load();
+            (settings.DownloadFolder, settings.CheckForUpdates, settings.MarkDownloads) = (dir, false, false);
+            return settings;
+        }, async (shell, _, _) =>
+        {
+            Check(!shell.Settings.Unread && shell.Settings.MaxConcurrent == 3, "the defaults, which may be saved");
+            var kept = DataFiles("settings-damaged");
+            Check(kept.Length == 1 && File.ReadAllText(Path.Join(AppPaths.DataDir, kept[0])) == Broken, "the damaged settings were not kept as they were");
+            await WaitUntil(() => told.Count > 0, "the notice");
+            Check(told.SequenceEqual([("Your settings were damaged", $"They were kept as {kept[0]} in the app's data folder. The app uses its default settings.")]), string.Join("; ", told));
+            shell.Settings.Save();
+            Check(Json.Read<AppSettings>(SettingsFile()) is { MaxConcurrent: 3 }, "new settings are saved");
+        });
+    }
+    finally { Shell.Noticed = null; }
+}
+
+static async Task FilesOfOldVersion()
+{
+    var body = RandomNumberGenerator.GetBytes(4 * MB);
+    using var server = new RangeServer(body);
+    await WithData(async dir =>
+    {
+        var folder = JsonSerializer.Serialize(dir);
+        // Written out as 1.9.1 saves them, so that a change of the format shows here.
+        File.WriteAllText(SettingsFile(), $$"""
+            { "downloadFolder": {{folder}}, "sortByCategory": false, "defaultConnections": 6, "maxConcurrent": 2, "globalSpeedLimit": 0,
+              "preferIPv4": true, "useOtherNetworks": false, "otherNetworks": [], "useMeteredNetworks": false, "markDownloads": false, "findChecksums": false,
+              "monitorClipboard": false, "launchOnStartup": false, "showProgressWindow": false, "showCompletionDialog": false, "closeToTray": true,
+              "keepAwake": false, "browserIntegration": false, "theme": "Light", "checkForUpdates": false, "autoInstallUpdates": false, "updateCheckHours": 6,
+              "lastUpdateCheck": "2026-12-20T10:00:00.1234567+05:30",
+              "schedule": { "startEnabled": false, "startTime": "01:00:00", "stopEnabled": false, "stopTime": "07:00:00", "days": "All", "onceOn": null, "whenDone": "Nothing",
+                "wake": false, "limits": [], "lateStartMinutes": 60, "lastStart": null, "lastStop": null, "runOpen": false }, "dpiMode": "SystemAware" }
+            """);
+        File.WriteAllText(ListFile(), $$"""
+            [ { "id": "f1", "url": "{{server.BaseUrl}}/file", "fileName": "old.bin", "suggestedName": null, "folder": {{folder}}, "category": "Other", "status": "Paused",
+                "size": {{body.Length}}, "received": {{3 * MB}}, "connections": 2, "speedLimit": 0, "resumable": true, "error": null, "createdAt": "2026-12-20T10:00:00+05:30",
+                "completedAt": null, "lastTryAt": null, "headers": {}, "firstAddress": null, "refreshedAt": null, "linkExpired": false, "startAt": null, "checksum": null,
+                "checksumFrom": null, "checksumWhere": null, "hashes": null, "verify": null, "verifyNote": null, "checkedSize": null, "checkedWrite": null, "oneNetwork": false, "secrets": null } ]
+            """);
+        var part = body.ToArray();
+        Array.Clear(part, 3 * MB, MB);
+        File.WriteAllBytes(Path.Join(dir, "old.bin.part"), part);
+        File.WriteAllText(Path.Join(dir, "old.bin.part.dsm"), $$"""
+            { "version": 1, "url": "{{server.BaseUrl}}/file", "size": {{body.Length}}, "eTag": "\u0022v1\u0022", "lastModified": null,
+              "segments": [ { "start": 0, "end": {{2 * MB - 1}}, "received": {{2 * MB}} }, { "start": {{2 * MB}}, "end": {{4 * MB - 1}}, "received": {{MB}} } ] }
+            """);
+        var settings = AppSettings.Load();
+        Check(settings is { DefaultConnections: 6, MaxConcurrent: 2, Theme: "Light", LastUpdateCheck: not null, Unread: false }, "the settings");
+        var queue = new DownloadQueue(settings);
+        queue.Load();
+        var d = queue.Items.Single();
+        Check(d is { Id: "f1", Status: DownloadStatus.Paused, Received: 3 * MB }, "the list");
+        await d.StartAsync();
+        Check(d.Status == DownloadStatus.Completed && Same(body, d.TargetPath!), $"{d.Status}: {d.Error}");
+        Check(server.BytesServed < MB + 512 * KB, $"{server.BytesServed} bytes were downloaded for the missing 1 MB");
+        await queue.ShutdownAsync();
     });
 }
 

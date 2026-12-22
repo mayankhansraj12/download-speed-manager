@@ -53,6 +53,23 @@ public sealed class DownloadQueue
     public event Action<DownloadItem>? ItemProgress;
     public event Action<DownloadItem>? ItemCompleted;
 
+    /// <summary>The saved list is there, but it hasn't been read: another program holds it, or Windows refuses. Until
+    /// <see cref="ReadAgainAsync"/> manages it, nothing is written over it, and what is added is kept in a file of its own.</summary>
+    public bool Unread { get; private set; } // changed under _flushGate, so that no save falls between "read" and "merged"
+
+    /// <summary>Why, as a sentence. Only meaningful while <see cref="Unread"/>.</summary>
+    public string UnreadWhy { get; private set; } = "";
+
+    /// <summary>The name the saved list was put away under, when it was damaged.</summary>
+    public string? DamagedCopy { get; private set; }
+
+    /// <summary>The saved list was read, or put away, after the app had started. Raised on the thread that called <see cref="ReadAgainAsync"/>.</summary>
+    public event Action? ListRead;
+
+    private bool _readingAgain;
+    private string? _unsaved;                       // guarded by _flushGate: where this session keeps what was added while the list is unread
+    private readonly List<string> _merged = [];     // guarded by _flushGate: such files whose downloads are in the list, to delete once that is saved
+
     private static string ListPath => Path.Join(AppPaths.DataDir, "downloads.json");
 
     public IReadOnlyList<DownloadItem> Items
@@ -65,18 +82,94 @@ public sealed class DownloadQueue
         lock (_gate) return _items.FirstOrDefault(i => i.Id == id);
     }
 
+    /// <summary>Read the saved list: one try, because this runs on the UI thread. A list that can't be read, or that looks
+    /// damaged, leaves the queue <see cref="Unread"/>, and <see cref="ReadAgainAsync"/> looks at it with patience.</summary>
     public void Load()
     {
-        var records = Json.Read<List<DownloadRecord>>(ListPath) ?? [];
-        var plain = records.Any(r => r.Headers?.Keys.Any(Secrets.IsSecret) == true);
-        foreach (var record in records)
+        var read = Json.TryRead<List<DownloadRecord>>(ListPath);
+        if (read.State is ReadState.Unreadable or ReadState.Damaged)
         {
-            // Interrupted downloads come back paused; their .part.dsm file knows where to resume.
-            if (record.Status is not (DownloadStatus.Completed or DownloadStatus.Error or DownloadStatus.Cancelled))
-                record.Status = DownloadStatus.Paused;
-            Track(new DownloadItem(record, _global, Settings.FolderFor));
+            UnreadWhy = read.State == ReadState.Unreadable ? Json.Why(read.Error, "downloads.json") : "The app is looking at downloads.json again.";
+            Unread = true;
+            return;
         }
-        if (plain) Flush(); // a list from before 1.3.0: write it back without readable cookies now, not at the next change
+        Merge(read.Value ?? [], KeptApart());
+    }
+
+    /// <summary>Look at a list that couldn't be read once more, and take it in when it can be. The reading happens on a pool
+    /// thread, the rest on the caller's (the app: the UI thread). False when there was nothing to do, or another call is at it.</summary>
+    public async Task<bool> ReadAgainAsync()
+    {
+        if (!Unread || _readingAgain) return false;
+        _readingAgain = true;
+        try
+        {
+            var (read, copy, apart) = await Task.Run(async () =>
+            {
+                var answer = await Json.ReadAsync<List<DownloadRecord>>(ListPath);
+                var aside = answer.State == ReadState.Damaged ? Json.SetAside(ListPath, Now) : null;
+                return (answer, aside, KeptApart());
+            });
+            lock (_gate)
+            {
+                if (_closing) return true; // the last save is under way: what this session has goes to its own file
+            }
+            if (read.State == ReadState.Unreadable || (read.State == ReadState.Damaged && copy is null))
+            {
+                UnreadWhy = read.State == ReadState.Unreadable ? Json.Why(read.Error, "downloads.json") : "downloads.json is damaged and can't be moved out of the way.";
+                return true;
+            }
+            DamagedCopy = copy;
+            Merge(read.Value ?? [], apart);
+            ListRead?.Invoke();
+            return true;
+        }
+        finally
+        {
+            _readingAgain = false;
+        }
+    }
+
+    /// <summary>The downloads of sessions that couldn't read the list, by file.</summary>
+    private List<(string Path, List<DownloadRecord> Records)> KeptApart()
+    {
+        var found = new List<(string, List<DownloadRecord>)>();
+        string[] files;
+        try { files = Directory.GetFiles(AppPaths.DataDir, "downloads-unsaved-*.json"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return found; } // no data folder yet
+        foreach (var path in files.Order(StringComparer.Ordinal))
+        {
+            var read = Json.TryRead<List<DownloadRecord>>(path);
+            if (read.Value is { } records) found.Add((path, records));
+            else if (read.State != ReadState.Missing) ErrorLog.Write(read.Error, "Reading " + Path.GetFileName(path)); // it stays: the next start tries again
+        }
+        return found;
+    }
+
+    /// <summary>Put the saved downloads in front of what this session has, and go back to saving in the list itself.</summary>
+    private void Merge(List<DownloadRecord> list, List<(string Path, List<DownloadRecord> Records)> apart)
+    {
+        var plain = list.Any(r => r?.Headers?.Keys.Any(Secrets.IsSecret) == true);
+        lock (_flushGate) // no save falls in between
+        {
+            var ids = Items.Select(i => i.Id).ToHashSet();
+            var loaded = new List<DownloadItem>();
+            foreach (var record in list.Concat(apart.SelectMany(f => f.Records)))
+            {
+                if (record is null || (!string.IsNullOrEmpty(record.Id) && !ids.Add(record.Id))) continue; // in this session already
+                // Interrupted downloads come back paused; their .part.dsm file knows where to resume.
+                if (record.Status is not (DownloadStatus.Completed or DownloadStatus.Error or DownloadStatus.Cancelled))
+                    record.Status = DownloadStatus.Paused;
+                loaded.Add(new DownloadItem(record, _global, Settings.FolderFor));
+            }
+            for (var i = 0; i < loaded.Count; i++) Track(loaded[i], at: i);
+            _merged.AddRange(apart.Select(f => f.Path));
+            if (_unsaved is { } own && !_merged.Contains(own)) _merged.Add(own);
+            _unsaved = null;
+            Unread = false;
+        }
+        // Now, not at the next change: a list from before 1.3.0 has readable cookies in it, and downloads kept apart belong in the list.
+        if (plain || _merged.Count > 0 || DamagedCopy is not null) Flush();
     }
 
     public DownloadItem Add(AddRequest request)
@@ -293,27 +386,54 @@ public sealed class DownloadQueue
         SpinWait.SpinUntil(() => { lock (_gate) return !_pumping; }); // a Pump already running finishes its starts first
         await Task.WhenAll(Items.Where(i => i.IsRunning).Select(i => i.PauseAsync()));
         _saveTimer.Change(Timeout.Infinite, Timeout.Infinite);
-        Flush();
+        // The last save. Another program may hold the list for a moment: try for a while before giving up.
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (!Flush() && clock.Elapsed < Json.Patience) await Task.Delay(Json.Step);
         KeepAwake.Set(false);
     }
 
-    public void Flush()
+    /// <summary>Save the list now. False when it couldn't be saved: it is tried again after two seconds.</summary>
+    public bool Flush()
     {
         try
         {
-            lock (_flushGate) Json.WriteAtomic(ListPath, Items.Select(i => i.ToRecord()).ToList());
+            lock (_flushGate)
+            {
+                var records = Items.Select(i => i.ToRecord()).ToList();
+                if (Unread)
+                {
+                    KeepApart(records);
+                    return true;
+                }
+                Json.WriteAtomic(ListPath, records);
+                foreach (var path in _merged) TryDelete(path); // their downloads are in the list now
+                _merged.Clear();
+            }
+            return true;
         }
         catch (Exception ex)
         {
-            ErrorLog.Write(ex, "Saving the download list"); // retried on the next change
+            ErrorLog.Write(ex, "Saving the download list");
+            lock (_gate)
+            {
+                if (!_closing) _saveTimer.Change(2000, Timeout.Infinite);
+            }
+            return false;
         }
+    }
+
+    /// <summary>The list has never been read, so it isn't written: what this session has goes to a file of its own. The caller holds _flushGate.</summary>
+    private void KeepApart(List<DownloadRecord> records)
+    {
+        if (records.Count > 0) Json.WriteAtomic(_unsaved ??= Json.Free(ListPath, "unsaved", Now), records);
+        else if (_unsaved is { } empty) TryDelete(empty); // what was added is removed again
     }
 
     private void ScheduleSave() => _saveTimer.Change(500, Timeout.Infinite);
 
-    private void Track(DownloadItem item)
+    private void Track(DownloadItem item, int? at = null)
     {
-        lock (_gate) _items.Add(item);
+        lock (_gate) _items.Insert(at ?? _items.Count, item);
         item.StatusChanged += OnStatusChanged;
         item.DetailsChanged += i =>
         {

@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Dsm.Engine;
 using Dsm.Platform;
 
@@ -40,14 +41,81 @@ public sealed class AppSettings
     public string DpiMode { get; set; } = "SystemAware";
 
     /// <summary>The mode to start in, from <see cref="DpiMode"/>.</summary>
-    [System.Text.Json.Serialization.JsonIgnore]
+    [JsonIgnore]
     public HighDpiMode StartDpiMode => string.Equals(DpiMode, "PerMonitorV2", StringComparison.OrdinalIgnoreCase) ? HighDpiMode.PerMonitorV2 : HighDpiMode.SystemAware;
 
     private static string FilePath => Path.Join(AppPaths.DataDir, "settings.json");
 
-    public static AppSettings Load() => Json.Read<AppSettings>(FilePath) ?? new AppSettings();
+    /// <summary>The saved settings are there, but they haven't been read: these are the defaults, and they are not saved.</summary>
+    [JsonIgnore]
+    public bool Unread { get; private set; }
 
-    public void Save() => Json.WriteAtomic(FilePath, this);
+    /// <summary>Why, as a sentence. Only meaningful while <see cref="Unread"/>.</summary>
+    [JsonIgnore]
+    public string UnreadWhy { get; private set; } = "";
+
+    /// <summary>The name the saved settings were put away under, when they were damaged.</summary>
+    [JsonIgnore]
+    public string? DamagedCopy { get; private set; }
+
+    private bool _readingAgain;
+
+    /// <summary>Read the settings, waiting up to two seconds for a file in use. Only before the first window exists.</summary>
+    public static AppSettings Load()
+    {
+        var read = Json.ReadBlocking<AppSettings>(FilePath);
+        var settings = read.Value ?? new AppSettings();
+        if (read.State == ReadState.Damaged) settings.DamagedCopy = Json.SetAside(FilePath, DateTime.Now);
+        settings.Unread = StillUnread(read, settings.DamagedCopy);
+        settings.UnreadWhy = Why(read);
+        return settings;
+    }
+
+    /// <summary>Look at settings that couldn't be read once more. The reading happens on a pool thread. True when that is settled:
+    /// this object now holds what the file says, or the file was damaged and put away.</summary>
+    /// <param name="hold">Asked just before the settings change: true leaves them as they are until the next call.</param>
+    public async Task<bool> ReadAgainAsync(Func<bool> hold)
+    {
+        if (!Unread || _readingAgain) return false;
+        _readingAgain = true;
+        try
+        {
+            var (read, copy) = await Task.Run(async () =>
+            {
+                var answer = await Json.ReadAsync<AppSettings>(FilePath);
+                return (answer, answer.State == ReadState.Damaged ? Json.SetAside(FilePath, DateTime.Now) : null);
+            });
+            UnreadWhy = Why(read);
+            DamagedCopy ??= copy;
+            if (StillUnread(read, copy) || hold()) return false; // held after a damaged file was moved: the next look finds none, and that settles it
+            if (read.Value is { } saved) Adopt(saved);
+            Unread = false;
+            return true;
+        }
+        finally
+        {
+            _readingAgain = false;
+        }
+    }
+
+    private static bool StillUnread(ReadResult<AppSettings> read, string? copy) =>
+        read.State == ReadState.Unreadable || (read.State == ReadState.Damaged && copy is null);
+
+    private static string Why(ReadResult<AppSettings> read) =>
+        read.State == ReadState.Damaged ? "settings.json is damaged and can't be moved out of the way." : Json.Why(read.Error, "settings.json");
+
+    /// <summary>Take over every setting that is saved. This object stays the one everybody holds.</summary>
+    private void Adopt(AppSettings saved)
+    {
+        foreach (var setting in typeof(AppSettings).GetProperties().Where(p => p.SetMethod is { IsPublic: true })) setting.SetValue(this, setting.GetValue(saved));
+    }
+
+    /// <summary>Save the settings. Throws while the saved ones haven't been read: these would replace them.</summary>
+    public void Save()
+    {
+        if (Unread) throw new IOException($"{UnreadWhy} Changes to Options aren't saved until it can be read.");
+        Json.WriteAtomic(FilePath, this);
+    }
 
     /// <summary>Where a category's downloads are saved.</summary>
     public string FolderFor(string category) => SortByCategory ? Path.Join(DownloadFolder, category) : DownloadFolder;
